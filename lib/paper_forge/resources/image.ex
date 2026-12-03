@@ -179,65 +179,24 @@ defmodule PaperForge.Image do
         options \\ []
       )
       when is_list(options) do
-    width =
-      Keyword.get(
-        options,
-        :width
-      )
-
-    height =
-      Keyword.get(
-        options,
-        :height
-      )
-
+    width = options |> Keyword.get(:width) |> resolve_dimension()
+    height = options |> Keyword.get(:height) |> resolve_dimension()
     {natural_width, natural_height} = oriented_dimensions(image)
 
-    case {
-      width,
-      height
-    } do
-      {nil, nil} ->
-        {
-          natural_width,
-          natural_height
-        }
-
-      {width, nil}
-      when is_number(width) and
-             width > 0 ->
-        {
-          width,
-          width *
-            natural_height /
-            natural_width
-        }
-
-      {nil, height}
-      when is_number(height) and
-             height > 0 ->
-        {
-          height *
-            natural_width /
-            natural_height,
-          height
-        }
-
-      {width, height}
-      when is_number(width) and
-             width > 0 and
-             is_number(height) and
-             height > 0 ->
-        {
-          width,
-          height
-        }
-
-      _ ->
-        raise ArgumentError,
-              "image width and height must be positive numbers"
+    case {width, height} do
+      {nil, nil} -> {natural_width, natural_height}
+      {width, nil} -> {width, width * natural_height / natural_width}
+      {nil, height} -> {height * natural_width / natural_height, height}
+      {width, height} -> {width, height}
     end
   end
+
+  defp resolve_dimension(nil), do: nil
+
+  defp resolve_dimension(value) when is_number(value) and value > 0, do: value
+
+  defp resolve_dimension(_value),
+    do: raise(ArgumentError, "image width and height must be positive numbers")
 
   @spec oriented_dimensions(t()) :: {pos_integer(), pos_integer()}
   def oriented_dimensions(%__MODULE__{orientation: orientation, width: width, height: height})

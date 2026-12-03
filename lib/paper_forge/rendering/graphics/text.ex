@@ -178,9 +178,7 @@ defmodule PaperForge.Graphics.Text do
          %Font{kind: :truetype} = font
        ) do
     glyph_data =
-      text
-      |> String.to_charlist()
-      |> Enum.map(fn codepoint ->
+      for <<codepoint::utf8 <- text>>, into: <<>> do
         case TrueType.glyph_id(font, codepoint) do
           {:ok, _glyph_id} ->
             <<Map.fetch!(font.unicode_to_cid, codepoint)::16-big>>
@@ -188,11 +186,11 @@ defmodule PaperForge.Graphics.Text do
           :error ->
             raise FontError, {:missing_glyph, font_key, codepoint}
         end
-      end)
+      end
 
     {
       :hex_string,
-      IO.iodata_to_binary(glyph_data)
+      glyph_data
     }
   end
 
@@ -248,7 +246,7 @@ defmodule PaperForge.Graphics.Text do
   end
 
   defp word_spacing(text, width, :justify, font, size) when is_number(width) do
-    spaces = text |> String.graphemes() |> Enum.count(&(&1 == " "))
+    spaces = count_spaces(text)
 
     if spaces > 0 do
       extra = max(width - TextMetrics.line_width(text, font: font, size: size), 0)
@@ -259,6 +257,22 @@ defmodule PaperForge.Graphics.Text do
   end
 
   defp word_spacing(_text, _width, _alignment, _font, _size), do: 0
+
+  defp count_spaces(text) do
+    if ascii_only?(text) do
+      count_ascii_spaces(text, 0)
+    else
+      text |> String.graphemes() |> Enum.count(&(&1 == " "))
+    end
+  end
+
+  defp ascii_only?(<<>>), do: true
+  defp ascii_only?(<<byte, rest::binary>>) when byte < 128, do: ascii_only?(rest)
+  defp ascii_only?(_binary), do: false
+
+  defp count_ascii_spaces(<<>>, count), do: count
+  defp count_ascii_spaces(<<?\s, rest::binary>>, count), do: count_ascii_spaces(rest, count + 1)
+  defp count_ascii_spaces(<<_byte, rest::binary>>, count), do: count_ascii_spaces(rest, count)
 
   defp maybe_word_spacing(0), do: []
   defp maybe_word_spacing(value), do: [Serializer.encode(value), " Tw\n"]

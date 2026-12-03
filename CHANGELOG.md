@@ -5,13 +5,43 @@ All notable changes to PaperForge will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.1] - 2026-12-02
 
 ### Added
 
 - Allow flow tables to set independent header font, size, and line height,
   separate horizontal and vertical padding, and per-cell border colors while
   retaining the existing defaults and native multipage row handling.
+- Optional supervised `:ets` (`read_concurrency: true`) shared cache (`PaperForge.Cache`) for sharing compiled `.paperforge` templates and parsed TrueType fonts across ephemeral Phoenix/Oban workers, with singleflight / stampede coalescing for both TrueType fonts and declarative templates (`Declarative.compile_cached/3`).
+- Public documentation for `PaperForge.Runtime.CircuitBreaker` (`CircuitBreaker.start_link/1` supervision support) and new `[:paperforge, :circuit_breaker, :open]` Telemetry event registered in `PaperForge.Telemetry.events/0`.
+- Typed `tableOptions` and `tableCell` definitions in `priv/paperforge.schema.json` covering the `1.5.1` table styling options.
+- Reproducible `benchmarks/ab_compare.exs` runner comparing against commit `8862c05`, alongside `StreamData` differential property tests and byte-for-byte SHA-256 deterministic PDF regression tests.
+- Expanded `PHOENIX.md` guides covering `send_download/3`, chunked HTTP streaming, and LiveView async downloads.
+- Expanded `INTEROPERABILITY.md` guides covering encrypted open, page rotation, watermarking, and re-encryption.
+
+### Changed
+
+- Relax minimum Elixir requirement to `~> 1.19` and run `mix credo --strict` (0 issues across the codebase) plus `mix docs --warnings-as-errors` in CI.
+- Move `mix test.fuzz` from `lib/mix/tasks/` to an alias in `mix.exs` so downstream projects do not inherit an internal fuzz task.
+- Remove 493 MB of raw campaign logs from `benchmarks/results/` while preserving lightweight benchmark summaries.
+
+### Fixed
+
+- Avoid unnecessary worker spawning and heap copying in `PaperForge.Runtime.Guard` when `timeout: :infinity`, and flush late worker result messages on timeout.
+- Validate `PaperForge.Runtime.CircuitBreaker` options in the caller before invoking the shared server, remove the unused `:name` option from `PaperForge.Cache`, and count uncaught exceptions toward `trip_on: :all` failure thresholds before re-raising.
+- Include `form_appearance_options` in the `PaperForge.Document.t()` typespec.
+
+### Deprecated
+
+- `PaperForge.add_flow/4`, `PaperForge.layout_flow/4`, and `PaperForge.add_table/4` are deprecated in favor of `PaperForge.layout/3` and `PaperForge.Flow`.
+
+### Performance
+
+- Zero-copy serialization in `Serializer` (`5.77x` speedup, `-73.7%` GC words) via single-pass escaping and iodata folding.
+- Linear-time `O(N)` line measurement in `TextWrapper` and zero-copy ASCII encoding in `WinAnsi` (`-33.5%` latency on wrapped-prose tables).
+- Supervised shared `:ets` (`read_concurrency: true`) cache (`PaperForge.Cache`) boosting concurrent ephemeral worker throughput by `1.39x`.
+- Lock-free `:ets` reads in `CircuitBreaker` and optimized in-process execution for `Guard` when `timeout: :infinity`.
+- Complete controlled A/B comparison report in [`BENCHMARKS.md`](BENCHMARKS.md) covering 8 workloads with byte-for-byte identical PDF output.
 
 ## [1.5.0] - 2026-10-22
 

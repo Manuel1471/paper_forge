@@ -284,6 +284,7 @@ defmodule PaperForge do
     add_page(document, page)
   end
 
+  @deprecated "Use PaperForge.layout/3 with PaperForge.Flow instead."
   @doc """
   Adds vertically flowed text blocks across as many pages as needed.
 
@@ -299,7 +300,7 @@ defmodule PaperForge do
       )
       when is_list(blocks) and is_list(page_options) and is_list(options) do
     {document, _report} =
-      layout_flow(
+      LegacyFlow.layout(
         document,
         blocks,
         page_options,
@@ -309,6 +310,7 @@ defmodule PaperForge do
     document
   end
 
+  @deprecated "Use PaperForge.layout/3 with PaperForge.Flow instead."
   @doc """
   Adds vertically flowed text blocks and returns a layout report.
   """
@@ -324,6 +326,7 @@ defmodule PaperForge do
     LegacyFlow.layout(document, blocks, page_options, options)
   end
 
+  @deprecated "Use PaperForge.layout/3 with PaperForge.Flow.table/4 instead."
   @doc """
   Adds a table across pages.
 

@@ -54,18 +54,19 @@ defmodule PaperForge.Declarative.Expression do
     left = resolve(Map.get(expression, "left"), context, lookup)
     right = resolve(Map.get(expression, "right"), context, lookup)
 
-    result =
-      case operator do
-        "eq" -> left == right
-        "neq" -> left != right
-        "gt" -> comparable?(left, right) && left > right
-        "gte" -> comparable?(left, right) && left >= right
-        "lt" -> comparable?(left, right) && left < right
-        "lte" -> comparable?(left, right) && left <= right
-      end
-
-    {:ok, result}
+    {:ok, compare_values(operator, left, right)}
   end
+
+  defp compare_values("eq", left, right), do: left == right
+  defp compare_values("neq", left, right), do: left != right
+
+  defp compare_values(op, left, right),
+    do: comparable?(left, right) && compare_ordered(op, left, right)
+
+  defp compare_ordered("gt", left, right), do: left > right
+  defp compare_ordered("gte", left, right), do: left >= right
+  defp compare_ordered("lt", left, right), do: left < right
+  defp compare_ordered("lte", left, right), do: left <= right
 
   defp resolve("{{" <> _ = interpolation, context, lookup) do
     case Regex.run(~r/^\{\{\s*([\w.]+)\s*\}\}$/, interpolation) do

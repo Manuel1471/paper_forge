@@ -265,23 +265,7 @@ defmodule PaperForge.Layout.Engine do
   defp expand_blocks(blocks, section, options, document) do
     Enum.flat_map(blocks, fn
       %Block{type: :component, content: %{name: name, assigns: assigns}} = block ->
-        case Map.fetch(document.components, name) do
-          {:ok, renderer} ->
-            renderer.(assigns)
-            |> Map.fetch!(:blocks)
-            |> Enum.reverse()
-            |> Enum.map(fn child ->
-              %{child | options: Keyword.merge(block.options, child.options)}
-            end)
-            |> expand_blocks(section, Keyword.merge(options, block.options), document)
-
-          :error ->
-            raise LayoutError,
-              reason: :unknown_component,
-              block_id: block.id,
-              block_type: :component,
-              metadata: %{component: name}
-        end
+        expand_component_block(block, name, assigns, section, options, document)
 
       %Block{type: :section, content: section_id, children: children, options: block_options} =
           block ->
@@ -489,52 +473,7 @@ defmodule PaperForge.Layout.Engine do
           )
 
         entry_blocks =
-          Enum.map(entries, fn {text, level, destination} ->
-            text = navigation_entry_text(text, block.options)
-
-            page = Map.get(page_map, normalize_destination(destination), "?")
-            indent = max(level - 1, 0) * Keyword.get(block.options, :indent, 14)
-            leader = Keyword.get(block.options, :leader, ".")
-
-            entry_options =
-              Keyword.merge(block.options,
-                destination: false,
-                bookmark: false,
-                link_to: destination,
-                space_after: Keyword.get(block.options, :space_after, 2)
-              )
-              |> Keyword.merge(
-                block.options
-                |> Keyword.get(:level_styles, %{})
-                |> Map.new()
-                |> Map.get(level, [])
-              )
-
-            entry_options =
-              case Keyword.fetch(block.options, :x) do
-                {:ok, x} -> Keyword.put(entry_options, :x, x + indent)
-                :error -> Keyword.delete(entry_options, :x)
-              end
-
-            entry_text =
-              case Keyword.get(block.options, :entry_formatter) do
-                formatter when is_function(formatter, 1) ->
-                  formatter.(%{
-                    title: text,
-                    level: level,
-                    destination: destination,
-                    page: page
-                  })
-
-                _formatter ->
-                  "#{text} #{page}"
-              end
-
-            entry_options =
-              toc_entry_options(entry_options, block.options, {text, page, leader, indent})
-
-            Block.new(:paragraph, entry_text, entry_options)
-          end)
+          Enum.map(entries, &build_toc_entry_block(&1, block, page_map))
 
         [title_block | entry_blocks]
 
@@ -566,6 +505,70 @@ defmodule PaperForge.Layout.Engine do
     if is_function(Keyword.get(options, :entry_formatter), 1),
       do: entry_options,
       else: Keyword.put(entry_options, :toc_entry, entry)
+  end
+
+  defp build_toc_entry_block({text, level, destination}, block, page_map) do
+    text = navigation_entry_text(text, block.options)
+    page = Map.get(page_map, normalize_destination(destination), "?")
+    indent = max(level - 1, 0) * Keyword.get(block.options, :indent, 14)
+    leader = Keyword.get(block.options, :leader, ".")
+
+    entry_options =
+      Keyword.merge(block.options,
+        destination: false,
+        bookmark: false,
+        link_to: destination,
+        space_after: Keyword.get(block.options, :space_after, 2)
+      )
+      |> Keyword.merge(
+        block.options
+        |> Keyword.get(:level_styles, %{})
+        |> Map.new()
+        |> Map.get(level, [])
+      )
+      |> put_toc_entry_x(block.options, indent)
+
+    entry_text =
+      format_toc_entry_text(
+        Keyword.get(block.options, :entry_formatter),
+        %{title: text, level: level, destination: destination, page: page}
+      )
+
+    entry_options = toc_entry_options(entry_options, block.options, {text, page, leader, indent})
+    Block.new(:paragraph, entry_text, entry_options)
+  end
+
+  defp put_toc_entry_x(entry_options, block_options, indent) do
+    case Keyword.fetch(block_options, :x) do
+      {:ok, x} -> Keyword.put(entry_options, :x, x + indent)
+      :error -> Keyword.delete(entry_options, :x)
+    end
+  end
+
+  defp format_toc_entry_text(formatter, entry) when is_function(formatter, 1) do
+    formatter.(entry)
+  end
+
+  defp format_toc_entry_text(_formatter, %{title: text, page: page}), do: "#{text} #{page}"
+
+  defp expand_component_block(block, name, assigns, section, options, document) do
+    case Map.fetch(document.components, name) do
+      {:ok, renderer} ->
+        renderer.(assigns)
+        |> Map.fetch!(:blocks)
+        |> Enum.reverse()
+        |> Enum.map(fn child ->
+          %{child | options: Keyword.merge(block.options, child.options)}
+        end)
+        |> expand_blocks(section, Keyword.merge(options, block.options), document)
+
+      :error ->
+        raise LayoutError,
+          reason: :unknown_component,
+          block_id: block.id,
+          block_type: :component,
+          metadata: %{component: name}
+    end
   end
 
   defp prepare_toc_entry(block, state) do
@@ -1179,14 +1182,7 @@ defmodule PaperForge.Layout.Engine do
           |> Map.put(:column, column)
           |> Map.put(:colspan, colspan)
 
-        spans =
-          if cell.rowspan > 1 do
-            Enum.reduce(column..(column + colspan - 1), spans, fn index, acc ->
-              Map.put(acc, index, cell.rowspan - 1)
-            end)
-          else
-            spans
-          end
+        spans = extend_row_spans(spans, column, colspan, cell.rowspan)
 
         {[measured_cell | measured], column + colspan, spans}
       end)
@@ -1807,22 +1803,15 @@ defmodule PaperForge.Layout.Engine do
 
   defp template_value(key, options, context) do
     variant_key =
-      cond do
-        context.page_number == 1 and Keyword.has_key?(options, :"first_#{key}") ->
-          :"first_#{key}"
-
-        context.page_number == context.total_pages and Keyword.has_key?(options, :"last_#{key}") ->
-          :"last_#{key}"
-
-        rem(context.page_number, 2) == 0 and Keyword.has_key?(options, :"even_#{key}") ->
-          :"even_#{key}"
-
-        rem(context.page_number, 2) == 1 and Keyword.has_key?(options, :"odd_#{key}") ->
-          :"odd_#{key}"
-
-        true ->
-          key
-      end
+      [
+        {context.page_number == 1, :"first_#{key}"},
+        {context.page_number == context.total_pages, :"last_#{key}"},
+        {rem(context.page_number, 2) == 0, :"even_#{key}"},
+        {rem(context.page_number, 2) == 1, :"odd_#{key}"}
+      ]
+      |> Enum.find_value(key, fn {matches?, candidate} ->
+        if matches? and Keyword.has_key?(options, candidate), do: candidate
+      end)
 
     Keyword.get(options, variant_key)
   end
@@ -1974,18 +1963,7 @@ defmodule PaperForge.Layout.Engine do
         do: Keyword.get(block.options, :destination, block.id),
         else: Keyword.get(block.options, :destination, false)
 
-    page =
-      if destination != false do
-        page
-        |> Page.destination(destination, y: y)
-        |> then(fn destination_page ->
-          if type == :heading,
-            do: maybe_bookmark(destination_page, block, block.content, y),
-            else: destination_page
-        end)
-      else
-        page
-      end
+    page = maybe_render_text_destination(page, type, block, destination, y)
 
     padding = Keyword.get(block.options, :padding, 0)
     decorated_height = length(placement.lines) * line_height(block) + padding * 2
@@ -2313,14 +2291,7 @@ defmodule PaperForge.Layout.Engine do
       cell_x = x + column * (cell_width + gap)
       cell_y = y + row * (cell_height + gap)
 
-      text =
-        if is_list(cell),
-          do:
-            Enum.map_join(cell, "", fn
-              %{text: text} -> text
-              text -> to_string(text)
-            end),
-          else: to_string(cell)
+      text = grid_cell_text(cell)
 
       current
       |> Page.rectangle(
@@ -2582,4 +2553,33 @@ defmodule PaperForge.Layout.Engine do
       :error -> metric_key
     end
   end
+
+  defp extend_row_spans(spans, _column, _colspan, rowspan) when rowspan <= 1, do: spans
+
+  defp extend_row_spans(spans, column, colspan, rowspan) do
+    Enum.reduce(column..(column + colspan - 1), spans, fn index, acc ->
+      Map.put(acc, index, rowspan - 1)
+    end)
+  end
+
+  defp maybe_render_text_destination(page, _type, _block, false, _y), do: page
+
+  defp maybe_render_text_destination(page, :heading, block, destination, y) do
+    page
+    |> Page.destination(destination, y: y)
+    |> maybe_bookmark(block, block.content, y)
+  end
+
+  defp maybe_render_text_destination(page, _type, _block, destination, y) do
+    Page.destination(page, destination, y: y)
+  end
+
+  defp grid_cell_text(cell) when is_list(cell) do
+    Enum.map_join(cell, "", fn
+      %{text: text} -> text
+      text -> to_string(text)
+    end)
+  end
+
+  defp grid_cell_text(cell), do: to_string(cell)
 end

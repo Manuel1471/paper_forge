@@ -167,21 +167,29 @@ defmodule PaperForge.AcroForm do
     values = values |> Map.new() |> Map.new(fn {key, value} -> {to_string(key), value} end)
 
     Enum.reduce(fields(document), document, fn {reference, field}, current ->
-      case Map.fetch(values, if(field["T"], do: StringEncoding.decode(field["T"]))) do
-        {:ok, value} ->
-          current
-          |> Document.update_object(reference, fn existing ->
-            existing
-            |> put_value(field_kind(existing), value)
-            |> maybe_update_state(value)
-          end)
-          |> update_radio_widgets(field, value)
-          |> refresh_appearance(reference, field, value)
-
-        :error ->
-          current
-      end
+      import_field_value(current, reference, field, values)
     end)
+  end
+
+  defp import_field_value(current, reference, field, values) do
+    field_name = if(field["T"], do: StringEncoding.decode(field["T"]))
+
+    case Map.fetch(values, field_name) do
+      {:ok, value} ->
+        current
+        |> Document.update_object(reference, &update_field_value(&1, value))
+        |> update_radio_widgets(field, value)
+        |> refresh_appearance(reference, field, value)
+
+      :error ->
+        current
+    end
+  end
+
+  defp update_field_value(existing, value) do
+    existing
+    |> put_value(field_kind(existing), value)
+    |> maybe_update_state(value)
   end
 
   @doc "Flattens field values into page content and removes the interactive form."
@@ -841,13 +849,15 @@ defmodule PaperForge.AcroForm do
     selected = to_string(value)
 
     Enum.reduce(kids, document, fn reference, current ->
-      Document.update_object(current, reference, fn widget ->
-        states = get_in(widget, ["AP", "N"]) || %{}
-        state = if Map.has_key?(states, selected), do: selected, else: "Off"
-        Map.put(widget, "AS", {:name, state})
-      end)
+      Document.update_object(current, reference, &update_radio_widget(&1, selected))
     end)
   end
 
   defp update_radio_widgets(document, _field, _value), do: document
+
+  defp update_radio_widget(widget, selected) do
+    states = get_in(widget, ["AP", "N"]) || %{}
+    state = if Map.has_key?(states, selected), do: selected, else: "Off"
+    Map.put(widget, "AS", {:name, state})
+  end
 end

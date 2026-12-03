@@ -26,7 +26,7 @@ The same engine also powers reusable
 [`.paperforge` templates](https://github.com/Manuel1471/paper_forge/blob/main/examples/paper_forge_1_4_showcase.paperforge) and
 [scientific documents](https://github.com/Manuel1471/paper_forge/blob/main/examples/investigacion.paperforge).
 
-The 1.5 release also includes [Atlas 2026](https://github.com/Manuel1471/paper_forge/blob/release/v1.5.0/examples/ATLAS_REPORT.md), a 27-page
+The 1.5 release also includes [Atlas 2026](https://github.com/Manuel1471/paper_forge/blob/main/examples/ATLAS_REPORT.md), a 27-page
 report authored in [`atlas_2026.paperforge`](examples/atlas_2026.paperforge),
 with a 120-row register, six chart types and reproducible readback checks.
 
@@ -64,12 +64,15 @@ PDF structures, encryption, limits, transformations and explicit scope boundarie
 
 ## Performance Snapshot
 
-Reference large-document profile on Apple Silicon (`Mac16,12`), Elixir 1.20.2,
-OTP 29, 10 schedulers, `MIX_ENV=prod`, 3 warmups, and 30 measured samples:
+Controlled `1.5.1` A/B reference measurements on Apple Silicon, Elixir 1.20.2,
+OTP 29, 10 schedulers, and `MIX_ENV=prod` (all outputs byte-for-byte identical):
 
-| Input | Output | Median total | Median layout | Peak process memory |
-| ---: | ---: | ---: | ---: | ---: |
-| 5,000 table rows | 179 pages / 616,174 bytes | 824.77 ms | 773.58 ms | 97.08 MB |
+| Workload | Output | Median (Before) | Median (`1.5.1`) | Change / GC Reduction |
+| :--- | ---: | ---: | ---: | ---: |
+| 5,000 table rows (official `large`) | 179 pages / 616,481 bytes | 804.56 ms | **703.99 ms** | -12.5% latency / -18.2% GC |
+| 1,500 wrapped prose table rows | 262,077 bytes | 324.59 ms | **216.00 ms** | -33.5% latency (`1.50x`) / -24.6% GC |
+| 40 ephemeral jobs (`c=8`, `.paperforge` + TrueType) | 84,614 bytes each | 191.11 ms (209/s) | **137.03 ms (292/s)** | -28.3% latency (`1.39x`) / -23.1% GC |
+| 9,000 PDF objects (`Serializer.encode/1`) | 424,679 bytes | 14.59 ms | **2.53 ms** | -82.7% latency (`5.77x`) / -73.7% GC |
 
 These are reference measurements, not cross-machine guarantees. See
 [Performance Envelope](#performance-envelope) for the runner, methodology,
@@ -433,7 +436,7 @@ Add PaperForge to your dependencies:
 ```elixir
 def deps do
   [
-    {:paper_forge, "~> 1.4"}
+    {:paper_forge, "~> 1.5"}
   ]
 end
 ```
@@ -451,7 +454,7 @@ def deps do
   [
     {:paper_forge,
      github: "Manuel1471/paper_forge",
-     tag: "v1.4.0"}
+     tag: "v1.5.1"}
   ]
 end
 ```
@@ -515,7 +518,7 @@ PaperForge runs inside a Phoenix application like any other Elixir library. It
 does not require a browser process, command-line renderer, native executable,
 or separate document service.
 
-Add `{:paper_forge, "~> 1.4"}` to the Phoenix application's dependencies, run
+Add `{:paper_forge, "~> 1.5"}` to the Phoenix application's dependencies, run
 `mix deps.get`, and return the generated binary from a controller:
 
 ```elixir
@@ -523,12 +526,15 @@ def download(conn, %{"id" => id}) do
   document = MyApp.Documents.build_report(id)
   pdf = PaperForge.to_binary(document)
 
-  conn
-  |> put_resp_content_type("application/pdf")
-  |> put_resp_header("content-disposition", ~s(attachment; filename="report-#{id}.pdf"))
-  |> send_resp(:ok, pdf)
+  send_download(conn, {:binary, pdf},
+    filename: "report-#{id}.pdf",
+    content_type: "application/pdf",
+    disposition: :attachment
+  )
 end
 ```
+
+Supervise `{PaperForge.Cache, max_templates: 128, max_fonts: 64}` in `MyApp.Application` to share compiled `.paperforge` templates and parsed TrueType fonts across ephemeral requests via `:ets` with `read_concurrency: true`.
 
 Use direct binary responses for small and medium documents. For large reports
 or burst traffic, render through a bounded `Task.Supervisor` or an optional
@@ -910,7 +916,9 @@ oversized row to a fresh page, `:split` continues cell content across pages, and
 `:error` raises `PaperForge.TableError` when a row cannot fit.
 
 Use `Flow.cell/2` for composable cells with `:colspan`, `:rowspan`, `:valign`,
-per-cell colors, per-side borders, and nested flow blocks.
+per-cell colors, per-side borders, and nested flow blocks. Tables support independent
+header font styling (`:header_font`, `:header_size`, `:header_line_height`), separate
+horizontal and vertical padding (`:padding_x`, `:padding_y`), and per-cell `:border_color`.
 
 ```elixir
 flow
@@ -1725,8 +1733,11 @@ mix run benchmarks/truetype.exs
 
 PaperForge uses bounded process-local caches for repeated text metrics, small
 Flate-compressed streams, parsed TrueType programs, and physical TrueType
-subsets keyed by source and glyph signature. Font metrics use stable font
-identities; the same text, font, and size are measured once per render process.
+subsets keyed by source and glyph signature. In addition to process-local caches,
+applications can optionally supervise `{PaperForge.Cache, max_templates: 128, max_fonts: 64}`
+and `{PaperForge.Runtime.CircuitBreaker, []}` to share compiled `.paperforge` templates
+and parsed TrueType fonts across ephemeral processes via `:ets` (`read_concurrency: true`)
+with lock-free atomic hit/miss counters and zero-call healthy circuit-breaker checks.
 Repeated text that introduces no new glyphs skips subset reconstruction. The
 PDF writer retains object commands as iodata until final assembly rather than
 materializing each object as an intermediate binary. Large compressed streams
@@ -1744,8 +1755,9 @@ process and remain isolated between render processes.
 Latency profiles answer: **How long does one document take to generate?**
 
 They render increasingly large table-based reports with 25, 500, and 5,000
-rows. These are the appropriate figures for estimating the latency and memory
-cost of an individual business document.
+rows. For `1.5.1` optimization breakdowns, zero-copy serialization gains (`5.77x` speedup),
+wrapped-prose table improvements (`1.50x` speedup), and concurrency throughput
+metrics, see [`BENCHMARKS.md`](BENCHMARKS.md).
 
 Run reproducible small, medium, and large profiles in the production
 environment:
@@ -1787,11 +1799,12 @@ bytes.
 
 PaperForge can render independent documents concurrently with bounded demand,
 per-document isolation, timeouts, cancellation, and runtime metrics. Phoenix
-applications should own the task supervisor:
+applications should own the task supervisor and shared cache:
 
 ```elixir
 children = [
-  {Task.Supervisor, name: MyApp.PDFSupervisor}
+  {Task.Supervisor, name: MyApp.PDFSupervisor},
+  {PaperForge.Cache, max_templates: 128, max_fonts: 64}
 ]
 ```
 

@@ -3,6 +3,7 @@ defmodule PaperForge.TelemetryTest do
 
   alias PaperForge.Concurrent
   alias PaperForge.Page
+  alias PaperForge.Runtime.CircuitBreaker
   alias PaperForge.Telemetry
 
   setup do
@@ -108,6 +109,24 @@ defmodule PaperForge.TelemetryTest do
 
     assert_receive {:telemetry, [:paperforge, :batch, :job], %{bytes: 4},
                     %{pages: 12, status: :ok}}
+  end
+
+  test "emits [:paperforge, :circuit_breaker, :open] when a resource trips the circuit breaker" do
+    CircuitBreaker.reset()
+    on_exit(fn -> CircuitBreaker.reset() end)
+
+    assert [:paperforge, :circuit_breaker, :open] in Telemetry.events()
+
+    opts = [failure_threshold: 2, reset_after_ms: 5_000]
+
+    assert {:error, :boom} =
+             CircuitBreaker.protect(:telemetry_resource, fn -> {:error, :boom} end, opts)
+
+    assert {:error, :boom} =
+             CircuitBreaker.protect(:telemetry_resource, fn -> {:error, :boom} end, opts)
+
+    assert_receive {:telemetry, [:paperforge, :circuit_breaker, :open],
+                    %{failures: 2, retry_after_ms: 5_000}, %{resource: :telemetry_resource}}
   end
 
   def handle_event(event, measurements, metadata, pid) do

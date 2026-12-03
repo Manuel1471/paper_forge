@@ -286,6 +286,51 @@
         "blocks": {"type": "array", "items": {"$ref": "#/$defs/block"}}
       }
     },
+    "tableOptions": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "font": {"type": "string"},
+        "size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "cell_line_height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "header_font": {"type": "string"},
+        "header_size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "header_line_height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "padding": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "padding_x": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "padding_y": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "border_color": {"type": "string"},
+        "header_fill_color": {"type": "string"},
+        "header_color": {"type": "string"},
+        "stripe_fill_color": {"type": "string"},
+        "body_fill_color": {"type": "string"},
+        "borders": {"anyOf": [{"type": "string"}, {"type": "array"}, {"type": "boolean"}]},
+        "repeat_header": {"type": "boolean"},
+        "row_split": {"enum": ["keep", "split", "error"]},
+        "row_height": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "column_widths": {"type": "array"},
+        "align": {"enum": ["left", "center", "right", "justify"]},
+        "cell_align": {"enum": ["left", "center", "right", "justify"]},
+        "valign": {"enum": ["top", "middle", "bottom"]},
+        "cell_valign": {"enum": ["top", "middle", "bottom"]}
+      }
+    },
+    "tableCell": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "content": {},
+        "text": {},
+        "colspan": {"type": "integer", "minimum": 1},
+        "rowspan": {"type": "integer", "minimum": 1},
+        "align": {"enum": ["left", "center", "right", "justify"]},
+        "valign": {"enum": ["top", "middle", "bottom"]},
+        "borders": {"anyOf": [{"type": "string"}, {"type": "array"}, {"type": "boolean"}]},
+        "border_color": {"type": "string"},
+        "fill_color": {"type": "string"},
+        "color": {"type": "string"}
+      }
+    },
     "block": {
       "type": "object",
       "additionalProperties": false,
@@ -294,7 +339,7 @@
         "name": {"type": "string"},
         "text": {},
         "content": {},
-        "options": {"type": "object"},
+        "options": {"type": "object", "additionalProperties": true},
         "columns": {},
         "rows": {},
         "min_rows": {"type": "integer", "minimum": 0},
@@ -317,6 +362,43 @@
         "slots": {"type": "object", "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/block"}}},
         "slot": {"type": "string"}
       },
+      "allOf": [
+        {
+          "if": {"properties": {"type": {"const": "table"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "options": {"$ref": "#/$defs/tableOptions"},
+              "rows": {
+                "anyOf": [
+                  {"type": "string"},
+                  {"type": "null"},
+                  {
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "array",
+                          "items": {
+                            "anyOf": [
+                              {"$ref": "#/$defs/tableCell"},
+                              {"type": "string"},
+                              {"type": "number"},
+                              {"type": "boolean"},
+                              {"type": "null"}
+                            ]
+                          }
+                        },
+                        {"type": "object"},
+                        {"type": "string"}
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
       "anyOf": [
         {"required": ["type"]},
         {"required": ["component"]},

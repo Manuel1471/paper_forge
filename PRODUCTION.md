@@ -19,13 +19,17 @@ payloads small and allows any stage to be retried on another node.
 
 ## Phoenix supervision
 
-Add a bounded task supervisor:
+Add a bounded task supervisor and shared caches:
 
 ```elixir
 children = [
-  {Task.Supervisor, name: MyApp.PDFSupervisor}
+  {Task.Supervisor, name: MyApp.PDFSupervisor},
+  {PaperForge.Cache, max_templates: 128, max_fonts: 64},
+  {PaperForge.Runtime.CircuitBreaker, []}
 ]
 ```
+
+Supervising `{PaperForge.Cache, max_templates: 128, max_fonts: 64}` and `{PaperForge.Runtime.CircuitBreaker, []}` enables multi-worker `:ets` caching (`read_concurrency: true`) for compiled templates and parsed TrueType fonts across ephemeral jobs.
 
 Start with half the available schedulers for large reports:
 
