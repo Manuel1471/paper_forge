@@ -27,7 +27,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
-- Avoid unnecessary worker spawning and heap copying in `PaperForge.Runtime.Guard` when `timeout: :infinity`, and flush late worker result messages on timeout.
+- Avoid unnecessary worker spawning and heap copying in the internal runtime timeout guard when `timeout: :infinity`, and flush late worker result messages on timeout.
 - Validate `PaperForge.Runtime.CircuitBreaker` options in the caller before invoking the shared server, remove the unused `:name` option from `PaperForge.Cache`, and count uncaught exceptions toward `trip_on: :all` failure thresholds before re-raising.
 - Include `form_appearance_options` in the `PaperForge.Document.t()` typespec.
 
