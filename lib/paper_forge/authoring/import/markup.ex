@@ -23,89 +23,107 @@ defmodule PaperForge.Import.Markup do
     options = CSS.to_options(styles)
     hidden? = styles["display"] == "none" or styles["visibility"] == "hidden"
 
-    flow =
-      if break_before?(styles) and not hidden?, do: Flow.page_break(flow), else: flow
-
-    flow =
-      if hidden? do
-        flow
-      else
-        case node.tag do
-          "h" <> level when level in ~w(1 2 3 4 5 6) ->
-            Flow.heading(
-              flow,
-              styled_text(node, styles),
-              Keyword.put(options, :level, String.to_integer(level))
-            )
-
-          "p" ->
-            Flow.paragraph(flow, styled_text(node, styles), options)
-
-          "blockquote" ->
-            Flow.paragraph(
-              flow,
-              styled_text(node, styles),
-              Keyword.merge([indent: 20, color: PaperForge.Color.gray(0.35)], options)
-            )
-
-          "pre" ->
-            Flow.paragraph(
-              flow,
-              styled_text(node, styles),
-              Keyword.merge([font: :courier, size: 8.5], options)
-            )
-
-          tag when tag in ["ul", "ol"] ->
-            items =
-              node.children
-              |> Enum.filter(&(&1.tag == "li"))
-              |> Enum.map(fn item -> styled_text(item, CSS.styles_for(item, rules, styles)) end)
-
-            list_type =
-              case styles["list-style-type"] do
-                value when value in ["decimal", "decimal-leading-zero"] -> :ordered
-                value when value in ["none"] -> :none
-                _ -> if(tag == "ol", do: :ordered, else: :unordered)
-              end
-
-            Flow.list(
-              flow,
-              items,
-              Keyword.put(options, :type, list_type)
-            )
-
-          "table" ->
-            {columns, rows, css_options} = table(node, rules, styles)
-
-            Flow.table(
-              flow,
-              columns,
-              rows,
-              imported_table_options(Keyword.merge(options, css_options))
-            )
-
-          "img" ->
-            case node.attrs["src"] do
-              nil -> flow
-              source -> Flow.image(flow, source, options)
-            end
-
-          "svg" ->
-            case node.raw do
-              nil -> flow
-              source -> Flow.svg(flow, source, options)
-            end
-
-          tag when tag in ["style", "script", "head", "title"] ->
-            flow
-
-          _ ->
-            render_nodes(flow, node.children, rules, styles)
-        end
-      end
-
-    if break_after?(styles) and not hidden?, do: Flow.page_break(flow), else: flow
+    if hidden? do
+      flow
+    else
+      flow
+      |> maybe_page_break(break_before?(styles))
+      |> render_visible_node(node, rules, styles, options)
+      |> maybe_page_break(break_after?(styles))
+    end
   end
+
+  defp maybe_page_break(flow, true), do: Flow.page_break(flow)
+  defp maybe_page_break(flow, false), do: flow
+
+  defp render_visible_node(flow, %{tag: "h" <> level} = node, _rules, styles, options)
+       when level in ~w(1 2 3 4 5 6) do
+    Flow.heading(
+      flow,
+      styled_text(node, styles),
+      Keyword.put(options, :level, String.to_integer(level))
+    )
+  end
+
+  defp render_visible_node(flow, %{tag: "p"} = node, _rules, styles, options) do
+    Flow.paragraph(flow, styled_text(node, styles), options)
+  end
+
+  defp render_visible_node(flow, %{tag: "blockquote"} = node, _rules, styles, options) do
+    Flow.paragraph(
+      flow,
+      styled_text(node, styles),
+      Keyword.merge([indent: 20, color: PaperForge.Color.gray(0.35)], options)
+    )
+  end
+
+  defp render_visible_node(flow, %{tag: "pre"} = node, _rules, styles, options) do
+    Flow.paragraph(
+      flow,
+      styled_text(node, styles),
+      Keyword.merge([font: :courier, size: 8.5], options)
+    )
+  end
+
+  defp render_visible_node(flow, %{tag: tag} = node, rules, styles, options)
+       when tag in ["ul", "ol"] do
+    items =
+      node.children
+      |> Enum.filter(&(&1.tag == "li"))
+      |> Enum.map(fn item -> styled_text(item, CSS.styles_for(item, rules, styles)) end)
+
+    Flow.list(
+      flow,
+      items,
+      Keyword.put(options, :type, list_type(styles["list-style-type"], tag))
+    )
+  end
+
+  defp render_visible_node(flow, %{tag: "table"} = node, rules, styles, options) do
+    {columns, rows, css_options} = table(node, rules, styles)
+
+    Flow.table(
+      flow,
+      columns,
+      rows,
+      imported_table_options(Keyword.merge(options, css_options))
+    )
+  end
+
+  defp render_visible_node(
+         flow,
+         %{tag: "img", attrs: %{"src" => source}},
+         _rules,
+         _styles,
+         options
+       )
+       when not is_nil(source) do
+    Flow.image(flow, source, options)
+  end
+
+  defp render_visible_node(flow, %{tag: "img"}, _rules, _styles, _options), do: flow
+
+  defp render_visible_node(flow, %{tag: "svg", raw: source}, _rules, _styles, options)
+       when not is_nil(source) do
+    Flow.svg(flow, source, options)
+  end
+
+  defp render_visible_node(flow, %{tag: "svg"}, _rules, _styles, _options), do: flow
+
+  defp render_visible_node(flow, %{tag: tag}, _rules, _styles, _options)
+       when tag in ["style", "script", "head", "title"],
+       do: flow
+
+  defp render_visible_node(flow, node, rules, styles, _options) do
+    render_nodes(flow, node.children, rules, styles)
+  end
+
+  defp list_type(style_type, _tag) when style_type in ["decimal", "decimal-leading-zero"],
+    do: :ordered
+
+  defp list_type("none", _tag), do: :none
+  defp list_type(_style_type, "ol"), do: :ordered
+  defp list_type(_style_type, _tag), do: :unordered
 
   defp table(node, rules, inherited) do
     rows = descendants(node, "tr")

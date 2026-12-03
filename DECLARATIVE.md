@@ -294,8 +294,12 @@ templates, and default blocks. A template selects one with `"layout":
 Block-specific values use `content` or their named fields: `columns` and
 `rows` for tables, `cells` for grids, and `paragraphs` for columns. Common
 options live under `options` and compile to existing `PaperForge.Flow` options.
-Page templates accept either one numeric `margins` value or individual
-`top`, `right`, `bottom`, and `left` values in a margins object.
+For tables, options include `font`, `size`, `cell_line_height`, and `padding`,
+as well as independent header options `header_font`, `header_size`, and
+`header_line_height` (which fall back to `font`, `size`, and `cell_line_height`),
+separate axis padding `padding_x` and `padding_y` (which fall back to `padding`),
+and per-cell `border_color` on table cell objects. Page templates accept either one numeric
+`margins` value or individual `top`, `right`, `bottom`, and `left` values in a margins object.
 
 `rich_text` runs accept `font`, `size`, `color`, `weight`, and `style` options.
 Use `"weight": "bold"` for genuine built-in or registered bold font variants;

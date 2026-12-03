@@ -1,17 +1,18 @@
 defmodule PaperForge.MixProject do
   use Mix.Project
 
-  @version "1.5.0"
+  @version "1.5.1"
   @source_url "https://github.com/Manuel1471/paper_forge"
 
   def project do
     [
       app: :paper_forge,
       version: @version,
-      elixir: "~> 1.20",
+      elixir: "~> 1.19",
       test_ignore_filters: [~r/test\/support\//],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
+      aliases: aliases(),
       description: description(),
       package: package(),
       name: "PaperForge",
@@ -30,6 +31,12 @@ defmodule PaperForge.MixProject do
     [preferred_envs: ["test.fuzz": :test]]
   end
 
+  defp aliases do
+    [
+      "test.fuzz": ["test --only fuzz"]
+    ]
+  end
+
   defp deps do
     [
       {:qiroex, "~> 1.0"},
@@ -40,7 +47,7 @@ defmodule PaperForge.MixProject do
       {:soft_signer, "~> 0.1.0"},
       {:stream_data, "~> 1.2", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
-      {:ex_doc, "~> 0.40", only: :dev, runtime: false}
+      {:ex_doc, "~> 0.40", only: [:dev, :test], runtime: false}
     ]
   end
 

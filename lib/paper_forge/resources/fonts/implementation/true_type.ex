@@ -19,6 +19,7 @@ defmodule PaperForge.Fonts.TrueType do
   ]
 
   @type t :: %{
+          optional(:data_hash) => binary(),
           data: binary(),
           units_per_em: pos_integer(),
           number_of_glyphs: non_neg_integer(),
@@ -69,6 +70,7 @@ defmodule PaperForge.Fonts.TrueType do
       {:ok,
        %{
          data: data,
+         data_hash: :crypto.hash(:sha256, data),
          units_per_em: head.units_per_em,
          number_of_glyphs: maxp.number_of_glyphs,
          unicode_to_gid: unicode_to_gid,
@@ -318,23 +320,26 @@ defmodule PaperForge.Fonts.TrueType do
         |> binary_part(0, metrics_size)
         |> parse_hmetrics(0, %{}, 0)
 
-      remaining_glyphs =
-        max(number_of_glyphs - number_of_hmetrics, 0)
-
       widths =
-        if remaining_glyphs == 0 do
-          widths
-        else
-          Enum.reduce(
-            0..(remaining_glyphs - 1)//1,
-            widths,
-            fn index, current ->
-              Map.put(current, number_of_hmetrics + index, last_width)
-            end
-          )
-        end
+        fill_remaining_hmetrics(widths, number_of_hmetrics, number_of_glyphs, last_width)
 
       {:ok, widths}
+    end
+  end
+
+  defp fill_remaining_hmetrics(widths, number_of_hmetrics, number_of_glyphs, last_width) do
+    remaining_glyphs = max(number_of_glyphs - number_of_hmetrics, 0)
+
+    if remaining_glyphs == 0 do
+      widths
+    else
+      Enum.reduce(
+        0..(remaining_glyphs - 1)//1,
+        widths,
+        fn index, current ->
+          Map.put(current, number_of_hmetrics + index, last_width)
+        end
+      )
     end
   end
 
@@ -389,17 +394,20 @@ defmodule PaperForge.Fonts.TrueType do
     records
     |> Enum.sort_by(&cmap_priority/1)
     |> Enum.find_value({:error, :invalid_cmap}, fn {_platform_id, _encoding_id, offset} ->
-      if byte_size(cmap_data) > offset do
-        subtable =
-          binary_part(cmap_data, offset, byte_size(cmap_data) - offset)
-
-        case parse_cmap_subtable(subtable) do
-          {:ok, map} -> {:ok, map}
-          {:error, _reason} -> nil
-        end
-      end
+      decode_cmap_at_offset(cmap_data, offset)
     end)
   end
+
+  defp decode_cmap_at_offset(cmap_data, offset) when byte_size(cmap_data) > offset do
+    subtable = binary_part(cmap_data, offset, byte_size(cmap_data) - offset)
+
+    case parse_cmap_subtable(subtable) do
+      {:ok, map} -> {:ok, map}
+      {:error, _reason} -> nil
+    end
+  end
+
+  defp decode_cmap_at_offset(_cmap_data, _offset), do: nil
 
   defp cmap_priority({3, 10, _offset}), do: 0
   defp cmap_priority({0, _encoding, _offset}), do: 1
@@ -488,21 +496,16 @@ defmodule PaperForge.Fonts.TrueType do
       if segment.start_code == 0xFFFF and segment.end_code == 0xFFFF do
         map
       else
-        Enum.reduce(segment.start_code..segment.end_code, map, fn codepoint, current ->
-          glyph_id =
-            format4_glyph_id(
-              codepoint,
-              segment,
-              id_range_offsets,
-              glyph_id_array
-            )
+        put_format4_segment_glyphs(segment, map, id_range_offsets, glyph_id_array)
+      end
+    end)
+  end
 
-          if glyph_id == 0 do
-            current
-          else
-            Map.put(current, codepoint, glyph_id)
-          end
-        end)
+  defp put_format4_segment_glyphs(segment, map, id_range_offsets, glyph_id_array) do
+    Enum.reduce(segment.start_code..segment.end_code, map, fn codepoint, current ->
+      case format4_glyph_id(codepoint, segment, id_range_offsets, glyph_id_array) do
+        0 -> current
+        glyph_id -> Map.put(current, codepoint, glyph_id)
       end
     end)
   end

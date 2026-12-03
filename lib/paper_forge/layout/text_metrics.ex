@@ -140,6 +140,24 @@ defmodule PaperForge.TextMetrics do
     end
   end
 
+  @doc false
+  @spec prepare_wrap(keyword()) :: {atom() | PaperForge.Font.t(), number(), integer()}
+  def prepare_wrap(options) when is_list(options) do
+    font = font_option(options)
+    size = Keyword.get(options, :size, @default_size)
+
+    validate_font!(font)
+    validate_size!(size)
+
+    {font, size, glyph_width(font, ?\s)}
+  end
+
+  @doc false
+  @spec em_width(binary(), atom() | PaperForge.Font.t()) :: integer()
+  def em_width(text, font) when is_binary(text) do
+    measure_utf8(text, font, 0)
+  end
+
   defp font_option(options) do
     case Keyword.get(options, :font_instance) do
       nil ->

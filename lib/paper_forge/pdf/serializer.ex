@@ -169,15 +169,12 @@ defmodule PaperForge.Serializer do
   defp encode_dictionary(dictionary) do
     entries =
       dictionary
-      |> Enum.sort_by(fn {key, _value} ->
-        normalize_dictionary_key(key)
-      end)
-      |> Enum.map(fn {key, value} ->
+      |> Enum.map(fn {key, value} -> {normalize_dictionary_key(key), value} end)
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map(fn {normalized_key, value} ->
         [
           "/",
-          key
-          |> normalize_dictionary_key()
-          |> escape_name(),
+          escape_name(normalized_key),
           " ",
           encode(value)
         ]
@@ -315,61 +312,78 @@ defmodule PaperForge.Serializer do
   end
 
   defp escape_literal_string(value) do
-    value
-    |> String.replace(
-      "\\",
-      "\\\\"
-    )
-    |> String.replace(
-      "(",
-      "\\("
-    )
-    |> String.replace(
-      ")",
-      "\\)"
-    )
-    |> String.replace(
-      "\r",
-      "\\r"
-    )
-    |> String.replace(
-      "\n",
-      "\\n"
-    )
-    |> String.replace(
-      "\t",
-      "\\t"
-    )
-    |> String.replace(
-      "\b",
-      "\\b"
-    )
-    |> String.replace(
-      "\f",
-      "\\f"
-    )
-  end
-
-  defp escape_name(value) do
-    for <<byte <- value>>,
-      into: "" do
-      if regular_name_byte?(byte) do
-        <<byte>>
-      else
-        [
-          "#",
-          byte
-          |> Integer.to_string(16)
-          |> String.upcase()
-          |> String.pad_leading(
-            2,
-            "0"
-          )
-        ]
-        |> IO.iodata_to_binary()
-      end
+    if needs_literal_escape?(value) do
+      escape_literal_bytes(value, <<>>)
+    else
+      value
     end
   end
+
+  defp needs_literal_escape?(<<>>), do: false
+
+  defp needs_literal_escape?(<<byte, _rest::binary>>)
+       when byte in [?\\, ?(, ?), ?\r, ?\n, ?\t, ?\b, ?\f],
+       do: true
+
+  defp needs_literal_escape?(<<_byte, rest::binary>>), do: needs_literal_escape?(rest)
+
+  defp escape_literal_bytes(<<>>, acc), do: acc
+
+  defp escape_literal_bytes(<<?\\, rest::binary>>, acc),
+    do: escape_literal_bytes(rest, <<acc::binary, "\\\\">>)
+
+  defp escape_literal_bytes(<<?(, rest::binary>>, acc),
+    do: escape_literal_bytes(rest, <<acc::binary, "\\(">>)
+
+  defp escape_literal_bytes(<<?), rest::binary>>, acc),
+    do: escape_literal_bytes(rest, <<acc::binary, "\\)">>)
+
+  defp escape_literal_bytes(<<?\r, rest::binary>>, acc),
+    do: escape_literal_bytes(rest, <<acc::binary, "\\r">>)
+
+  defp escape_literal_bytes(<<?\n, rest::binary>>, acc),
+    do: escape_literal_bytes(rest, <<acc::binary, "\\n">>)
+
+  defp escape_literal_bytes(<<?\t, rest::binary>>, acc),
+    do: escape_literal_bytes(rest, <<acc::binary, "\\t">>)
+
+  defp escape_literal_bytes(<<?\b, rest::binary>>, acc),
+    do: escape_literal_bytes(rest, <<acc::binary, "\\b">>)
+
+  defp escape_literal_bytes(<<?\f, rest::binary>>, acc),
+    do: escape_literal_bytes(rest, <<acc::binary, "\\f">>)
+
+  defp escape_literal_bytes(<<byte, rest::binary>>, acc),
+    do: escape_literal_bytes(rest, <<acc::binary, byte>>)
+
+  defp escape_name(value) do
+    if regular_name?(value) do
+      value
+    else
+      for <<byte <- value>>, into: <<>>, do: escape_name_byte(byte)
+    end
+  end
+
+  defp escape_name_byte(byte) do
+    if regular_name_byte?(byte) do
+      <<byte>>
+    else
+      <<?#, hex_digit(Bitwise.bsr(byte, 4)), hex_digit(Bitwise.band(byte, 0x0F))>>
+    end
+  end
+
+  defp regular_name?(<<>>), do: true
+
+  defp regular_name?(<<byte, rest::binary>>) do
+    if regular_name_byte?(byte) do
+      regular_name?(rest)
+    else
+      false
+    end
+  end
+
+  defp hex_digit(nibble) when nibble < 10, do: ?0 + nibble
+  defp hex_digit(nibble), do: ?A + nibble - 10
 
   defp regular_name_byte?(byte) do
     byte >= 33 and

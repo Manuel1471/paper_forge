@@ -13,7 +13,7 @@ Add PaperForge to `mix.exs`:
 defp deps do
   [
     {:phoenix, "~> 1.8"},
-    {:paper_forge, "~> 1.4"}
+    {:paper_forge, "~> 1.5"}
   ]
 end
 ```
@@ -93,18 +93,68 @@ def download(conn, %{"id" => id}) do
   pdf = PaperForge.to_binary(document)
 
   conn
-  |> put_resp_content_type("application/pdf")
-  |> put_resp_header(
-    "content-disposition",
-    ~s(attachment; filename="invoice-#{invoice.number}.pdf")
-  )
   |> put_resp_header("cache-control", "private, no-store")
-  |> send_resp(:ok, pdf)
+  |> send_download({:binary, pdf},
+    filename: "invoice-#{invoice.number}.pdf",
+    content_type: "application/pdf",
+    disposition: :attachment
+  )
 end
 ```
 
-Use `inline` instead of `attachment` when the browser should open its PDF
-viewer. Sanitize or generate filenames rather than placing arbitrary user input
+For streaming or file-backed delivery of larger PDFs without holding the full binary in controller memory:
+
+1. **Zero-copy `{:file, path}` download for staged or cached artifacts on disk**:
+```elixir
+def download_artifact(conn, %{"id" => id}) do
+  artifact = MyApp.Billing.get_authorized_pdf_artifact!(conn.assigns.current_user, id)
+
+  conn
+  |> put_resp_header("cache-control", "private, no-store")
+  |> send_download({:file, artifact.local_path},
+    filename: "invoice-#{artifact.invoice_number}.pdf",
+    content_type: "application/pdf",
+    disposition: :attachment
+  )
+end
+```
+
+2. **On-the-fly atomic file write + chunked HTTP streaming with immediate cleanup**:
+```elixir
+def download_stream(conn, %{"id" => id}) do
+  invoice = MyApp.Billing.get_authorized_invoice!(conn.assigns.current_user, id)
+  document = MyApp.Documents.Invoice.build(invoice)
+  tmp_path = Path.join(System.tmp_dir!(), "invoice-#{id}-#{Ecto.UUID.generate()}.pdf")
+
+  try do
+    :ok = PaperForge.write(document, tmp_path)
+
+    conn =
+      conn
+      |> put_resp_content_type("application/pdf")
+      |> put_resp_header(
+        "content-disposition",
+        ~s(attachment; filename="invoice-#{invoice.number}.pdf")
+      )
+      |> put_resp_header("cache-control", "private, no-store")
+      |> send_chunked(200)
+
+    tmp_path
+    |> File.stream!(65_536)
+    |> Enum.reduce_while(conn, fn chunk, current_conn ->
+      case chunk(current_conn, chunk) do
+        {:ok, next_conn} -> {:cont, next_conn}
+        {:error, :closed} -> {:halt, current_conn}
+      end
+    end)
+  after
+    File.rm(tmp_path)
+  end
+end
+```
+
+Use `disposition: :inline` instead of `attachment` when the browser should open its PDF
+viewer directly. Sanitize or generate filenames rather than placing arbitrary user input
 inside `content-disposition`.
 
 ## 4. Render A `.paperforge` Template
@@ -167,9 +217,29 @@ def handle_event("download_invoice", %{"id" => id}, socket) do
 end
 ```
 
-For generation that takes longer than a normal request, enqueue a job and show
-its status in LiveView. When it completes, expose an authenticated download URL
-or a short-lived object-storage URL.
+Alternatively, markup can use direct `<.link href={~p"/invoices/#{@invoice.id}.pdf"} download>` bindings for immediate downloads without round-tripping through the WebSocket:
+
+```elixir
+<.link href={~p"/invoices/#{@invoice.id}.pdf"} download="invoice.pdf" class="btn">
+  Download PDF
+</.link>
+```
+
+For generation that takes longer than a normal request, start an async task via `start_async/3` to build the document in the background and enable a download link once ready:
+
+```elixir
+def mount(%{"id" => id}, _session, socket) do
+  if connected?(socket) do
+    {:ok, start_async(socket, :generate_pdf, fn -> build_invoice_pdf(id) end)}
+  else
+    {:ok, assign(socket, pdf_status: :pending, pdf_url: nil)}
+  end
+end
+
+def handle_async(:generate_pdf, {:ok, {:ok, pdf_url}}, socket) do
+  {:noreply, assign(socket, pdf_status: :ready, pdf_url: pdf_url)}
+end
+```
 
 ## 6. Large Documents And Concurrent Traffic
 
@@ -188,9 +258,13 @@ Add a supervisor when using PaperForge's in-process concurrent APIs:
 
 ```elixir
 children = [
-  {Task.Supervisor, name: MyApp.PDFSupervisor}
+  {Task.Supervisor, name: MyApp.PDFSupervisor},
+  {PaperForge.Cache, max_templates: 128, max_fonts: 64},
+  {PaperForge.Runtime.CircuitBreaker, []}
 ]
 ```
+
+Adding `{PaperForge.Cache, ...}` and `{PaperForge.Runtime.CircuitBreaker, []}` to `MyApp.Application`'s supervision tree ensures compiled `.paperforge` templates (`cache: true`) and parsed TrueType fonts are shared across ephemeral HTTP requests and Oban jobs via `:ets` with `read_concurrency: true`.
 
 Set concurrency from measured p95 render memory, not only the number of CPU
 schedulers. `PaperForge.Concurrent` supports timeouts, cancellation, retries,

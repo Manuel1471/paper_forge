@@ -371,17 +371,18 @@ defmodule PaperForge.Images.PNG do
 
   defp decode_and_split_row(filter_type, encoded_row, previous_row, bytes_per_pixel)
        when filter_type in [1, 2, 3, 4] do
-    decode_and_split_pixels(
-      encoded_row,
-      previous_row,
-      filter_type,
-      bytes_per_pixel,
-      0,
-      zero_pixel(bytes_per_pixel),
-      [],
-      [],
-      []
-    )
+    state = %{
+      previous_row: previous_row,
+      filter_type: filter_type,
+      bytes_per_pixel: bytes_per_pixel,
+      index: 0,
+      left_pixel: zero_pixel(bytes_per_pixel),
+      row: [],
+      color: [],
+      alpha: []
+    }
+
+    decode_and_split_pixels(encoded_row, state)
   end
 
   defp decode_and_split_row(_filter_type, _encoded_row, _previous_row, _bytes_per_pixel) do
@@ -427,32 +428,21 @@ defmodule PaperForge.Images.PNG do
     )
   end
 
-  defp decode_and_split_pixels(
-         <<>>,
-         _previous_row,
-         _filter_type,
-         _bytes_per_pixel,
-         _index,
-         _left_pixel,
-         row,
-         color,
-         alpha
-       ) do
-    {:ok, row |> Enum.reverse() |> IO.iodata_to_binary(),
-     color |> Enum.reverse() |> IO.iodata_to_binary(),
-     alpha |> Enum.reverse() |> IO.iodata_to_binary()}
+  defp decode_and_split_pixels(<<>>, state) do
+    {:ok, state.row |> Enum.reverse() |> IO.iodata_to_binary(),
+     state.color |> Enum.reverse() |> IO.iodata_to_binary(),
+     state.alpha |> Enum.reverse() |> IO.iodata_to_binary()}
   end
 
   defp decode_and_split_pixels(
          <<gray, alpha, rest::binary>>,
-         previous_row,
-         filter_type,
-         2,
-         index,
-         {left_gray, left_alpha},
-         row,
-         color,
-         mask
+         %{
+           bytes_per_pixel: 2,
+           previous_row: previous_row,
+           filter_type: filter_type,
+           index: index,
+           left_pixel: {left_gray, left_alpha}
+         } = state
        ) do
     decoded_gray =
       decode_component(
@@ -472,29 +462,25 @@ defmodule PaperForge.Images.PNG do
         previous_byte(previous_row, index - 1)
       )
 
-    decode_and_split_pixels(
-      rest,
-      previous_row,
-      filter_type,
-      2,
-      index + 2,
-      {decoded_gray, decoded_alpha},
-      [<<decoded_gray, decoded_alpha>> | row],
-      [<<decoded_gray>> | color],
-      [<<decoded_alpha>> | mask]
-    )
+    decode_and_split_pixels(rest, %{
+      state
+      | index: index + 2,
+        left_pixel: {decoded_gray, decoded_alpha},
+        row: [<<decoded_gray, decoded_alpha>> | state.row],
+        color: [<<decoded_gray>> | state.color],
+        alpha: [<<decoded_alpha>> | state.alpha]
+    })
   end
 
   defp decode_and_split_pixels(
          <<red, green, blue, alpha, rest::binary>>,
-         previous_row,
-         filter_type,
-         4,
-         index,
-         {left_red, left_green, left_blue, left_alpha},
-         row,
-         color,
-         mask
+         %{
+           bytes_per_pixel: 4,
+           previous_row: previous_row,
+           filter_type: filter_type,
+           index: index,
+           left_pixel: {left_red, left_green, left_blue, left_alpha}
+         } = state
        ) do
     decoded_red =
       decode_component(
@@ -532,17 +518,14 @@ defmodule PaperForge.Images.PNG do
         previous_byte(previous_row, index - 1)
       )
 
-    decode_and_split_pixels(
-      rest,
-      previous_row,
-      filter_type,
-      4,
-      index + 4,
-      {decoded_red, decoded_green, decoded_blue, decoded_alpha},
-      [<<decoded_red, decoded_green, decoded_blue, decoded_alpha>> | row],
-      [<<decoded_red, decoded_green, decoded_blue>> | color],
-      [<<decoded_alpha>> | mask]
-    )
+    decode_and_split_pixels(rest, %{
+      state
+      | index: index + 4,
+        left_pixel: {decoded_red, decoded_green, decoded_blue, decoded_alpha},
+        row: [<<decoded_red, decoded_green, decoded_blue, decoded_alpha>> | state.row],
+        color: [<<decoded_red, decoded_green, decoded_blue>> | state.color],
+        alpha: [<<decoded_alpha>> | state.alpha]
+    })
   end
 
   defp decode_component(byte, filter_type, left, up, up_left) do

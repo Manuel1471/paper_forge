@@ -255,29 +255,33 @@ defmodule PaperForge.Concurrent do
       )
 
     receive_result(
-      token,
-      pid,
-      monitor,
-      id,
-      index,
-      started_at,
-      timeout,
-      attempt,
-      limits,
+      %{
+        token: token,
+        pid: pid,
+        monitor: monitor,
+        id: id,
+        index: index,
+        started_at: started_at,
+        timeout: timeout,
+        attempt: attempt,
+        limits: limits
+      },
       0
     )
   end
 
   defp receive_result(
-         token,
-         pid,
-         monitor,
-         id,
-         index,
-         started_at,
-         timeout,
-         attempt,
-         limits,
+         %{
+           token: token,
+           pid: pid,
+           monitor: monitor,
+           id: id,
+           index: index,
+           started_at: started_at,
+           timeout: timeout,
+           attempt: attempt,
+           limits: limits
+         } = context,
          peak_memory
        ) do
     wait = poll_interval(started_at, timeout)
@@ -390,18 +394,7 @@ defmodule PaperForge.Concurrent do
             }
 
           true ->
-            receive_result(
-              token,
-              pid,
-              monitor,
-              id,
-              index,
-              started_at,
-              timeout,
-              attempt,
-              limits,
-              peak_memory
-            )
+            receive_result(context, peak_memory)
         end
     end
   end

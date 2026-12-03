@@ -12,47 +12,50 @@ defmodule PaperForge.Runtime.Guard do
       raise ArgumentError, "timeout must be :infinity or a non-negative integer"
     end
 
-    parent = self()
-    token = make_ref()
+    if timeout == :infinity do
+      execute_guarded(operation, function)
+    else
+      parent = self()
+      token = make_ref()
 
-    {pid, monitor} =
-      spawn_monitor(fn ->
-        result =
-          try do
-            {:ok, function.()}
-          rescue
-            exception ->
-              {:error,
-               %Error{
-                 code: "PF8105",
-                 category: :runtime,
-                 operation: operation,
-                 message: Exception.message(exception),
-                 details: %{exception: exception, stacktrace: __STACKTRACE__}
-               }}
-          catch
-            kind, reason ->
-              {:error,
-               %Error{
-                 code: "PF8105",
-                 category: :runtime,
-                 operation: operation,
-                 message: "#{kind}: #{inspect(reason)}",
-                 details: %{kind: kind, reason: reason, stacktrace: __STACKTRACE__}
-               }}
-          end
+      {pid, monitor} =
+        spawn_monitor(fn ->
+          send(parent, {token, execute_guarded(operation, function)})
+        end)
 
-        send(parent, {token, result})
-      end)
+      await(
+        token,
+        pid,
+        monitor,
+        operation,
+        timeout,
+        Keyword.get(options, :on_timeout, fn -> :ok end)
+      )
+    end
+  end
 
-    await(
-      token,
-      pid,
-      monitor,
-      operation,
-      timeout,
-      Keyword.get(options, :on_timeout, fn -> :ok end)
-    )
+  defp execute_guarded(operation, function) do
+    {:ok, function.()}
+  rescue
+    exception ->
+      {:error,
+       %Error{
+         code: "PF8105",
+         category: :runtime,
+         operation: operation,
+         message: Exception.message(exception),
+         details: %{exception: exception, stacktrace: __STACKTRACE__}
+       }}
+  catch
+    kind, reason ->
+      {:error,
+       %Error{
+         code: "PF8105",
+         category: :runtime,
+         operation: operation,
+         message: "#{kind}: #{inspect(reason)}",
+         details: %{kind: kind, reason: reason, stacktrace: __STACKTRACE__}
+       }}
   end
 
   defp await(token, pid, monitor, operation, timeout, on_timeout) do
@@ -76,6 +79,12 @@ defmodule PaperForge.Runtime.Guard do
 
         receive do
           {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
+        end
+
+        receive do
+          {^token, _} -> :ok
+        after
+          0 -> :ok
         end
 
         on_timeout.()

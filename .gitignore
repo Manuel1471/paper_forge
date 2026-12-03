@@ -7,10 +7,15 @@ erl_crash.dump
 *.ez
 *.beam
 /config/*.secret.exs
+.DS_Store
 .elixir_ls/
+.expert/
 
 .idea/
 
 paper_forge-*.tar
 /tmp/
 /output/
+benchmarks/results/*/raw/
+benchmarks/results/*/*.pid
+benchmarks/results/*/*.log

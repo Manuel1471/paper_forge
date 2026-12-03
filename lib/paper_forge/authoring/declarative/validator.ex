@@ -83,34 +83,40 @@ defmodule PaperForge.Declarative.Validator do
         [error(:invalid_font_fallbacks, "$.font_fallbacks", "must be an object")]
 
       true ->
-        Enum.flat_map(fonts, fn {name, definition} ->
-          path = "$.fonts.#{name}"
+        Enum.flat_map(fonts, &single_font_errors/1) ++
+          Enum.flat_map(fallbacks, &font_fallback_errors/1)
+    end
+  end
 
-          cond do
-            not is_map(definition) ->
-              [error(:invalid_font, path, "must be an object")]
+  defp single_font_errors({name, definition}) do
+    path = "$.fonts.#{name}"
 
-            not is_binary(definition["source"]) and not is_binary(definition["path"]) ->
-              [error(:missing_font_source, path, "requires source or path")]
+    cond do
+      not is_map(definition) ->
+        [error(:invalid_font, path, "must be an object")]
 
-            is_binary(definition["source"]) and is_binary(definition["path"]) ->
-              [error(:ambiguous_font_source, path, "source and path are mutually exclusive")]
+      not is_binary(definition["source"]) and not is_binary(definition["path"]) ->
+        [error(:missing_font_source, path, "requires source or path")]
 
-            true ->
-              unknown_keys(definition, @font_fields, path, :unknown_font_field)
-          end
-        end) ++
-          Enum.flat_map(fallbacks, fn {name, values} ->
-            if is_list(values) and Enum.all?(values, &is_binary/1),
-              do: [],
-              else: [
-                error(
-                  :invalid_font_fallback,
-                  "$.font_fallbacks.#{name}",
-                  "must be a list of font names"
-                )
-              ]
-          end)
+      is_binary(definition["source"]) and is_binary(definition["path"]) ->
+        [error(:ambiguous_font_source, path, "source and path are mutually exclusive")]
+
+      true ->
+        unknown_keys(definition, @font_fields, path, :unknown_font_field)
+    end
+  end
+
+  defp font_fallback_errors({name, values}) do
+    if is_list(values) and Enum.all?(values, &is_binary/1) do
+      []
+    else
+      [
+        error(
+          :invalid_font_fallback,
+          "$.font_fallbacks.#{name}",
+          "must be a list of font names"
+        )
+      ]
     end
   end
 
@@ -338,36 +344,39 @@ defmodule PaperForge.Declarative.Validator do
   defp format_errors(errors, _value, _definition, _path, _registry), do: errors
 
   defp variable_definition_errors(definitions) when is_map(definitions) do
-    Enum.flat_map(definitions, fn {name, definition} ->
-      if is_map(definition) do
-        type = Map.get(definition, "type", "any")
-
-        unknown_keys(definition, @variable_fields, "$.variables.#{name}", :unknown_schema_field) ++
-          if(type in @types,
-            do: [],
-            else: [
-              error(
-                :unknown_type,
-                "$.variables.#{name}.type",
-                "unsupported type #{inspect(type)}"
-              )
-            ]
-          ) ++
-          if(Map.get(definition, "format") in [nil | @formats],
-            do: [],
-            else: [error(:unknown_format, "$.variables.#{name}.format", "unsupported format")]
-          )
-      else
-        if definition in @types,
-          do: [],
-          else: [
-            error(:invalid_schema, "$.variables.#{name}", "schema must be an object or type name")
-          ]
-      end
-    end)
+    Enum.flat_map(definitions, &single_variable_definition_errors/1)
   end
 
   defp variable_definition_errors(_), do: []
+
+  defp single_variable_definition_errors({name, definition}) when is_map(definition) do
+    type = Map.get(definition, "type", "any")
+    path = "$.variables.#{name}"
+
+    unknown_keys(definition, @variable_fields, path, :unknown_schema_field) ++
+      variable_type_errors(type, path) ++
+      variable_format_errors(Map.get(definition, "format"), path)
+  end
+
+  defp single_variable_definition_errors({name, definition}) do
+    if definition in @types do
+      []
+    else
+      [error(:invalid_schema, "$.variables.#{name}", "schema must be an object or type name")]
+    end
+  end
+
+  defp variable_type_errors(type, _path) when type in @types, do: []
+
+  defp variable_type_errors(type, path) do
+    [error(:unknown_type, "#{path}.type", "unsupported type #{inspect(type)}")]
+  end
+
+  defp variable_format_errors(format, _path) when format in [nil | @formats], do: []
+
+  defp variable_format_errors(_format, path) do
+    [error(:unknown_format, "#{path}.format", "unsupported format")]
+  end
 
   defp component_file_errors(%{"kind" => "component"} = template) do
     errors =

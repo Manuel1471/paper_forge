@@ -103,6 +103,37 @@ pairs and non-UTF-8 values as Base64. The inspector does not modify its input.
 |> PaperForge.write!("output.pdf")
 ```
 
+### Encrypted Input With Rotation, Watermark, And Re-Encryption
+
+For protected files, open with the required password, perform inspections or transformations, and write out either decrypted or re-encrypted with fresh permissions:
+
+```elixir
+password = System.fetch_env!("PDF_INPUT_PASSWORD")
+
+{:ok, pdf} = PaperForge.open("confidential_input.pdf", password: password)
+{:ok, _analysis} = PaperForge.analyze(pdf)
+
+transformed =
+  pdf
+  |> PaperForge.rotate_pages([1], 90)
+  |> PaperForge.add_watermark("REVIEW COPY", opacity: 0.18, size: 40, angle: 35)
+  |> PaperForge.update_metadata(title: "Reviewed confidential contract")
+
+# Option A: Write unencrypted output
+PaperForge.write!(transformed, "reviewed_plain.pdf")
+
+# Option B: Re-encrypt with fresh AES-256 permissions
+PaperForge.write!(transformed, "reviewed_protected.pdf",
+  security: [
+    user_password: System.fetch_env!("PDF_USER_PASSWORD"),
+    owner_password: System.fetch_env!("PDF_OWNER_PASSWORD"),
+    permissions: [print: :low_resolution, copy: false, modify: false]
+  ]
+)
+```
+
+Opening an encrypted PDF does not implicitly carry old passwords into output unless `security:` options are explicitly supplied at write time.
+
 All page numbers are one-based. Invalid selections and rotations raise.
 `rotate_pages/3` adds a multiple of 90 degrees to the inherited rotation.
 `update_metadata/2` changes only supplied Info fields; unrelated entries survive.

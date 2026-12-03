@@ -6,6 +6,7 @@ defmodule PaperForge.Document do
   metadata, compression configuration, and indirect-object numbering.
   """
 
+  alias PaperForge.Cache
   alias PaperForge.Document.Objects, as: DocumentObjects
   alias PaperForge.Font
   alias PaperForge.FontError
@@ -61,7 +62,11 @@ defmodule PaperForge.Document do
             components: %{},
             image_registry: nil,
             compress: @default_compression,
-            limits: Limits.defaults(),
+            limits: %{
+              max_objects: 500_000,
+              max_uncompressed_stream_bytes: 50_000_000,
+              max_recursion_depth: 100
+            },
             named_destinations: %{},
             outlines_reference: nil,
             last_outline_reference: nil,
@@ -70,6 +75,7 @@ defmodule PaperForge.Document do
   @type t :: %__MODULE__{
           source_info: map(),
           objects: %{optional(pos_integer()) => Object.t()},
+          form_appearance_options: %{optional(pos_integer()) => keyword()},
           next_object_id: pos_integer(),
           root_reference: Reference.t(),
           pages_reference: Reference.t(),
@@ -319,19 +325,18 @@ defmodule PaperForge.Document do
 
       true ->
         options = Map.fetch!(templates, name)
+        merge_parent_template(templates, options, name, seen)
+    end
+  end
 
-        case Keyword.get(options, :extends) do
-          nil ->
-            {:ok, Keyword.delete(options, :extends)}
+  defp merge_parent_template(templates, options, name, seen) do
+    case Keyword.get(options, :extends) do
+      nil ->
+        {:ok, Keyword.delete(options, :extends)}
 
-          parent ->
-            case resolve_page_template(templates, parent, MapSet.put(seen, name)) do
-              {:ok, inherited} ->
-                {:ok, Keyword.merge(inherited, Keyword.delete(options, :extends))}
-
-              error ->
-                error
-            end
+      parent ->
+        with {:ok, inherited} <- resolve_page_template(templates, parent, MapSet.put(seen, name)) do
+          {:ok, Keyword.merge(inherited, Keyword.delete(options, :extends))}
         end
     end
   end
@@ -416,17 +421,23 @@ defmodule PaperForge.Document do
   defp font_supports_text?(document, font_key, text) do
     case FontRegistry.fetch(document.font_registry, font_key) do
       {:ok, %{kind: :truetype} = font} ->
-        text
-        |> String.to_charlist()
-        |> Enum.all?(fn codepoint ->
-          codepoint in [?\n, ?\r] or match?({:ok, _}, TrueType.glyph_id(font, codepoint))
-        end)
+        true_type_supports_text?(text, font)
 
       {:ok, %{kind: :builtin}} ->
         true
 
       :error ->
         false
+    end
+  end
+
+  defp true_type_supports_text?(<<>>, _font), do: true
+
+  defp true_type_supports_text?(<<codepoint::utf8, rest::binary>>, font) do
+    if codepoint in [?\n, ?\r] or match?({:ok, _}, TrueType.glyph_id(font, codepoint)) do
+      true_type_supports_text?(rest, font)
+    else
+      false
     end
   end
 
@@ -611,40 +622,21 @@ defmodule PaperForge.Document do
 
     case font.kind do
       :truetype ->
-        glyph_ids =
-          text
-          |> String.to_charlist()
-          |> Enum.reject(&(&1 in [?\n, ?\r]))
-          |> Enum.map(fn codepoint ->
-            case TrueType.glyph_id(font, codepoint) do
-              {:ok, glyph_id} ->
-                glyph_id
+        case collect_used_glyphs(text, font, font_key, font.used_glyphs, false) do
+          {_used_glyphs, false} ->
+            # Repeated text is common in tables and page templates. The subset,
+            # widths, and ToUnicode map are already current in this case.
+            {document, font}
 
-              :error ->
-                raise FontError, {:missing_glyph, font_key, codepoint}
-            end
-          end)
+          {used_glyphs, true} ->
+            font = %{font | used_glyphs: used_glyphs}
 
-        used_glyphs =
-          Enum.reduce(
-            glyph_ids,
-            font.used_glyphs,
-            &MapSet.put(&2, &1)
-          )
+            document =
+              document
+              |> put_font(font)
+              |> update_true_type_subset(font)
 
-        if MapSet.equal?(used_glyphs, font.used_glyphs) do
-          # Repeated text is common in tables and page templates. The subset,
-          # widths, and ToUnicode map are already current in this case.
-          {document, font}
-        else
-          font = %{font | used_glyphs: used_glyphs}
-
-          document =
-            document
-            |> put_font(font)
-            |> update_true_type_subset(font)
-
-          {document, font}
+            {document, font}
         end
 
       :builtin ->
@@ -652,6 +644,40 @@ defmodule PaperForge.Document do
           document,
           font
         }
+    end
+  end
+
+  defp collect_used_glyphs(<<>>, _font, _font_key, used_glyphs, changed?) do
+    {used_glyphs, changed?}
+  end
+
+  defp collect_used_glyphs(<<codepoint, rest::binary>>, font, font_key, used_glyphs, changed?)
+       when codepoint in [?\n, ?\r] do
+    collect_used_glyphs(rest, font, font_key, used_glyphs, changed?)
+  end
+
+  defp collect_used_glyphs(
+         <<codepoint::utf8, rest::binary>>,
+         font,
+         font_key,
+         used_glyphs,
+         changed?
+       ) do
+    case TrueType.glyph_id(font, codepoint) do
+      {:ok, glyph_id} ->
+        {next_used, next_changed?} = record_glyph(used_glyphs, glyph_id, changed?)
+        collect_used_glyphs(rest, font, font_key, next_used, next_changed?)
+
+      :error ->
+        raise FontError, {:missing_glyph, font_key, codepoint}
+    end
+  end
+
+  defp record_glyph(used_glyphs, glyph_id, changed?) do
+    if MapSet.member?(used_glyphs, glyph_id) do
+      {used_glyphs, changed?}
+    else
+      {MapSet.put(used_glyphs, glyph_id), true}
     end
   end
 
@@ -903,8 +929,22 @@ defmodule PaperForge.Document do
     data =
       true_type_data!(options)
 
-    true_type =
-      TrueType.parse!(data)
+    font_hash =
+      :crypto.hash(:sha256, data)
+
+    {true_type, cid_map_iodata} =
+      Cache.fetch(:font, font_hash, fn ->
+        parsed = TrueType.parse!(data)
+
+        cid_map =
+          parsed.unicode_to_cid
+          |> Enum.sort_by(&elem(&1, 1))
+          |> Enum.map(fn {codepoint, _cid} ->
+            <<Map.fetch!(parsed.unicode_to_gid, codepoint)::16-big>>
+          end)
+
+        {parsed, [<<0, 0>> | cid_map]}
+      end)
 
     resource_name =
       FontRegistry.next_resource_name(document.font_registry)
@@ -947,15 +987,8 @@ defmodule PaperForge.Document do
         descriptor_dictionary
       )
 
-    cid_map =
-      true_type.unicode_to_cid
-      |> Enum.sort_by(&elem(&1, 1))
-      |> Enum.map(fn {codepoint, _cid} ->
-        <<Map.fetch!(true_type.unicode_to_gid, codepoint)::16-big>>
-      end)
-
     {document, cid_map_reference} =
-      add_object(document, Stream.new([<<0, 0>> | cid_map], filters: [:flate]))
+      add_object(document, Stream.new(cid_map_iodata, filters: [:flate]))
 
     cid_font_dictionary = %{
       "Type" => {:name, "Font"},

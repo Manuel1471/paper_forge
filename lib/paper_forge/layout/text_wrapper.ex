@@ -8,9 +8,12 @@ defmodule PaperForge.TextWrapper do
 
   alias PaperForge.TextMetrics
 
+  @ascii_whitespace [" ", "\t", "\r", "\n", "\v", "\f"]
+
   @type option ::
           {:width, number()}
           | {:font, atom()}
+          | {:font_instance, PaperForge.Font.t() | nil}
           | {:size, number()}
           | {:hyphenate, boolean()}
 
@@ -30,94 +33,137 @@ defmodule PaperForge.TextWrapper do
   def wrap(text, options)
       when is_binary(text) and is_list(options) do
     width = Keyword.fetch!(options, :width)
-
     validate_width!(width)
 
+    {font, size, space_em} = TextMetrics.prepare_wrap(options)
+
+    ctx = %{
+      width: width,
+      font: font,
+      size: size,
+      space_em: space_em,
+      hyphenate?: Keyword.get(options, :hyphenate, false)
+    }
+
     text
-    |> String.split("\n", trim: false)
-    |> Enum.flat_map(fn paragraph ->
-      wrap_paragraph(paragraph, options)
-    end)
+    |> :binary.split("\n", [:global])
+    |> Enum.flat_map(&wrap_paragraph(&1, ctx))
   end
 
-  defp wrap_paragraph("", _options) do
-    [""]
-  end
+  defp wrap_paragraph("", _ctx), do: [""]
 
-  defp wrap_paragraph(paragraph, options) do
+  defp wrap_paragraph(paragraph, ctx) do
     paragraph
-    |> String.split(~r/\s+/u, trim: true)
-    |> Enum.reduce([], fn word, lines ->
-      append_word(lines, word, options)
-    end)
-    |> Enum.reverse()
+    |> split_words()
+    |> wrap_words(ctx)
   end
 
-  defp append_word([], word, options) do
-    word
-    |> split_long_word(options)
-    |> Enum.reverse()
-  end
-
-  defp append_word([current_line | remaining_lines], word, options) do
-    candidate =
-      if current_line == "" do
-        word
-      else
-        current_line <> " " <> word
-      end
-
-    if fits?(candidate, options) do
-      [candidate | remaining_lines]
+  defp split_words(paragraph) do
+    if ascii_only?(paragraph) do
+      :binary.split(paragraph, @ascii_whitespace, [:global, :trim_all])
     else
-      word
-      |> split_long_word(options)
-      |> Enum.reduce(
-        [current_line | remaining_lines],
-        fn part, lines ->
-          [part | lines]
-        end
-      )
+      String.split(paragraph, ~r/\s+/u, trim: true)
     end
   end
 
-  defp split_long_word(word, options) do
-    if fits?(word, options) do
-      [word]
-    else
-      hyphenate? = Keyword.get(options, :hyphenate, false)
+  defp ascii_only?(<<>>), do: true
+  defp ascii_only?(<<byte, rest::binary>>) when byte < 128, do: ascii_only?(rest)
+  defp ascii_only?(_binary), do: false
 
+  defp wrap_words(words, ctx) do
+    {completed_reversed, current_reversed, _current_em} =
+      Enum.reduce(words, {[], [], 0}, fn word, state ->
+        append_word(state, word, ctx)
+      end)
+
+    case current_reversed do
+      [] -> Enum.reverse(completed_reversed)
+      _ -> Enum.reverse([join_words_reversed(current_reversed) | completed_reversed])
+    end
+  end
+
+  defp append_word({completed_reversed, [], _current_em}, word, ctx) do
+    place_word_on_fresh_line(completed_reversed, word, ctx)
+  end
+
+  defp append_word({completed_reversed, current_reversed, current_em}, word, ctx) do
+    word_em = TextMetrics.em_width(word, ctx.font)
+    candidate_em = current_em + ctx.space_em + word_em
+
+    if em_fits?(candidate_em, ctx) do
+      {completed_reversed, [word | current_reversed], candidate_em}
+    else
+      completed_line = join_words_reversed(current_reversed)
+      place_word_on_fresh_line([completed_line | completed_reversed], word, word_em, ctx)
+    end
+  end
+
+  defp place_word_on_fresh_line(completed_reversed, word, ctx) do
+    word_em = TextMetrics.em_width(word, ctx.font)
+    place_word_on_fresh_line(completed_reversed, word, word_em, ctx)
+  end
+
+  defp place_word_on_fresh_line(completed_reversed, word, word_em, ctx) do
+    if em_fits?(word_em, ctx) do
+      {completed_reversed, [word], word_em}
+    else
+      [last_part | earlier_reversed] = word |> split_long_word(ctx) |> Enum.reverse()
+      last_em = TextMetrics.em_width(last_part, ctx.font)
+      {earlier_reversed ++ completed_reversed, [last_part], last_em}
+    end
+  end
+
+  defp join_words_reversed([word]), do: word
+
+  defp join_words_reversed(words_reversed) do
+    words_reversed
+    |> Enum.reverse()
+    |> Enum.intersperse(" ")
+    |> IO.iodata_to_binary()
+  end
+
+  defp split_long_word(word, ctx) do
+    dash_em = if ctx.hyphenate?, do: TextMetrics.em_width("-", ctx.font), else: 0
+
+    {completed_reversed, current_reversed, _current_em} =
       word
       |> String.graphemes()
-      |> Enum.reduce([""], fn grapheme, [current | rest] ->
-        candidate = current <> grapheme
-
-        hyphenated_candidate =
-          if hyphenate? and current != "", do: candidate <> "-", else: candidate
+      |> Enum.reduce({[], [], 0}, fn grapheme, {completed, current, current_em} ->
+        grapheme_em = TextMetrics.em_width(grapheme, ctx.font)
 
         cond do
-          current == "" ->
-            [candidate | rest]
+          current == [] ->
+            {completed, [grapheme], grapheme_em}
 
-          fits?(hyphenated_candidate, options) ->
-            [candidate | rest]
+          em_fits?(current_em + grapheme_em + dash_em, ctx) ->
+            {completed, [grapheme | current], current_em + grapheme_em}
 
           true ->
-            previous = if hyphenate?, do: current <> "-", else: current
-            [grapheme, previous | rest]
+            previous = finalize_split_part(current, ctx.hyphenate?)
+            {[previous | completed], [grapheme], grapheme_em}
         end
       end)
-      |> Enum.reverse()
+
+    case current_reversed do
+      [] ->
+        Enum.reverse(completed_reversed)
+
+      _ ->
+        last = current_reversed |> Enum.reverse() |> IO.iodata_to_binary()
+        Enum.reverse([last | completed_reversed])
     end
   end
 
-  defp fits?(text, options) do
-    TextMetrics.line_width(
-      text,
-      font: Keyword.get(options, :font, :helvetica),
-      font_instance: Keyword.get(options, :font_instance),
-      size: Keyword.get(options, :size, 12)
-    ) <= Keyword.fetch!(options, :width)
+  defp finalize_split_part(graphemes_reversed, true) do
+    ["-" | graphemes_reversed] |> Enum.reverse() |> IO.iodata_to_binary()
+  end
+
+  defp finalize_split_part(graphemes_reversed, false) do
+    graphemes_reversed |> Enum.reverse() |> IO.iodata_to_binary()
+  end
+
+  defp em_fits?(em, %{size: size, width: width}) do
+    em * size / 1000 <= width
   end
 
   defp validate_width!(width)

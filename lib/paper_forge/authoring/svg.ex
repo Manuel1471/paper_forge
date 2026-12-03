@@ -288,71 +288,78 @@ defmodule PaperForge.SVG do
     end
   end
 
-  defp parse_path_tokens(tokens, command, {x, y} = point, start, acc) do
+  defp parse_path_tokens(tokens, command, point, start, acc) do
     relative? = command == String.downcase(command)
+    {values, rest} = take_numbers(tokens, command_arity(command))
 
-    case {command, take_numbers(tokens, command_arity(command))} do
-      {command, {values, rest}} when command in ["M", "m"] ->
-        [px, py] = values
-        target = absolute_point(px, py, point, relative?)
-        next_command = if command == "m", do: "l", else: "L"
+    case apply_path_command(command, values, point, start, relative?, acc) do
+      {:ok, next_command, next_point, next_start, next_acc} ->
+        parse_path_tokens(rest, next_command, next_point, next_start, next_acc)
 
-        parse_path_tokens(rest, next_command, target, target, [
-          {:move_to, elem(target, 0), elem(target, 1)} | acc
-        ])
-
-      {command, {values, rest}} when command in ["L", "l"] ->
-        [px, py] = values
-        target = absolute_point(px, py, point, relative?)
-
-        parse_path_tokens(rest, command, target, start, [
-          {:line_to, elem(target, 0), elem(target, 1)} | acc
-        ])
-
-      {command, {[value], rest}} when command in ["H", "h"] ->
-        target = if relative?, do: {x + value, y}, else: {value, y}
-
-        parse_path_tokens(rest, command, target, start, [
-          {:line_to, elem(target, 0), elem(target, 1)} | acc
-        ])
-
-      {command, {[value], rest}} when command in ["V", "v"] ->
-        target = if relative?, do: {x, y + value}, else: {x, value}
-
-        parse_path_tokens(rest, command, target, start, [
-          {:line_to, elem(target, 0), elem(target, 1)} | acc
-        ])
-
-      {command, {[x1, y1, x2, y2, x3, y3], rest}} when command in ["C", "c"] ->
-        p1 = absolute_point(x1, y1, point, relative?)
-        p2 = absolute_point(x2, y2, point, relative?)
-        p3 = absolute_point(x3, y3, point, relative?)
-
-        segment =
-          {:curve_to, elem(p1, 0), elem(p1, 1), elem(p2, 0), elem(p2, 1), elem(p3, 0),
-           elem(p3, 1)}
-
-        parse_path_tokens(rest, command, p3, start, [segment | acc])
-
-      {command, {[x1, y1, x2, y2], rest}} when command in ["Q", "q"] ->
-        control = absolute_point(x1, y1, point, relative?)
-        target = absolute_point(x2, y2, point, relative?)
-        c1 = {x + 2.0 / 3.0 * (elem(control, 0) - x), y + 2.0 / 3.0 * (elem(control, 1) - y)}
-
-        c2 =
-          {elem(target, 0) + 2.0 / 3.0 * (elem(control, 0) - elem(target, 0)),
-           elem(target, 1) + 2.0 / 3.0 * (elem(control, 1) - elem(target, 1))}
-
-        segment =
-          {:curve_to, elem(c1, 0), elem(c1, 1), elem(c2, 0), elem(c2, 1), elem(target, 0),
-           elem(target, 1)}
-
-        parse_path_tokens(rest, command, target, start, [segment | acc])
-
-      _ ->
+      :halt ->
         acc
     end
   end
+
+  defp apply_path_command(command, [px, py], point, _start, relative?, acc)
+       when command in ["M", "m"] do
+    target = absolute_point(px, py, point, relative?)
+    next_command = if command == "m", do: "l", else: "L"
+
+    {:ok, next_command, target, target, [{:move_to, elem(target, 0), elem(target, 1)} | acc]}
+  end
+
+  defp apply_path_command(command, [px, py], point, start, relative?, acc)
+       when command in ["L", "l"] do
+    target = absolute_point(px, py, point, relative?)
+
+    {:ok, command, target, start, [{:line_to, elem(target, 0), elem(target, 1)} | acc]}
+  end
+
+  defp apply_path_command(command, [value], {x, y}, start, relative?, acc)
+       when command in ["H", "h"] do
+    target = if relative?, do: {x + value, y}, else: {value, y}
+
+    {:ok, command, target, start, [{:line_to, elem(target, 0), elem(target, 1)} | acc]}
+  end
+
+  defp apply_path_command(command, [value], {x, y}, start, relative?, acc)
+       when command in ["V", "v"] do
+    target = if relative?, do: {x, y + value}, else: {x, value}
+
+    {:ok, command, target, start, [{:line_to, elem(target, 0), elem(target, 1)} | acc]}
+  end
+
+  defp apply_path_command(command, [x1, y1, x2, y2, x3, y3], point, start, relative?, acc)
+       when command in ["C", "c"] do
+    p1 = absolute_point(x1, y1, point, relative?)
+    p2 = absolute_point(x2, y2, point, relative?)
+    p3 = absolute_point(x3, y3, point, relative?)
+
+    segment =
+      {:curve_to, elem(p1, 0), elem(p1, 1), elem(p2, 0), elem(p2, 1), elem(p3, 0), elem(p3, 1)}
+
+    {:ok, command, p3, start, [segment | acc]}
+  end
+
+  defp apply_path_command(command, [x1, y1, x2, y2], {x, y} = point, start, relative?, acc)
+       when command in ["Q", "q"] do
+    control = absolute_point(x1, y1, point, relative?)
+    target = absolute_point(x2, y2, point, relative?)
+    c1 = {x + 2.0 / 3.0 * (elem(control, 0) - x), y + 2.0 / 3.0 * (elem(control, 1) - y)}
+
+    c2 =
+      {elem(target, 0) + 2.0 / 3.0 * (elem(control, 0) - elem(target, 0)),
+       elem(target, 1) + 2.0 / 3.0 * (elem(control, 1) - elem(target, 1))}
+
+    segment =
+      {:curve_to, elem(c1, 0), elem(c1, 1), elem(c2, 0), elem(c2, 1), elem(target, 0),
+       elem(target, 1)}
+
+    {:ok, command, target, start, [segment | acc]}
+  end
+
+  defp apply_path_command(_command, _values, _point, _start, _relative?, _acc), do: :halt
 
   defp command_arity(command) when command in ["H", "h", "V", "v"], do: 1
   defp command_arity(command) when command in ["M", "m", "L", "l"], do: 2

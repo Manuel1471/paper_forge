@@ -9,6 +9,7 @@ defmodule PaperForge.Telemetry do
   - `[:paperforge, :render, :exception]`
   - `[:paperforge, :batch, :job]`
   - `[:paperforge, :batch, :complete]`
+  - `[:paperforge, :circuit_breaker, :open]`
   """
 
   alias PaperForge.Document
@@ -18,6 +19,7 @@ defmodule PaperForge.Telemetry do
   @render_exception [:paperforge, :render, :exception]
   @batch_job [:paperforge, :batch, :job]
   @batch_complete [:paperforge, :batch, :complete]
+  @circuit_breaker_open [:paperforge, :circuit_breaker, :open]
 
   @spec render(Document.t(), term(), (-> term())) :: term()
   def render(%Document{} = document, output, function)
@@ -81,9 +83,26 @@ defmodule PaperForge.Telemetry do
     :telemetry.execute(@batch_complete, measurements, metadata)
   end
 
+  @doc "Emits a telemetry event when a circuit breaker opens for a resource."
+  @spec circuit_breaker_open(term(), pos_integer(), pos_integer()) :: :ok
+  def circuit_breaker_open(resource, failures, retry_after_ms) do
+    :telemetry.execute(
+      @circuit_breaker_open,
+      %{failures: failures, retry_after_ms: retry_after_ms},
+      %{resource: resource}
+    )
+  end
+
   @spec events() :: [[atom()]]
   def events do
-    [@render_start, @render_stop, @render_exception, @batch_job, @batch_complete]
+    [
+      @render_start,
+      @render_stop,
+      @render_exception,
+      @batch_job,
+      @batch_complete,
+      @circuit_breaker_open
+    ]
   end
 
   defp emit_exception(metadata, started_at, before, kind, reason, stacktrace) do

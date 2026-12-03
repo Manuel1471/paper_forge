@@ -44,6 +44,51 @@ BEAM-wide memory sampling, reductions, garbage collections, and failures.
   when attributing memory to an individual render.
 - Require byte-identical output for deterministic benchmark inputs.
 
+## Controlled A/B optimization results for 1.5.1
+
+These controlled A/B measurements compare **"Before"** — commit `8862c05` (prior to the `1.5.1` runtime, cache, and hot-path optimizations) — against **"1.5.1"** — the optimized `1.5.1` release — in isolated BEAM VMs on the same host (`Elixir 1.20.2`, `OTP 29`, `10` schedulers, `MIX_ENV=prod`), verifying **100% byte-for-byte identical PDF output** across all 8 workloads.
+
+To reproduce both legs locally:
+
+```bash
+MIX_ENV=prod mix run benchmarks/ab_compare.exs -- baseline 8862c05
+MIX_ENV=prod mix run benchmarks/ab_compare.exs -- optimized
+```
+
+### Table 1 — Latency, p95, and Speedup
+
+| Workload | Median (Before) | Median (1.5.1) | Change | Speedup | p95 (Before → 1.5.1) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Official `small` (25 rows, 2 pages) | 2.10 ms | 2.10 ms | 0.0% | 1.00x | 2.37 → 2.31 ms (-2.5%) |
+| Official `medium` (500 rows, 18 pages) | 49.06 ms | 45.62 ms | -7.0% | 1.08x | 50.26 → 46.26 ms (-8.0%) |
+| Official `large` (5,000 rows, 179 pages) | 804.56 ms | 703.99 ms | -12.5% | 1.14x | 848.72 → 756.57 ms (-10.9%) |
+| Wrapped prose table (1,500 multiline rows) | 324.59 ms | 216.00 ms | -33.5% | 1.50x | 348.17 → 267.59 ms (-23.1%) |
+| TrueType multilingual (1,000 lines, `SFNSMono.ttf`) | 28.74 ms | 22.39 ms | -22.1% | 1.28x | 29.54 → 26.42 ms (-10.6%) |
+| 40 concurrent ephemeral jobs (`c=8`, `.paperforge` + TrueType) | 191.11 ms (209/s) | 137.03 ms (292/s) | -28.3% | 1.39x | 192.15 → 161.30 ms (-16.1%) |
+| 200 concurrent PDF parses (`c=8`, `Interoperability.parse_pdf/2`) | 12.38 ms (16.1k/s) | 11.62 ms (17.2k/s) | -6.1% | 1.07x | 13.11 → 12.02 ms (-8.3%) |
+| Pure PDF serialization (`Serializer.encode/1`, 9,000 objects) | 14.59 ms | 2.53 ms | -82.7% | 5.77x | 14.99 → 3.62 ms (-75.9%) |
+
+### Table 2 — BEAM Reductions, Reclaimed GC Words, and Byte Determinism
+
+| Workload | Reductions (Before → 1.5.1) | Reclaimed GC Words (Before → 1.5.1) | GC Reduction | Output Bytes (Before / 1.5.1) |
+| --- | ---: | ---: | ---: | ---: |
+| Official `small` (25 rows) | 317k → 298k (-6.2%) | 365k → 324k | -11.1% | 4,536 / 4,536 |
+| Official `medium` (500 rows) | 5.34M → 5.13M (-3.9%) | 6.55M → 6.09M | -7.0% | 62,416 / 62,416 |
+| Official `large` (5,000 rows) | 55.38M → 52.08M (-6.0%) | 74.61M → 61.03M | -18.2% (~108 MB) | 616,481 / 616,481 |
+| Wrapped prose table (1,500 rows) | 23.85M → 23.85M (0.0%) | 30.41M → 22.93M | -24.6% (~60 MB) | 262,077 / 262,077 |
+| TrueType 1,000 multilingual lines | 7.45M → 6.59M (-11.5%) | 3.01M → 2.15M | -28.4% | 77,012 / 77,012 |
+| 40 ephemeral jobs (`.paperforge` + TTF) | — | 94.84M → 72.96M | -23.1% (~175 MB) | 84,614 / 84,614 |
+| 200 concurrent PDF parses (`c=8`) | — | 5.89M → 5.94M | +0.7% | 15,459 / 15,459 |
+| `Serializer.encode/1` (9,000 objects) | 1.84M → 1.04M (-43.2%) | 1.84M → 0.48M | -73.7% | 424,679 / 424,679 |
+
+### Optimization Summary
+
+These improvements were achieved through four concrete architectural refinements:
+1. **Zero-copy serialization (`Serializer`)**: Single-pass escaping and iodata folding without intermediate binary allocations (`5.77x` speedup, `-73.7%` GC words).
+2. **Linear text measurement (`TextWrapper` & `WinAnsi`)**: `O(N)` em-width accumulation and zero-copy ASCII encoding (`-33.5%` latency on multi-line wrapped prose).
+3. **Supervised shared `:ets` cache (`PaperForge.Cache`)**: `read_concurrency: true` sharing compiled `.paperforge` templates and parsed TrueType subset metrics across ephemeral workers (`1.39x` throughput).
+4. **Lock-free Runtime guards (`CircuitBreaker` & `Guard`)**: Atomic `:ets` reads and optimized same-process execution for `timeout: :infinity`.
+
 ## Reference results for 1.4.4
 
 The following runs make the performance discussion concrete without pretending
@@ -117,13 +162,15 @@ also materially increase per-job latency and memory pressure.
 
 ## Release quality checks
 
-Before the 1.4.4 reference measurements, the repository passed:
+For the `1.5.1` release, the repository passed:
 
 | Check | Result |
 | --- | --- |
 | `mix format --check-formatted` | Passed |
 | `mix compile --warnings-as-errors` | Passed |
-| `mix test` | 280 tests passed, including 1 property test |
+| `mix test` | 477 tests and properties passed (8 properties, 469 tests) |
+| `mix credo --strict` | Passed (0 issues) |
+| `mix docs --warnings-as-errors` | Passed |
 | `mix hex.build` | Passed |
 
 The test suite covers deterministic output, validation and diagnostics,

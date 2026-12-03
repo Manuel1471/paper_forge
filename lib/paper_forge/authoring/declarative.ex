@@ -35,6 +35,7 @@ defmodule PaperForge.Declarative do
     max_data_bytes: 10_000_000
   }
   @option_keys ~w(
+    header_font header_size header_line_height padding_x padding_y
     icon icon_size icon_gap columns shape offset_x offset_y underline strikethrough caption_size caption_color
     quiet_zone align background_color borders caption cell_height color colors column_gap column_widths
     compress count default_font destination even_footer even_header extends fill_color fit
@@ -302,17 +303,7 @@ defmodule PaperForge.Declarative do
   end
 
   defp fetch_or_compile(key, source, data, options) do
-    case Cache.fetch(key) do
-      {:ok, compiled} -> {:ok, compiled}
-      :error -> compile_and_cache(key, source, data, options)
-    end
-  end
-
-  defp compile_and_cache(key, source, data, options) do
-    case compile(source, data, options) do
-      {:ok, compiled} -> {:ok, Cache.put(key, compiled)}
-      error -> error
-    end
+    Cache.fetch_ok(key, fn -> compile(source, data, options) end)
   end
 
   @doc "Compiles and renders a declarative template through the normal layout engine."
@@ -1215,20 +1206,24 @@ defmodule PaperForge.Declarative do
 
   defp bibliography_entry(entry), do: to_text(entry)
 
+  @annotation_types %{
+    "note" => :note,
+    "highlight" => :highlight,
+    "underline" => :underline,
+    "strikeout" => :strikeout,
+    "stamp" => :stamp,
+    "free_text" => :free_text,
+    "square" => :square,
+    "circle" => :circle,
+    "ink" => :ink,
+    "file_attachment" => :file_attachment
+  }
+
   defp annotation_type(value) do
-    case to_string(value) do
-      "note" -> :note
-      "highlight" -> :highlight
-      "underline" -> :underline
-      "strikeout" -> :strikeout
-      "stamp" -> :stamp
-      "free_text" -> :free_text
-      "square" -> :square
-      "circle" -> :circle
-      "ink" -> :ink
-      "file_attachment" -> :file_attachment
-      other -> raise ArgumentError, "unsupported annotation type #{inspect(other)}"
-    end
+    type_name = to_string(value)
+
+    Map.get(@annotation_types, type_name) ||
+      raise ArgumentError, "unsupported annotation type #{inspect(type_name)}"
   end
 
   defp compile_forms(forms, font_keys, system, context) when is_list(forms) do
@@ -1422,7 +1417,7 @@ defmodule PaperForge.Declarative do
        do: value
 
   defp option_value(value, key, font_keys)
-       when key in [:font, :default_font] and is_binary(value),
+       when key in [:font, :default_font, :header_font] and is_binary(value),
        do: font_key(value, font_keys)
 
   defp option_value([width, height], :size, _font_keys)

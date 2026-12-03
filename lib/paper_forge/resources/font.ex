@@ -124,7 +124,7 @@ defmodule PaperForge.Font do
   @doc """
   Creates a registered TrueType font.
   """
-  @spec true_type(atom(), map(), binary(), Reference.t()) :: t()
+  @spec true_type(atom(), map(), binary(), Reference.t(), keyword()) :: t()
   def true_type(
         key,
         font,
@@ -136,6 +136,18 @@ defmodule PaperForge.Font do
              is_map(font) and
              is_binary(resource_name) and
              byte_size(resource_name) > 0 do
+    data_hash =
+      Map.get_lazy(font, :data_hash, fn ->
+        :crypto.hash(
+          :sha256,
+          :erlang.term_to_binary({
+            Map.fetch!(font, :unicode_to_gid),
+            Map.fetch!(font, :widths),
+            Map.fetch!(font, :units_per_em)
+          })
+        )
+      end)
+
     %__MODULE__{
       key: key,
       base_font: Map.fetch!(font, :postscript_name),
@@ -153,16 +165,7 @@ defmodule PaperForge.Font do
       cid_font_reference: Keyword.get(options, :cid_font_reference),
       to_unicode_reference: Keyword.get(options, :to_unicode_reference),
       used_glyphs: Keyword.get(options, :used_glyphs, MapSet.new()),
-      metrics_id:
-        {:truetype, key,
-         :crypto.hash(
-           :sha256,
-           :erlang.term_to_binary({
-             Map.fetch!(font, :unicode_to_gid),
-             Map.fetch!(font, :widths),
-             Map.fetch!(font, :units_per_em)
-           })
-         )}
+      metrics_id: {:truetype, key, data_hash}
     }
   end
 
