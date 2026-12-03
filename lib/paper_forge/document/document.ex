@@ -62,7 +62,11 @@ defmodule PaperForge.Document do
             components: %{},
             image_registry: nil,
             compress: @default_compression,
-            limits: Limits.defaults(),
+            limits: %{
+              max_objects: 500_000,
+              max_uncompressed_stream_bytes: 50_000_000,
+              max_recursion_depth: 100
+            },
             named_destinations: %{},
             outlines_reference: nil,
             last_outline_reference: nil,
