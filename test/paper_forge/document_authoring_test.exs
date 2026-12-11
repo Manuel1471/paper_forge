@@ -217,10 +217,33 @@ defmodule PaperForge.DocumentAuthoringTest do
         height: 80
       )
 
-    bars = for {:rectangle, options} <- page.operations, do: options
-    tallest = Enum.max_by(bars, & &1[:height])
+    bars =
+      Enum.flat_map(page.operations, fn
+        {:rectangle, options} ->
+          [%{y: options[:y], height: options[:height]}]
+
+        {:path, segments, options} ->
+          if options[:fill] do
+            ys =
+              Enum.flat_map(segments, fn
+                {:move_to, _x, y} -> [y]
+                {:line_to, _x, y} -> [y]
+                {:curve_to, _x1, y1, _x2, y2, _x3, y3} -> [y1, y2, y3]
+                _ -> []
+              end)
+
+            [%{y: Enum.min(ys), height: Enum.max(ys) - Enum.min(ys)}]
+          else
+            []
+          end
+
+        _ ->
+          []
+      end)
+
+    tallest = Enum.max_by(bars, & &1.height)
     {:text, "18", label} = Enum.find(page.operations, &match?({:text, "18", _}, &1))
-    assert label[:y] < tallest[:y]
+    assert label[:y] < tallest.y
     assert label[:y] - label[:size] >= 30
   end
 

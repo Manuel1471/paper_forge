@@ -331,6 +331,150 @@
         "color": {"type": "string"}
       }
     },
+    "textOptions": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "font": {"type": "string"},
+        "size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "color": {"type": "string"},
+        "align": {"enum": ["left", "center", "right", "justify"]},
+        "line_height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "weight": {"enum": ["regular", "bold"]},
+        "style": {"enum": ["italic", "oblique"]},
+        "underline": {"type": "boolean"},
+        "strikethrough": {"type": "boolean"},
+        "widow_lines": {"type": "integer", "minimum": 1},
+        "orphan_lines": {"type": "integer", "minimum": 1},
+        "hyphenate": {"type": "boolean"},
+        "background_color": {"type": "string"},
+        "padding": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "level": {"type": "integer", "minimum": 1}
+      }
+    },
+    "chartOptions": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "chart_type": {"enum": ["bar", "horizontal_bar", "line", "area", "scatter", "pie", "donut"]},
+        "width": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "color": {"type": "string"},
+        "colors": {"type": "array", "items": {"type": "string"}},
+        "fill_color": {"type": "string"},
+        "background_color": {"type": "string"},
+        "border_color": {"type": "string"},
+        "border_width": {"type": "number", "minimum": 0},
+        "border_radius": {"type": "number", "minimum": 0},
+        "grid_color": {"type": "string"},
+        "axis_color": {"type": "string"},
+        "label_color": {"type": "string"},
+        "show_values": {"type": "boolean"},
+        "show_legend": {"type": "boolean"},
+        "show_axes": {"type": "boolean"},
+        "show_grid": {"type": "boolean"},
+        "line_width": {"type": "number", "minimum": 0},
+        "point_radius": {"type": "number", "minimum": 0},
+        "inner_radius": {"type": "number", "minimum": 0},
+        "bar_radius": {"type": "number", "minimum": 0},
+        "smooth": {"type": "boolean"},
+        "center_label": {"type": "string"},
+        "center_value": {"anyOf": [{"type": "string"}, {"type": "number"}]},
+        "tick_count": {"type": "integer", "minimum": 0},
+        "y_min": {"type": "number"},
+        "y_max": {"type": "number"},
+        "gap": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "label_size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "value_size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "title": {"type": "string"},
+        "title_font": {"type": "string"},
+        "title_size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "subtitle": {"type": "string"},
+        "subtitle_font": {"type": "string"},
+        "subtitle_size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "title_gap": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "legend_size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "legend_gap": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "legend_marker_size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "radial_size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "chart_padding": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "value_decimals": {"type": "integer", "minimum": 0},
+        "value_prefix": {"type": "string"},
+        "value_suffix": {"type": "string"}
+      }
+    },
+    "imageOptions": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "width": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "fit": {"enum": ["contain", "cover", "fill"]},
+        "align": {"enum": ["left", "center", "right", "justify"]},
+        "caption": {"type": "string"},
+        "caption_size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "caption_color": {"type": "string"},
+        "border_radius": {"type": "number", "minimum": 0},
+        "border_color": {"type": "string"},
+        "border_width": {"type": "number", "minimum": 0},
+        "focal_point": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}
+      }
+    },
+    "qrCodeOptions": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "width": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "align": {"enum": ["left", "center", "right", "justify"]},
+        "color": {"type": "string"},
+        "background_color": {"type": "string"},
+        "quiet_zone": {"type": "integer", "minimum": 0},
+        "level": {"enum": ["l", "m", "q", "h"]},
+        "caption": {"type": "string"}
+      }
+    },
+    "barcodeOptions": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "width": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "align": {"enum": ["left", "center", "right", "justify"]},
+        "color": {"type": "string"},
+        "background_color": {"type": "string"},
+        "quiet_zone": {"type": "integer", "minimum": 0},
+        "caption": {"type": "string"}
+      }
+    },
+    "visualContainerOptions": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "width": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "padding": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "padding_x": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "padding_y": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "gap": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "column_gap": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "columns": {"type": "integer", "minimum": 1},
+        "align": {"enum": ["left", "center", "right", "justify"]},
+        "valign": {"enum": ["top", "middle", "bottom"]},
+        "background_color": {"type": "string"},
+        "fill_color": {"type": "string"},
+        "border_color": {"type": "string"},
+        "border_width": {"type": "number", "minimum": 0},
+        "border_radius": {"type": "number", "minimum": 0},
+        "stroke_color": {"type": "string"},
+        "shape": {"enum": ["rectangle", "circle", "ellipse", "polygon"]},
+        "icon": {"type": "string"},
+        "icon_size": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "icon_gap": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "offset_x": {"type": "number"},
+        "offset_y": {"type": "number"}
+      }
+    },
     "block": {
       "type": "object",
       "additionalProperties": false,
@@ -395,6 +539,54 @@
                   }
                 ]
               }
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"enum": ["text", "paragraph", "heading", "rich_text"]}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "options": {"$ref": "#/$defs/textOptions"}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "chart"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "options": {"$ref": "#/$defs/chartOptions"}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "image"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "options": {"$ref": "#/$defs/imageOptions"}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "qr_code"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "options": {"$ref": "#/$defs/qrCodeOptions"}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "barcode"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "options": {"$ref": "#/$defs/barcodeOptions"}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"enum": ["container", "row", "column", "grid", "overlay", "badge", "button", "shape"]}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "options": {"$ref": "#/$defs/visualContainerOptions"}
             }
           }
         }

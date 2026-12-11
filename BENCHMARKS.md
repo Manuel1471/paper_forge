@@ -44,6 +44,23 @@ BEAM-wide memory sampling, reductions, garbage collections, and failures.
   when attributing memory to an individual render.
 - Require byte-identical output for deterministic benchmark inputs.
 
+## Concurrent Throughput & Subsetting Results for 1.6.0
+
+Measured on `Elixir 1.20.2` / `OTP 29` (`10` schedulers, `PaperForge.Cache` enabled), comparing `1.6.0` (with pure-Elixir TrueType font subsetting + `:subset` cache, batched/deduplicated table border paths, compile-time 256-entry font width tuples, fast `:compact` float encoding, and single-pass `PageCompiler` / `Line` compilation) against the `1.5.1` baseline on the same host:
+
+### Table 0 — Multi-Process Throughput by Document Size & Type (`1.6.0`)
+
+| Document Profile | Size (`1.5.1` → `1.6.0`) | 1 Process | 4 Processes | 8 Processes | 10 Processes (Total) | Pages/s (10 Procs) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Small** (1 page · 25-row table) | 3.3 KB → **1.8 KB** (**-45.5%**) | **2,424.9 PDFs/s** *(4.1x)* | **10,283.3 PDFs/s** | **13,501.7 PDFs/s** | **15,559.4 PDFs/s** *(5.0x)* | **~15,559 pages/s** |
+| **Unicode Invoice + TrueType** (1 page · 25 rows + `SFNSMono.ttf` subset) | 71.8 KB → **12.9 KB** (**-82.0%**) | **1,273.8 PDFs/s** *(13.6x)* | **4,217.0 PDFs/s** | **6,315.5 PDFs/s** | **6,408.0 PDFs/s** *(11.8x)* | **~6,408 pages/s** |
+| **Medium** (18 pages · 500-row table) | 49.9 KB → **21.3 KB** (**-57.3%**) | **101.6 PDFs/s** *(5.0x)* | **330.2 PDFs/s** | **411.7 PDFs/s** | **432.7 PDFs/s** *(4.3x)* | **~7,789 pages/s** |
+| **Large** (179 pages · 5,000-row table) | 491.3 KB → **203.0 KB** (**-58.7%**) | **7.4 PDFs/s** *(135.2 ms vs 768.7 ms)* | **20.5 PDFs/s** | **25.0 PDFs/s** | **30.3 PDFs/s** *(5.2x)* | **~5,429 pages/s** |
+
+Key `1.6.0` wins:
+- **TrueType Font Subsetting + `:subset` Cache**: strips unused glyphs and non-PDF tables (`gvar`, `GSUB`, `GPOS`, `STAT`, `fvar`, `DSIG`) in ~0.1–0.2 ms pure Elixir while preserving composite glyphs (accents, Cyrillic, Greek, currency), cutting Unicode PDF size by **82%** (`71.8 KB` → `12.9 KB`) and boosting concurrent throughput **11.8x** (`544` → **`6,408 PDFs/s`**).
+- **Batched Table Borders + Hot-Path Rendering**: deduplicating and grouping table border segments into a single `Page.path` per color per page slice, combined with compile-time 256-entry font width tuples and fast float serialization, cuts 5,000-row (179-page) single-process render latency from `768.7 ms` to **`135.2 ms`** (**5.7x faster**) and shrinks PDF size by **58.7%** (`491.3 KB` → `203.0 KB`).
+
 ## Controlled A/B optimization results for 1.5.1
 
 These controlled A/B measurements compare **"Before"** — commit `8862c05` (prior to the `1.5.1` runtime, cache, and hot-path optimizations) — against **"1.5.1"** — the optimized `1.5.1` release — in isolated BEAM VMs on the same host (`Elixir 1.20.2`, `OTP 29`, `10` schedulers, `MIX_ENV=prod`), verifying **100% byte-for-byte identical PDF output** across all 8 workloads.

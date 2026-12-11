@@ -42,7 +42,12 @@ defmodule PaperForge.Font do
     :cid_font_reference,
     :to_unicode_reference,
     :used_glyphs,
-    :metrics_id
+    :metrics_id,
+    subset: true,
+    font_file_reference: nil,
+    cid_map_reference: nil,
+    data_hash: nil,
+    gid_to_codepoints: nil
   ]
 
   @type family ::
@@ -85,7 +90,12 @@ defmodule PaperForge.Font do
           cid_font_reference: Reference.t() | nil,
           to_unicode_reference: Reference.t() | nil,
           used_glyphs: MapSet.t(non_neg_integer()) | nil,
-          metrics_id: term()
+          metrics_id: term(),
+          subset: boolean(),
+          font_file_reference: Reference.t() | nil,
+          cid_map_reference: Reference.t() | nil,
+          data_hash: binary() | nil,
+          gid_to_codepoints: map() | nil
         }
 
   @doc """
@@ -117,7 +127,8 @@ defmodule PaperForge.Font do
       cid_font_reference: nil,
       to_unicode_reference: nil,
       used_glyphs: nil,
-      metrics_id: {:builtin, Map.fetch!(definition, :key)}
+      metrics_id: {:builtin, Map.fetch!(definition, :key)},
+      subset: false
     }
   end
 
@@ -165,7 +176,12 @@ defmodule PaperForge.Font do
       cid_font_reference: Keyword.get(options, :cid_font_reference),
       to_unicode_reference: Keyword.get(options, :to_unicode_reference),
       used_glyphs: Keyword.get(options, :used_glyphs, MapSet.new()),
-      metrics_id: {:truetype, key, data_hash}
+      metrics_id: {:truetype, key, data_hash},
+      subset: Keyword.get(options, :subset, true),
+      font_file_reference: Keyword.get(options, :font_file_reference),
+      cid_map_reference: Keyword.get(options, :cid_map_reference),
+      data_hash: Keyword.get(options, :data_hash),
+      gid_to_codepoints: Map.get(font, :gid_to_codepoints)
     }
   end
 

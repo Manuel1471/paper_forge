@@ -12,12 +12,14 @@ defmodule PaperForge.Writer do
   - writing `startxref` and the EOF marker.
   """
 
+  alias PaperForge.Compression
   alias PaperForge.Document
   alias PaperForge.Object
   alias PaperForge.Reference
   alias PaperForge.Runtime.Limits
   alias PaperForge.Security
   alias PaperForge.Serializer
+  alias PaperForge.Stream
   alias PaperForge.Validation
 
   @doc """
@@ -41,7 +43,14 @@ defmodule PaperForge.Writer do
     header =
       pdf_header(document)
 
-    {objects, security} = prepare_objects(Document.objects(document), options)
+    document = Document.finalize_fonts(document)
+
+    objects =
+      document
+      |> Document.objects()
+      |> apply_compression_level(document.compression_level)
+
+    {objects, security} = prepare_objects(objects, options)
 
     {
       object_section,
@@ -150,7 +159,14 @@ defmodule PaperForge.Writer do
 
   defp write_document(io, document, options) do
     header = pdf_header(document)
-    {objects, security} = prepare_objects(Document.objects(document), options)
+    document = Document.finalize_fonts(document)
+
+    objects =
+      document
+      |> Document.objects()
+      |> apply_compression_level(document.compression_level)
+
+    {objects, security} = prepare_objects(objects, options)
     maximum_object_id = maximum_object_id(objects)
 
     with :ok <- IO.binwrite(io, header),
@@ -362,6 +378,42 @@ defmodule PaperForge.Writer do
     dictionary
     |> Map.put("Encrypt", Reference.new(security.object_id))
     |> Map.put("ID", [{:hex_string, security.file_id}, {:hex_string, security.file_id}])
+  end
+
+  defp apply_compression_level(objects, 6), do: objects
+
+  defp apply_compression_level(objects, level) do
+    Enum.map(objects, fn
+      %Object{value: %Stream{filters: [_ | _]} = stream} = object ->
+        %{object | value: compress_stream_with_level(stream, level)}
+
+      object ->
+        object
+    end)
+  end
+
+  defp compress_stream_with_level(%Stream{filters: filters} = stream, level) do
+    if :flate in filters do
+      {encoded_data, remaining_filters, applied_flate?} =
+        Enum.reduce(filters, {stream.data, [], false}, fn
+          :flate, {data, remaining, _applied} ->
+            {Compression.flate(data, level), remaining, true}
+
+          other, {data, remaining, applied} ->
+            {data, remaining ++ [other], applied}
+        end)
+
+      dictionary =
+        if applied_flate? do
+          Map.put_new(stream.dictionary, "Filter", {:name, "FlateDecode"})
+        else
+          stream.dictionary
+        end
+
+      %{stream | data: encoded_data, filters: remaining_filters, dictionary: dictionary}
+    else
+      stream
+    end
   end
 
   defp prepare_objects(objects, options) do

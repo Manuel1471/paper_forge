@@ -13,7 +13,7 @@ Add PaperForge to `mix.exs`:
 defp deps do
   [
     {:phoenix, "~> 1.8"},
-    {:paper_forge, "~> 1.5"}
+    {:paper_forge, "~> 1.6"}
   ]
 end
 ```
@@ -157,6 +157,15 @@ Use `disposition: :inline` instead of `attachment` when the browser should open 
 viewer directly. Sanitize or generate filenames rather than placing arbitrary user input
 inside `content-disposition`.
 
+> **Tip (low-latency live downloads):** For latency-sensitive `send_download/3` or
+> chunked HTTP streaming endpoints, lower the zlib compression level on
+> `PaperForge.new/1` to trade a small amount of output size for faster response
+> times:
+>
+> ```elixir
+> PaperForge.new(compress: true, compression_level: 1)
+> ```
+
 ## 4. Render A `.paperforge` Template
 
 Store application-owned templates under a dedicated directory such as
@@ -259,12 +268,12 @@ Add a supervisor when using PaperForge's in-process concurrent APIs:
 ```elixir
 children = [
   {Task.Supervisor, name: MyApp.PDFSupervisor},
-  {PaperForge.Cache, max_templates: 128, max_fonts: 64},
+  {PaperForge.Cache, max_templates: 128, max_fonts: 64, max_subsets: 256},
   {PaperForge.Runtime.CircuitBreaker, []}
 ]
 ```
 
-Adding `{PaperForge.Cache, ...}` and `{PaperForge.Runtime.CircuitBreaker, []}` to `MyApp.Application`'s supervision tree ensures compiled `.paperforge` templates (`cache: true`) and parsed TrueType fonts are shared across ephemeral HTTP requests and Oban jobs via `:ets` with `read_concurrency: true`.
+Adding `{PaperForge.Cache, ...}` and `{PaperForge.Runtime.CircuitBreaker, []}` to `MyApp.Application`'s supervision tree ensures compiled `.paperforge` templates (`cache: true`), parsed TrueType fonts, and compressed TrueType font subsets and `/ToUnicode` CMaps (`max_subsets: 256`) are shared across ephemeral HTTP requests and Oban jobs via `:ets` with `read_concurrency: true`.
 
 Set concurrency from measured p95 render memory, not only the number of CPU
 schedulers. `PaperForge.Concurrent` supports timeouts, cancellation, retries,

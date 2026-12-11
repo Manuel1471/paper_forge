@@ -34,9 +34,26 @@ defmodule PaperForge.PDF.ExternalTest do
     end
   end
 
-  test "unsupported encryption is explicit and incorrect password is rejected" do
-    assert {:error, {:unsupported_encryption, %{"R" => 4}}} =
-             PaperForge.open(Path.join(@fixtures, "unsupported-aes128.pdf"), password: "reader")
+  test "opens AES-128 R=4 fixture with user and owner passwords and extracts text" do
+    path = Path.join(@fixtures, "unsupported-aes128.pdf")
+
+    for password <- ["reader", "owner"] do
+      assert {:ok, doc} = PaperForge.open(path, password: password)
+      assert PaperForge.page_count(doc) == 2
+
+      assert [
+               %{page: 1, text: page1},
+               %{page: 2, text: page2}
+             ] = PaperForge.extract_text(doc)
+
+      assert page1 =~ "Independent page 1"
+      assert page2 =~ "Independent page 2"
+    end
+  end
+
+  test "incorrect password is rejected for AES-128 and AES-256 fixtures" do
+    assert {:error, :invalid_password} =
+             PaperForge.open(Path.join(@fixtures, "unsupported-aes128.pdf"), password: "wrong")
 
     assert {:error, :invalid_password} =
              PaperForge.open(Path.join(@fixtures, "aes256.pdf"), password: "wrong")

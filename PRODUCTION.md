@@ -24,12 +24,12 @@ Add a bounded task supervisor and shared caches:
 ```elixir
 children = [
   {Task.Supervisor, name: MyApp.PDFSupervisor},
-  {PaperForge.Cache, max_templates: 128, max_fonts: 64},
+  {PaperForge.Cache, max_templates: 128, max_fonts: 64, max_subsets: 256},
   {PaperForge.Runtime.CircuitBreaker, []}
 ]
 ```
 
-Supervising `{PaperForge.Cache, max_templates: 128, max_fonts: 64}` and `{PaperForge.Runtime.CircuitBreaker, []}` enables multi-worker `:ets` caching (`read_concurrency: true`) for compiled templates and parsed TrueType fonts across ephemeral jobs.
+Supervising `{PaperForge.Cache, max_templates: 128, max_fonts: 64, max_subsets: 256}` and `{PaperForge.Runtime.CircuitBreaker, []}` enables multi-worker `:ets` caching (`read_concurrency: true`) across ephemeral workers for compiled templates (`:max_templates`), parsed TrueType fonts (`:max_fonts`), and compressed TrueType font subsets and `/ToUnicode` CMaps (`:max_subsets`, default `256`). Sharing font subsets across ephemeral workers boosts Unicode TrueType throughput to `6,408 PDFs/s` on 10 processes and cuts PDF size by 82%.
 
 Start with half the available schedulers for large reports:
 
@@ -122,6 +122,21 @@ service failures may be retried with exponential backoff at the queue layer.
 Incremental file output reduces the final PDF-binary duplication. Layout still
 retains document and placement structures until rendering completes, so it is
 not a constant-memory page streaming engine.
+
+## Font subsetting and compression tuning
+
+- **TrueType font subsetting (`PaperForge.register_font/3`)**: `subset: true | false`
+  defaults to `true`, embedding only the glyphs used by the document along with a
+  `/ToUnicode` CMap for text extraction and search. Paired with
+  `PaperForge.Cache` (`:max_subsets`), repeated renders reuse compressed subsets
+  and CMaps across ephemeral workers. Set `subset: false` only when you need the
+  full source font embedded (for example, editable form fields that accept
+  arbitrary user-typed text).
+- **Stream compression (`PaperForge.new/1`)**: `compression_level: 0..9` defaults
+  to `6` when `compress: true`. Keep the default `6` for balanced size and CPU
+  cost on archival or batch documents, or lower it (for example,
+  `compression_level: 1`) for lowest-latency live streaming and real-time HTTP
+  downloads.
 
 ## Deployment sizing
 

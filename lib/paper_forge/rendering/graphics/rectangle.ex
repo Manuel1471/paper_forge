@@ -22,9 +22,11 @@ defmodule PaperForge.Graphics.Rectangle do
 
     [
       "q\n",
-      optional_color(fill, Graphics.fill_color(fill_color)),
-      optional_color(stroke, Graphics.stroke_color(stroke_color)),
-      optional_color(stroke, Graphics.line_width(line_width)),
+      if(fill, do: [Graphics.fill_color(fill_color), "\n"], else: []),
+      if(stroke,
+        do: [Graphics.stroke_color(stroke_color), "\n", Graphics.line_width(line_width), "\n"],
+        else: []
+      ),
       Graphics.number(x),
       " ",
       Graphics.number(y),
@@ -37,9 +39,6 @@ defmodule PaperForge.Graphics.Rectangle do
       "\nQ"
     ]
   end
-
-  defp optional_color(true, command), do: [command, "\n"]
-  defp optional_color(false, _command), do: []
 
   defp fetch_number!(options, name) do
     case Keyword.fetch(options, name) do

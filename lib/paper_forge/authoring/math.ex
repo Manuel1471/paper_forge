@@ -375,13 +375,15 @@ defmodule PaperForge.Math do
 
     body_x = integral_x + max(size * 1.55, size * 1.3 + limit_width)
     {page, body_width} = draw(page, body, body_x, y + size * 0.55, size, color)
+    dx_symbol = {:symbol, " d#{variable}"}
+    dx_y = y + size * 0.55 + axis(body, size) - axis(dx_symbol, size)
 
     {page, _} =
       draw(
         page,
-        {:symbol, " d#{variable}"},
+        dx_symbol,
         body_x + body_width + size * 0.12,
-        y + size * 0.55,
+        dx_y,
         size,
         color
       )

@@ -25,7 +25,7 @@ defmodule PaperForge.Layout.Visual do
     inner = width - 2 * padding
     if inner <= 0, do: raise(ArgumentError, "visual padding consumes the available width")
     validate_style!(opts)
-    children = inherit(block.children, opts)
+    children = inherit(kind, block.children, opts)
     {items, natural} = contents(kind, children, inner, gap, opts, document)
     height = Keyword.get(opts, :height, natural + 2 * padding)
     positive!(height, :height)
@@ -139,10 +139,11 @@ defmodule PaperForge.Layout.Visual do
           end)
 
         row_height = cells |> Enum.map(& &1.height) |> Enum.max(fn -> 0 end)
+        alignment = Keyword.get(opts, :valign, :top)
 
         cells =
           Enum.map(cells, fn cell ->
-            %{cell | y: y + valign(Keyword.get(opts, :valign, :top), row_height - cell.height)}
+            align_cell(cell, alignment, y, row_height)
           end)
 
         {cells, y + row_height + gap}
@@ -220,9 +221,33 @@ defmodule PaperForge.Layout.Visual do
      ], height}
   end
 
-  defp inherit(children, opts) do
+  defp inherit(kind, children, opts) do
     defaults = Keyword.take(opts, [:font, :size, :color, :line_height])
+
+    defaults =
+      if kind in [:badge, :button],
+        do: Keyword.merge([space_before: 0, space_after: 0], defaults),
+        else: defaults
+
     Enum.map(children, fn block -> %{block | options: Keyword.merge(defaults, block.options)} end)
+  end
+
+  defp align_cell(cell, :stretch, y, row_height) do
+    placements =
+      case cell.placements do
+        [%{block: %Block{type: :visual}, plan: %{height: h} = plan} = placement]
+        when h < row_height ->
+          [%{placement | plan: %{plan | height: row_height}, height: row_height}]
+
+        other ->
+          other
+      end
+
+    %{cell | y: y, height: row_height, placements: placements}
+  end
+
+  defp align_cell(cell, alignment, y, row_height) do
+    %{cell | y: y + valign(alignment, row_height - cell.height)}
   end
 
   def render(page, plan, x, y, document) do
@@ -472,7 +497,7 @@ defmodule PaperForge.Layout.Visual do
     unless Keyword.get(opts, :align, :left) in [:left, :center, :right],
       do: raise(ArgumentError, "invalid visual alignment")
 
-    unless Keyword.get(opts, :valign, :top) in [:top, :middle, :bottom],
+    unless Keyword.get(opts, :valign, :top) in [:top, :middle, :bottom, :stretch],
       do: raise(ArgumentError, "invalid visual vertical alignment")
   end
 

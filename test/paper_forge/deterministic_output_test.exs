@@ -5,11 +5,11 @@ defmodule PaperForge.DeterministicOutputTest do
   alias PaperForge.Interoperability
   alias PaperForge.Page
 
-  @standard_size 1_731
-  @standard_sha256 "4e03c3efda5a00c399311b3711dc90c5277242e287d64fe019cbb84edac17906"
+  @standard_size 1_590
+  @standard_sha256 "5e8e7e093c69a2fec83ecbff209335f8c442db4fb8a1418c0aa4fc4865d4b6ca"
 
-  @truetype_size 70_741
-  @truetype_sha256 "1d6c8998af8ded26418a4229a2ad5ec01ef6f43f9538e6e4d5b027c19a1a3ad9"
+  @truetype_size 11_915
+  @truetype_sha256 "4475d6c7ad077a650edb3db4181d12c0d6a069d71643f15bf82e4599e65e8a20"
 
   @multipage_size 1_771
   @multipage_sha256 "639ce4a0a82a141712052e405fe3c2acce95d71deab1a37d4174c9530ce85ad3"

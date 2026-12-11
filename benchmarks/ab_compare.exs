@@ -1,4 +1,4 @@
-# Controlled A/B benchmark runner for PaperForge 1.5.1 optimizations.
+# Controlled A/B benchmark runner for PaperForge 1.6.0 optimizations.
 #
 # Runs the 8 reproducible workloads reported in BENCHMARKS.md in an isolated BEAM VM
 # and emits a single `JSON_RESULT=...` line with median, mean, p95, min, reductions,
@@ -71,17 +71,28 @@ Enum.each(
 )
 
 optimized_paths = [
+  "lib/paper_forge/runtime/telemetry.ex",
   "lib/paper_forge/runtime/guard.ex",
   "lib/paper_forge/runtime/circuit_breaker.ex",
   "lib/paper_forge/authoring/declarative/cache.ex",
+  "lib/paper_forge/resources/fonts/implementation/metrics.ex",
+  "lib/paper_forge/resources/fonts/implementation/subsetter.ex",
   "lib/paper_forge/resources/fonts/implementation/true_type.ex",
   "lib/paper_forge/resources/font.ex",
   "lib/paper_forge/resources/fonts/implementation/win_ansi.ex",
   "lib/paper_forge/document/document.ex",
+  "lib/paper_forge/rendering/page_compiler.ex",
+  "lib/paper_forge/rendering/graphics.ex",
+  "lib/paper_forge/rendering/graphics/line.ex",
+  "lib/paper_forge/rendering/graphics/path.ex",
+  "lib/paper_forge/rendering/graphics/rectangle.ex",
   "lib/paper_forge/rendering/graphics/text.ex",
+  "lib/paper_forge/layout/engine.ex",
   "lib/paper_forge/layout/text_metrics.ex",
   "lib/paper_forge/layout/text_wrapper.ex",
-  "lib/paper_forge/pdf/serializer.ex"
+  "lib/paper_forge/pdf/compression.ex",
+  "lib/paper_forge/pdf/serializer.ex",
+  "lib/paper_forge/pdf/writer.ex"
 ]
 
 Code.put_compiler_option(:ignore_module_conflict, true)
@@ -89,13 +100,29 @@ Code.put_compiler_option(:ignore_module_conflict, true)
 try do
   case mode do
     "baseline" ->
+      # Load shared_cache.ex first when present in git_ref (e.g. v1.5.1+).
+      case System.cmd("git", ["show", "#{git_ref}:lib/paper_forge/runtime/shared_cache.ex"],
+             stderr_to_stdout: true
+           ) do
+        {source, 0} ->
+          Code.compile_string(source, "#{git_ref}:lib/paper_forge/runtime/shared_cache.ex")
+
+        _ ->
+          :ok
+      end
+
       Enum.each(optimized_paths, fn file ->
         case System.cmd("git", ["show", "#{git_ref}:#{file}"], stderr_to_stdout: true) do
           {source, 0} ->
             Code.compile_string(source, "#{git_ref}:#{file}")
 
           {error_output, status} ->
-            raise "Failed to load #{git_ref}:#{file} (exit #{status}): #{String.trim(error_output)}"
+            if String.contains?(error_output, "does not exist in") or
+                 String.contains?(error_output, "exists on disk, but not in") do
+              :ok
+            else
+              raise "Failed to load #{git_ref}:#{file} (exit #{status}): #{String.trim(error_output)}"
+            end
         end
       end)
 
@@ -334,7 +361,7 @@ defmodule PaperForge.Benchmarks.ABCompare do
 end
 
 if mode == "optimized" and Code.ensure_loaded?(PaperForge.Cache) do
-  case PaperForge.Cache.start_link(max_templates: 128, max_fonts: 64) do
+  case PaperForge.Cache.start_link(max_templates: 128, max_fonts: 64, max_subsets: 256) do
     {:ok, _pid} -> :ok
     {:error, {:already_started, _pid}} -> :ok
   end

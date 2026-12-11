@@ -273,7 +273,10 @@ defmodule PaperForge.PDF.Reader do
     do: object
 
   defp decrypt_object(object, state),
-    do: %{object | value: Decryption.decrypt(object.value, state.security)}
+    do: %{
+      object
+      | value: Decryption.decrypt(object.value, state.security, object.id, object.generation)
+    }
 
   defp direct(offset, state) do
     {id, rest} = state.pdf |> at(offset) |> Syntax.integer()

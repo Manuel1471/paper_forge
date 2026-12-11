@@ -28,13 +28,16 @@ defmodule PaperForge.Cache do
   @counters_key {:__meta__, :counters}
   @default_max_templates 128
   @default_max_fonts 64
+  @default_max_subsets 256
 
   @template_hits_idx 1
   @template_misses_idx 2
   @font_hits_idx 3
   @font_misses_idx 4
+  @subset_hits_idx 5
+  @subset_misses_idx 6
 
-  @type namespace :: :template | :font
+  @type namespace :: :template | :font | :subset
 
   @type namespace_stats :: %{
           hits: non_neg_integer(),
@@ -44,7 +47,8 @@ defmodule PaperForge.Cache do
 
   @type stats :: %{
           template: namespace_stats(),
-          font: namespace_stats()
+          font: namespace_stats(),
+          subset: namespace_stats()
         }
 
   @doc """
@@ -54,6 +58,7 @@ defmodule PaperForge.Cache do
 
   - `:max_templates` — maximum cached compiled templates. Defaults to `128`.
   - `:max_fonts` — maximum cached parsed TrueType font entries. Defaults to `64`.
+  - `:max_subsets` — maximum cached compressed TrueType font subset entries. Defaults to `256`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(options \\ []) do
@@ -88,10 +93,10 @@ defmodule PaperForge.Cache do
   end
 
   @doc """
-  Looks up a cached entry in `namespace` (`:template` or `:font`) without locking.
+  Looks up a cached entry in `namespace` (`:template`, `:font`, or `:subset`) without locking.
   """
   @spec get(namespace(), term()) :: {:ok, term()} | :error
-  def get(namespace, key) when namespace in [:template, :font] do
+  def get(namespace, key) when namespace in [:template, :font, :subset] do
     if active?() do
       lookup_entry(namespace, key)
     else
@@ -104,7 +109,7 @@ defmodule PaperForge.Cache do
   in that namespace if its configured capacity is exceeded. Returns `value`.
   """
   @spec put(namespace(), term(), value) :: value when value: var
-  def put(namespace, key, value) when namespace in [:template, :font] do
+  def put(namespace, key, value) when namespace in [:template, :font, :subset] do
     if active?() do
       try do
         GenServer.call(@name, {:put, namespace, key, value})
@@ -127,7 +132,7 @@ defmodule PaperForge.Cache do
   """
   @spec fetch(namespace(), term(), (-> value)) :: value when value: var
   def fetch(namespace, key, producer)
-      when namespace in [:template, :font] and is_function(producer, 0) do
+      when namespace in [:template, :font, :subset] and is_function(producer, 0) do
     if active?() do
       fetch_active(namespace, key, producer)
     else
@@ -145,7 +150,7 @@ defmodule PaperForge.Cache do
           {:ok, value} | {:error, reason}
         when value: var, reason: var
   def fetch_ok(namespace, key, producer)
-      when namespace in [:template, :font] and is_function(producer, 0) do
+      when namespace in [:template, :font, :subset] and is_function(producer, 0) do
     if active?() do
       fetch_ok_active(namespace, key, producer)
     else
@@ -173,7 +178,7 @@ defmodule PaperForge.Cache do
   Clears cached entries and resets hit/miss counters for a single `namespace`.
   """
   @spec clear(namespace()) :: :ok
-  def clear(namespace) when namespace in [:template, :font] do
+  def clear(namespace) when namespace in [:template, :font, :subset] do
     if active?() do
       try do
         GenServer.call(@name, {:clear, namespace})
@@ -186,7 +191,7 @@ defmodule PaperForge.Cache do
   end
 
   @doc """
-  Returns hit, miss, and entry count statistics for `:template` and `:font`.
+  Returns hit, miss, and entry count statistics for `:template`, `:font`, and `:subset`.
   """
   @spec stats() :: stats()
   def stats do
@@ -204,13 +209,21 @@ defmodule PaperForge.Cache do
     end
 
     :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
-    counters = :atomics.new(4, [])
+    counters = :atomics.new(6, [])
     :ets.insert(@table, {@counters_key, counters})
 
     state = %{
-      limits: %{template: config.max_templates, font: config.max_fonts},
+      limits: %{
+        template: config.max_templates,
+        font: config.max_fonts,
+        subset: config.max_subsets
+      },
       counters: counters,
-      buckets: %{template: empty_bucket(), font: empty_bucket()},
+      buckets: %{
+        template: empty_bucket(),
+        font: empty_bucket(),
+        subset: empty_bucket()
+      },
       in_flight: %{},
       monitors: %{}
     }
@@ -269,7 +282,11 @@ defmodule PaperForge.Cache do
     reset_all_counters(state.counters)
     :ets.insert(@table, {@counters_key, state.counters})
 
-    next_state = %{state | buckets: %{template: empty_bucket(), font: empty_bucket()}}
+    next_state = %{
+      state
+      | buckets: %{template: empty_bucket(), font: empty_bucket(), subset: empty_bucket()}
+    }
+
     {:reply, :ok, next_state}
   end
 
@@ -499,6 +516,11 @@ defmodule PaperForge.Cache do
             hits: :atomics.get(counters, @font_hits_idx),
             misses: :atomics.get(counters, @font_misses_idx),
             size: namespace_size(:font)
+          },
+          subset: %{
+            hits: :atomics.get(counters, @subset_hits_idx),
+            misses: :atomics.get(counters, @subset_misses_idx),
+            size: namespace_size(:subset)
           }
         }
 
@@ -516,7 +538,8 @@ defmodule PaperForge.Cache do
   defp empty_stats do
     %{
       template: %{hits: 0, misses: 0, size: 0},
-      font: %{hits: 0, misses: 0, size: 0}
+      font: %{hits: 0, misses: 0, size: 0},
+      subset: %{hits: 0, misses: 0, size: 0}
     }
   end
 
@@ -565,13 +588,17 @@ defmodule PaperForge.Cache do
     :atomics.put(counters, @template_misses_idx, 0)
     :atomics.put(counters, @font_hits_idx, 0)
     :atomics.put(counters, @font_misses_idx, 0)
+    :atomics.put(counters, @subset_hits_idx, 0)
+    :atomics.put(counters, @subset_misses_idx, 0)
   end
 
   defp hit_index(:template), do: @template_hits_idx
   defp hit_index(:font), do: @font_hits_idx
+  defp hit_index(:subset), do: @subset_hits_idx
 
   defp miss_index(:template), do: @template_misses_idx
   defp miss_index(:font), do: @font_misses_idx
+  defp miss_index(:subset), do: @subset_misses_idx
 
   defp resolve_server(server) when is_atom(server) do
     if Process.whereis(server) == nil, do: nil, else: server
@@ -600,6 +627,11 @@ defmodule PaperForge.Cache do
         validate_positive_integer!(
           Keyword.get(options, :max_fonts, @default_max_fonts),
           :max_fonts
+        ),
+      max_subsets:
+        validate_positive_integer!(
+          Keyword.get(options, :max_subsets, @default_max_subsets),
+          :max_subsets
         )
     }
   end
@@ -609,7 +641,7 @@ defmodule PaperForge.Cache do
   end
 
   defp validate_option_keys!(options) do
-    unknown = Keyword.keys(options) -- [:max_templates, :max_fonts]
+    unknown = Keyword.keys(options) -- [:max_templates, :max_fonts, :max_subsets]
 
     if unknown != [] do
       raise ArgumentError, "unknown PaperForge.Cache options: #{inspect(unknown)}"

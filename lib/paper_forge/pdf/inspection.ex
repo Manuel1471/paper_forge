@@ -1,7 +1,9 @@
 defmodule PaperForge.PDF.Inspection do
   @moduledoc false
   alias PaperForge.{Document, Reference, Stream}
-  alias PaperForge.PDF.{Graph, Syntax}
+  alias PaperForge.PDF.{Filters, Graph, Syntax, TextExtractor}
+
+  defdelegate extract_text(document, options \\ []), to: TextExtractor, as: :extract
 
   def page_count(document), do: length(Graph.pages!(document))
 
@@ -60,6 +62,52 @@ defmodule PaperForge.PDF.Inspection do
       %{name: text(name), reference: reference, dictionary: value}
     end)
   end
+
+  def extract_attachments(document) do
+    document
+    |> attachments()
+    |> Enum.flat_map(&decode_attachment(document, &1))
+  end
+
+  defp decode_attachment(document, %{name: name, dictionary: file_spec}) when is_map(file_spec) do
+    ef = Graph.resolve!(document, file_spec["EF"])
+    stream_ref = if is_map(ef), do: ef["UF"] || ef["F"], else: nil
+
+    case Graph.resolve!(document, stream_ref) do
+      %Stream{} = stream ->
+        data = decode_stream!(stream)
+        filename = text(Graph.resolve!(document, file_spec["UF"] || file_spec["F"])) || name
+
+        [
+          %{
+            name: name,
+            filename: filename,
+            mime_type: name_value(stream.dictionary["Subtype"]),
+            relationship: name_value(file_spec["AFRelationship"]),
+            size: byte_size(data),
+            data: data
+          }
+        ]
+
+      nil ->
+        []
+
+      _ ->
+        Syntax.fail(:invalid_embedded_file)
+    end
+  end
+
+  defp decode_attachment(_, _), do: Syntax.fail(:invalid_embedded_file)
+
+  defp decode_stream!(stream) do
+    case Filters.decode(stream) do
+      {:ok, data} -> data
+      {:error, reason} -> Syntax.fail(reason)
+    end
+  end
+
+  defp name_value({:name, value}) when is_binary(value), do: value
+  defp name_value(_), do: nil
 
   defp name_tree(_, nil, seen, _), do: {[], seen}
   defp name_tree(_, _, _, depth) when depth > 100, do: Syntax.fail(:name_tree_too_deep)

@@ -199,14 +199,37 @@ defmodule PaperForge.SVG do
     y = number(attrs["y"], 0)
     width = number(attrs["width"], 0)
     height = number(attrs["height"], 0)
+    raw_rx = if attrs["rx"], do: number(attrs["rx"], 0), else: nil
+    raw_ry = if attrs["ry"], do: number(attrs["ry"], 0), else: nil
+    rx = min(max(raw_rx || raw_ry || 0, 0), width / 2)
+    ry = min(max(raw_ry || raw_rx || 0, 0), height / 2)
 
-    [
-      {:move_to, x, y},
-      {:line_to, x + width, y},
-      {:line_to, x + width, y + height},
-      {:line_to, x, y + height},
-      :close
-    ]
+    if rx > 0 and ry > 0 do
+      kx = @kappa * rx
+      ky = @kappa * ry
+
+      [
+        {:move_to, x + rx, y},
+        {:line_to, x + width - rx, y},
+        {:curve_to, x + width - rx + kx, y, x + width, y + ry - ky, x + width, y + ry},
+        {:line_to, x + width, y + height - ry},
+        {:curve_to, x + width, y + height - ry + ky, x + width - rx + kx, y + height,
+         x + width - rx, y + height},
+        {:line_to, x + rx, y + height},
+        {:curve_to, x + rx - kx, y + height, x, y + height - ry + ky, x, y + height - ry},
+        {:line_to, x, y + ry},
+        {:curve_to, x, y + ry - ky, x + rx - kx, y, x + rx, y},
+        :close
+      ]
+    else
+      [
+        {:move_to, x, y},
+        {:line_to, x + width, y},
+        {:line_to, x + width, y + height},
+        {:line_to, x, y + height},
+        :close
+      ]
+    end
   end
 
   defp element_path("line", attrs) do

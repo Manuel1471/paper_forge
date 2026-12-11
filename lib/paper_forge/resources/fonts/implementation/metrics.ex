@@ -456,6 +456,96 @@ defmodule PaperForge.Fonts.Metrics do
     ?Ç => ?C
   }
 
+  @helvetica_tuple (
+                     tab_width = Map.fetch!(@helvetica, 32) * 4
+
+                     for cp <- 0..255 do
+                       normalized = Map.get(@accent_aliases, cp, cp)
+
+                       if normalized == ?\t,
+                         do: tab_width,
+                         else: Map.get(@helvetica, normalized, 556)
+                     end
+                     |> List.to_tuple()
+                   )
+
+  @helvetica_bold_tuple (
+                          tab_width = Map.fetch!(@helvetica_bold, 32) * 4
+
+                          for cp <- 0..255 do
+                            normalized = Map.get(@accent_aliases, cp, cp)
+
+                            if normalized == ?\t,
+                              do: tab_width,
+                              else: Map.get(@helvetica_bold, normalized, 556)
+                          end
+                          |> List.to_tuple()
+                        )
+
+  @times_tuple (
+                 tab_width = Map.fetch!(@times, 32) * 4
+
+                 for cp <- 0..255 do
+                   normalized = Map.get(@accent_aliases, cp, cp)
+                   if normalized == ?\t, do: tab_width, else: Map.get(@times, normalized, 500)
+                 end
+                 |> List.to_tuple()
+               )
+
+  @times_bold_tuple (
+                      tab_width = Map.fetch!(@times_bold, 32) * 4
+
+                      for cp <- 0..255 do
+                        normalized = Map.get(@accent_aliases, cp, cp)
+
+                        if normalized == ?\t,
+                          do: tab_width,
+                          else: Map.get(@times_bold, normalized, 500)
+                      end
+                      |> List.to_tuple()
+                    )
+
+  @courier_tuple (for cp <- 0..255 do
+                    if cp == ?\t, do: 2400, else: 600
+                  end)
+                 |> List.to_tuple()
+
+  @symbol_tuple (
+                  tab_width = Map.fetch!(@helvetica, 32) * 4
+
+                  for cp <- 0..255 do
+                    normalized = Map.get(@accent_aliases, cp, cp)
+
+                    if normalized == ?\t,
+                      do: tab_width,
+                      else: Map.get(@helvetica, normalized, 600)
+                  end
+                  |> List.to_tuple()
+                )
+
+  @doc false
+  @spec width_table(term()) :: {:ok, tuple(), non_neg_integer()} | :error
+  def width_table(font_key) when font_key in [:helvetica, :helvetica_oblique],
+    do: {:ok, @helvetica_tuple, 556}
+
+  def width_table(font_key) when font_key in [:helvetica_bold, :helvetica_bold_oblique],
+    do: {:ok, @helvetica_bold_tuple, 556}
+
+  def width_table(font_key) when font_key in [:times_roman, :times_italic],
+    do: {:ok, @times_tuple, 500}
+
+  def width_table(font_key) when font_key in [:times_bold, :times_bold_italic],
+    do: {:ok, @times_bold_tuple, 500}
+
+  def width_table(font_key)
+      when font_key in [:courier, :courier_bold, :courier_oblique, :courier_bold_oblique],
+      do: {:ok, @courier_tuple, 600}
+
+  def width_table(font_key) when font_key in [:symbol, :zapf_dingbats],
+    do: {:ok, @symbol_tuple, 600}
+
+  def width_table(_font_key), do: :error
+
   @doc """
   Returns the width of one codepoint in one-thousandth-em units.
   """
@@ -463,70 +553,12 @@ defmodule PaperForge.Fonts.Metrics do
           non_neg_integer()
   def width(font_key, codepoint)
       when is_integer(codepoint) and codepoint >= 0 do
-    definition =
-      Builtin.fetch!(font_key)
+    case width_table(font_key) do
+      {:ok, table, fallback} ->
+        if codepoint < 256, do: elem(table, codepoint), else: fallback
 
-    normalized_codepoint =
-      normalize_codepoint(codepoint)
-
-    width_for(
-      definition.family,
-      definition.style,
-      normalized_codepoint
-    )
-  end
-
-  defp width_for(:courier, _style, ?\t) do
-    600 * 4
-  end
-
-  defp width_for(:courier, _style, _codepoint) do
-    600
-  end
-
-  defp width_for(:helvetica, style, codepoint)
-       when style in [:bold, :bold_italic] do
-    metric(@helvetica_bold, codepoint, 556)
-  end
-
-  defp width_for(:helvetica, _style, codepoint) do
-    metric(@helvetica, codepoint, 556)
-  end
-
-  defp width_for(:times, style, codepoint)
-       when style in [:bold, :bold_italic] do
-    metric(@times_bold, codepoint, 500)
-  end
-
-  defp width_for(:times, _style, codepoint) do
-    metric(@times, codepoint, 500)
-  end
-
-  defp width_for(:symbol, _style, codepoint) do
-    metric(@helvetica, codepoint, 600)
-  end
-
-  defp width_for(:zapf_dingbats, _style, codepoint) do
-    metric(@helvetica, codepoint, 600)
-  end
-
-  defp metric(metrics, ?\t, _fallback) do
-    Map.fetch!(metrics, 32) * 4
-  end
-
-  defp metric(metrics, codepoint, fallback) do
-    Map.get(
-      metrics,
-      codepoint,
-      fallback
-    )
-  end
-
-  defp normalize_codepoint(codepoint) do
-    Map.get(
-      @accent_aliases,
-      codepoint,
-      codepoint
-    )
+      :error ->
+        Builtin.fetch!(font_key)
+    end
   end
 end

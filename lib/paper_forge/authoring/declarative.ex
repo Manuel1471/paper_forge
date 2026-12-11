@@ -47,18 +47,19 @@ defmodule PaperForge.Declarative do
     type valign width widow_lines orphan_lines x y first_footer first_header last_footer
     last_header text author subject name filename data points reply_to reply_type
     default_appearance border_color line_width chart_type show_values show_legend
-    point_radius inner_radius grid_color label_color chart_padding
+    point_radius inner_radius grid_color axis_color label_color chart_padding
     show_axes show_grid tick_count y_min y_max label_size value_size title_size subtitle
+    title_font subtitle_font bar_radius smooth center_label center_value
     value_decimals value_prefix value_suffix page_options levels level_styles bookmark single_line_entries leader
     cell_align cell_valign body_fill_color weight heading_options subtitle_size title_gap legend_size legend_gap legend_marker_size radial_size
     separator_height separator_length separator_width separator_color show_separator
     font_size text_color text_align border_width border_radius check_color check_width
   )a
   @enum_values ~w(
-    left center right justify top middle bottom contain cover fill ordered unordered
+    left center right justify top middle bottom stretch contain cover fill ordered unordered
     keep split error clip ellipsis continue portrait landscape all none a3 a4 a5 letter legal
     rectangle circle ellipse polygon italic oblique
-    bar line area scatter pie donut regular bold content l m q h
+    bar horizontal_bar line area scatter pie donut regular bold content l m q h
   )a
   @declarative_font_slots for index <- 1..64,
                               do: String.to_atom("paperforge_declarative_font_#{index}")
@@ -1092,8 +1093,8 @@ defmodule PaperForge.Declarative do
     {:ok, Flow.custom(flow, renderer, custom_options)}
   end
 
-  defp apply_block(flow, "chart", content, _node, _context, options, _state),
-    do: {:ok, Flow.chart(flow, chart_series(content), options)}
+  defp apply_block(flow, "chart", content, _node, _context, options, state),
+    do: {:ok, Flow.chart(flow, chart_series(content, state.design.tokens), options)}
 
   defp apply_block(flow, "qr_code", content, _node, _context, options, _state),
     do: {:ok, Flow.qr_code(flow, to_text(content), options)}
@@ -1138,7 +1139,8 @@ defmodule PaperForge.Declarative do
         {:error, error(:table_row_limit, "$.blocks.rows", "table row limit exceeded")}
 
       true ->
-        {:ok, Flow.table(flow, columns, rows, options)}
+        normalized_rows = normalize_table_rows(rows, state)
+        {:ok, Flow.table(flow, columns, normalized_rows, options)}
     end
   end
 
@@ -1413,11 +1415,13 @@ defmodule PaperForge.Declarative do
   end
 
   defp option_value(value, key, _font_keys)
-       when key in [:style, :template, :extends, :id, :destination] and is_binary(value),
+       when key in [:style, :template, :extends, :id, :destination, :center_label, :center_value] and
+              is_binary(value),
        do: value
 
   defp option_value(value, key, font_keys)
-       when key in [:font, :default_font, :header_font] and is_binary(value),
+       when key in [:font, :default_font, :header_font, :title_font, :subtitle_font] and
+              is_binary(value),
        do: font_key(value, font_keys)
 
   defp option_value([width, height], :size, _font_keys)
@@ -1462,6 +1466,27 @@ defmodule PaperForge.Declarative do
   defp option_value(value, _key, _font_keys) when is_map(value), do: stringify(value)
 
   defp option_value(value, _key, _font_keys), do: value
+
+  defp normalize_table_rows(rows, state) when is_list(rows) do
+    Enum.map(rows, fn
+      row when is_list(row) -> Enum.map(row, &normalize_table_cell(&1, state))
+      other -> other
+    end)
+  end
+
+  defp normalize_table_cell(%{"content" => content} = cell, state) do
+    raw_opts = Map.get(cell, "options", %{})
+    opts = options_to_keyword(raw_opts, state.design.tokens, state.font_keys)
+    Flow.cell(to_text(content), opts)
+  end
+
+  defp normalize_table_cell(%{"text" => content} = cell, state) do
+    raw_opts = Map.get(cell, "options", Map.drop(cell, ["text"]))
+    opts = options_to_keyword(raw_opts, state.design.tokens, state.font_keys)
+    Flow.cell(to_text(content), opts)
+  end
+
+  defp normalize_table_cell(cell, _state), do: cell
 
   defp parse_color("#" <> <<r::binary-size(1), g::binary-size(1), b::binary-size(1)>>),
     do: parse_color("##{r}#{r}#{g}#{g}#{b}#{b}")
@@ -1798,11 +1823,29 @@ defmodule PaperForge.Declarative do
     end)
   end
 
-  defp chart_series(series) when is_list(series) do
+  defp chart_series(series, tokens) when is_list(series) do
     Enum.map(series, fn
-      [label, value] -> {to_text(label), value}
-      %{"label" => label, "value" => value} -> {to_text(label), value}
+      [label, value] ->
+        {to_text(label), value}
+
+      %{"label" => label, "value" => value} ->
+        {to_text(label), value}
+
+      %{"name" => name, "data" => data} = entry ->
+        base = %{name: to_text(name), data: chart_series(data, tokens)}
+
+        case Map.get(entry, "color") do
+          nil -> base
+          color -> Map.put(base, :color, chart_series_color(color, tokens))
+        end
     end)
+  end
+
+  defp chart_series_color(color, tokens) do
+    case resolve_tokens(color, tokens) do
+      "#" <> hex = hex_str when byte_size(hex) in [3, 6] -> parse_color(hex_str)
+      other -> other
+    end
   end
 
   defp to_text(nil), do: ""

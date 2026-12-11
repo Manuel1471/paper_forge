@@ -99,7 +99,7 @@ defmodule PaperForge.Release151Test do
     readme = File.read!("README.md")
     benchmarks = File.read!("BENCHMARKS.md")
 
-    assert PaperForge.MixProject.project()[:version] == "1.5.1"
+    assert Version.compare(PaperForge.MixProject.project()[:version], "1.5.1") in [:eq, :gt]
     assert changelog =~ "## [1.5.1]"
     assert declarative =~ "header_font"
     assert declarative =~ "header_size"
@@ -112,8 +112,8 @@ defmodule PaperForge.Release151Test do
     assert benchmarks =~ "703.99 ms"
     assert benchmarks =~ "PaperForge.Cache"
 
-    assert readme =~ ~s({:paper_forge, "~> 1.5"})
-    assert readme =~ "v1.5.1"
+    assert readme =~ ~r/\{:paper_forge, "~> 1\.(?:5|6)"\}/
+    assert readme =~ ~r/v1\.(?:5\.1|6\.0)/
     assert readme =~ "PaperForge.Cache"
     refute readme =~ ~s(tag: "v1.4.0")
   end

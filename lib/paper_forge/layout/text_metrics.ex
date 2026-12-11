@@ -18,6 +18,11 @@ defmodule PaperForge.TextMetrics do
           | :center
           | :right
 
+  @typep wrap_font ::
+           {:table, tuple(), non_neg_integer()}
+           | atom()
+           | PaperForge.Font.t()
+
   @doc """
   Returns the width of a text string in PDF points.
 
@@ -47,10 +52,14 @@ defmodule PaperForge.TextMetrics do
     validate_font!(font)
     validate_size!(size)
 
-    text
-    |> String.split("\n")
-    |> Enum.map(&line_width(&1, font: font, size: size))
-    |> Enum.max(fn -> 0.0 end)
+    if :binary.match(text, "\n") == :nomatch do
+      line_width_validated(text, font, size)
+    else
+      text
+      |> :binary.split("\n", [:global])
+      |> Enum.map(&line_width_validated(&1, font, size))
+      |> Enum.max(fn -> 0.0 end)
+    end
   end
 
   @doc """
@@ -71,16 +80,7 @@ defmodule PaperForge.TextMetrics do
     validate_font!(font)
     validate_size!(size)
 
-    if text == "" or byte_size(text) > 4_096 do
-      measured_width(text, font, size)
-    else
-      PerformanceCache.fetch(
-        :text_width,
-        {font_cache_id(font), size, text},
-        fn -> measured_width(text, font, size) end,
-        2_048
-      )
-    end
+    line_width_validated(text, font, size)
   end
 
   @doc """
@@ -125,23 +125,26 @@ defmodule PaperForge.TextMetrics do
     validate_alignment!(align)
     validate_container_width!(container_width)
 
-    text_width =
-      line_width(text, options)
-
     case align do
       :left ->
+        font = font_option(options)
+        size = Keyword.get(options, :size, @default_size)
+        validate_font!(font)
+        validate_size!(size)
         x * 1.0
 
       :center ->
+        text_width = line_width(text, options)
         x + (container_width - text_width) / 2
 
       :right ->
+        text_width = line_width(text, options)
         x + container_width - text_width
     end
   end
 
   @doc false
-  @spec prepare_wrap(keyword()) :: {atom() | PaperForge.Font.t(), number(), integer()}
+  @spec prepare_wrap(keyword()) :: {wrap_font(), number(), integer()}
   def prepare_wrap(options) when is_list(options) do
     font = font_option(options)
     size = Keyword.get(options, :size, @default_size)
@@ -149,13 +152,36 @@ defmodule PaperForge.TextMetrics do
     validate_font!(font)
     validate_size!(size)
 
-    {font, size, glyph_width(font, ?\s)}
+    case resolve_width_table(font) do
+      {:ok, table, fallback} ->
+        {{:table, table, fallback}, size, elem(table, ?\s)}
+
+      :truetype ->
+        {font, size, truetype_glyph_width(font, ?\s)}
+    end
   end
 
   @doc false
-  @spec em_width(binary(), atom() | PaperForge.Font.t()) :: integer()
+  @spec em_width(binary(), wrap_font()) :: integer()
+  def em_width(text, {:table, table, fallback}) when is_binary(text) do
+    measure_utf8_table(text, table, fallback, 0)
+  end
+
   def em_width(text, font) when is_binary(text) do
-    measure_utf8(text, font, 0)
+    measure_utf8(text, font)
+  end
+
+  defp line_width_validated(text, font, size) do
+    if text == "" or byte_size(text) > 4_096 do
+      measured_width(text, font, size)
+    else
+      PerformanceCache.fetch(
+        :text_width,
+        {font_cache_id(font), size, text},
+        fn -> measured_width(text, font, size) end,
+        2_048
+      )
+    end
   end
 
   defp font_option(options) do
@@ -177,11 +203,29 @@ defmodule PaperForge.TextMetrics do
   end
 
   defp validate_font!(font) do
-    Builtin.fetch!(font)
-    :ok
+    case Metrics.width_table(font) do
+      {:ok, _table, _fallback} ->
+        :ok
+
+      :error ->
+        Builtin.fetch!(font)
+        :ok
+    end
   end
 
-  defp glyph_width(%PaperForge.Font{kind: :truetype} = font, codepoint) do
+  defp resolve_width_table(%PaperForge.Font{kind: :truetype}), do: :truetype
+
+  defp resolve_width_table(%PaperForge.Font{kind: :builtin, key: font_key}),
+    do: resolve_width_table(font_key)
+
+  defp resolve_width_table(font) do
+    case Metrics.width_table(font) do
+      {:ok, _table, _fallback} = ok -> ok
+      :error -> Builtin.fetch!(font)
+    end
+  end
+
+  defp truetype_glyph_width(%PaperForge.Font{kind: :truetype} = font, codepoint) do
     case TrueType.glyph_id(font, codepoint) do
       {:ok, glyph_id} ->
         TrueType.pdf_width(font, glyph_id)
@@ -191,25 +235,39 @@ defmodule PaperForge.TextMetrics do
     end
   end
 
-  defp glyph_width(%PaperForge.Font{kind: :builtin, key: font_key}, codepoint) do
-    glyph_width(font_key, codepoint)
-  end
-
-  defp glyph_width(font, codepoint) do
-    Metrics.width(font, codepoint)
-  end
-
   defp font_cache_id(%PaperForge.Font{metrics_id: metrics_id}), do: metrics_id
   defp font_cache_id(font), do: {:builtin, font}
 
-  defp measure_utf8(<<>>, _font, total), do: total
+  defp measure_utf8(text, font) do
+    case resolve_width_table(font) do
+      {:ok, table, fallback} ->
+        measure_utf8_table(text, table, fallback, 0)
 
-  defp measure_utf8(<<codepoint::utf8, rest::binary>>, font, total) do
-    measure_utf8(rest, font, total + glyph_width(font, codepoint))
+      :truetype ->
+        measure_utf8_truetype(text, font, 0)
+    end
+  end
+
+  defp measure_utf8_table(<<>>, _table, _fallback, total), do: total
+
+  defp measure_utf8_table(<<byte, rest::binary>>, table, fallback, total)
+       when byte < 128 do
+    measure_utf8_table(rest, table, fallback, total + elem(table, byte))
+  end
+
+  defp measure_utf8_table(<<codepoint::utf8, rest::binary>>, table, fallback, total) do
+    width = if codepoint < 256, do: elem(table, codepoint), else: fallback
+    measure_utf8_table(rest, table, fallback, total + width)
+  end
+
+  defp measure_utf8_truetype(<<>>, _font, total), do: total
+
+  defp measure_utf8_truetype(<<codepoint::utf8, rest::binary>>, font, total) do
+    measure_utf8_truetype(rest, font, total + truetype_glyph_width(font, codepoint))
   end
 
   defp measured_width(text, font, size) do
-    measure_utf8(text, font, 0) * size / 1000
+    measure_utf8(text, font) * size / 1000
   end
 
   defp validate_size!(size)
