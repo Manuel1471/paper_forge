@@ -129,21 +129,35 @@ defmodule PaperForge.Serializer do
           "cannot serialize value as PDF: #{inspect(value)}"
   end
 
-  defp encode_float(value) do
-    value
-    |> :erlang.float_to_binary(decimals: 6)
-    |> String.trim_trailing("0")
-    |> String.trim_trailing(".")
-    |> normalize_negative_zero()
+  @doc false
+  @spec encode_float(float()) :: binary()
+  def encode_float(value) when is_float(value) and value >= -9.0e15 and value <= 9.0e15 do
+    int = trunc(value)
+
+    if value == int do
+      Integer.to_string(int)
+    else
+      bin = :erlang.float_to_binary(value, [:compact, decimals: 6])
+      strip_dot_zero(bin, byte_size(bin))
+    end
   end
 
-  defp normalize_negative_zero("-0") do
-    "0"
+  def encode_float(value) when is_float(value) do
+    bin = :erlang.float_to_binary(value, [:compact, decimals: 6])
+    strip_dot_zero(bin, byte_size(bin))
   end
 
-  defp normalize_negative_zero(value) do
-    value
+  defp strip_dot_zero("-0.0", _size), do: "0"
+
+  defp strip_dot_zero(bin, size) when size >= 2 do
+    if :binary.at(bin, size - 1) == ?0 and :binary.at(bin, size - 2) == ?. do
+      binary_part(bin, 0, size - 2)
+    else
+      bin
+    end
   end
+
+  defp strip_dot_zero(bin, _size), do: bin
 
   defp encode_literal_string(value) do
     [

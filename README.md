@@ -18,17 +18,17 @@
 | Performance | Reproducible latency, memory, and concurrency benchmarks |
 | Runtime | Pure Elixir; no installation-time native compilation |
 
-[![A five-page impact report generated entirely with PaperForge](docs/assets/paperforge-showcase.png)](https://github.com/Manuel1471/paper_forge/blob/main/examples/paper_forge_1_4_showcase.exs)
+[![A three-page executive financial and grid report generated entirely with PaperForge v1.6.0](docs/assets/paperforge-1-6-showcase.png)](https://github.com/Manuel1471/paper_forge/blob/main/examples/paper_forge_1_6_showcase.exs)
 
-The report above is native PDF output from the maintained
-[`paper_forge_1_4_showcase.exs`](https://github.com/Manuel1471/paper_forge/blob/main/examples/paper_forge_1_4_showcase.exs) example.
-The same engine also powers reusable
-[`.paperforge` templates](https://github.com/Manuel1471/paper_forge/blob/main/examples/paper_forge_1_4_showcase.paperforge) and
+The three-page report above (**14.9 KB** native PDF) is rendered directly from the maintained
+[`paper_forge_1_6_showcase.paperforge`](https://github.com/Manuel1471/paper_forge/blob/main/examples/paper_forge_1_6_showcase.paperforge)
+template via [`paper_forge_1_6_showcase.exs`](https://github.com/Manuel1471/paper_forge/blob/main/examples/paper_forge_1_6_showcase.exs) —
+showcasing grouped multi-series bars, Fritsch-Carlson smooth area curves with haloed markers,
+horizontal ranking bars, donut center KPI callouts, equal-height KPI cards (`valign: :stretch`),
+role-aware styled tables with batched vector borders, SVG graphics, QR codes, and barcodes.
+The same engine also powers [Atlas 2026](https://github.com/Manuel1471/paper_forge/blob/main/examples/ATLAS_REPORT.md)
+([`atlas_2026.paperforge`](examples/atlas_2026.paperforge)) and
 [scientific documents](https://github.com/Manuel1471/paper_forge/blob/main/examples/investigacion.paperforge).
-
-The 1.5 release also includes [Atlas 2026](https://github.com/Manuel1471/paper_forge/blob/main/examples/ATLAS_REPORT.md), a 27-page
-report authored in [`atlas_2026.paperforge`](examples/atlas_2026.paperforge),
-with a 120-row register, six chart types and reproducible readback checks.
 
 PaperForge is a document platform for Elixir applications. It turns structured
 content into native PDF object graphs, measured layouts, interactive forms,
@@ -37,48 +37,56 @@ secure deliverables, imported documents, and production rendering workflows.
 No browser, wkhtmltopdf, Chromium, ImageMagick, Ghostscript, or external
 rendering service is required.
 
-PaperForge 1.5 provides a stable public API for pure-Elixir PDF authoring,
-versioned declarative templates, reusable design systems, AES-256 document
+PaperForge 1.6 provides a stable public API for pure-Elixir PDF authoring,
+versioned declarative templates, reusable design systems, AES-128 / AES-256 document
 security, PAdES digital signatures, tamper-evident protection, tagged PDF output, bounded concurrent
 rendering, production telemetry, and reproducible performance tooling.
 Documented public modules follow Semantic Versioning throughout the 1.x series.
 
 ## Existing PDF Analysis And Transformation
 
-PaperForge 1.5.0 establishes the **PDF Interoperability & Transformation Engine**:
+PaperForge 1.6.0 establishes the **PDF Interoperability & Transformation Engine**:
 
 ```elixir
 {:ok, pdf} = PaperForge.open("contract.pdf")
 {:ok, analysis} = PaperForge.analyze(pdf)
+{:ok, text} = PaperForge.extract_text(pdf)
+{:ok, attachments} = PaperForge.extract_attachments(pdf)
 
 pdf
 |> PaperForge.rotate_pages([1], 90)
 |> PaperForge.add_watermark("CONFIDENTIAL")
 |> PaperForge.update_metadata(title: "Reviewed contract")
 |> PaperForge.write!("reviewed.pdf")
+
+# Append-only incremental update preserving signatures
+PaperForge.write_incremental!(pdf, "reviewed.pdf")
 ```
 
 Inspect documents from the terminal with `mix paper_forge.inspect document.pdf`.
 See [`INTEROPERABILITY.md`](INTEROPERABILITY.md) for the inspection API, supported
 PDF structures, encryption, limits, transformations and explicit scope boundaries.
 
-## Performance Snapshot
+## Performance Snapshot (`v1.6.0`)
 
-Controlled `1.5.1` A/B reference measurements on Apple Silicon, Elixir 1.20.2,
-OTP 29, 10 schedulers, and `MIX_ENV=prod` (all outputs byte-for-byte identical):
+Measured on Apple Silicon, Elixir `1.20.2`, OTP `29`, `10` schedulers, and `PaperForge.Cache` enabled
+(with pure-Elixir TrueType font subsetting `subset: true`, bounded `:subset` cache, batched table borders,
+and configurable `compression_level: 0..9`):
 
-| Workload | Output | Median (Before) | Median (`1.5.1`) | Change / GC Reduction |
+| Workload | Output (`1.5.1` → `1.6.0`) | 1 Process | 10 Processes (Total) | Speedup vs `1.5.1` |
 | :--- | ---: | ---: | ---: | ---: |
-| 5,000 table rows (official `large`) | 179 pages / 616,481 bytes | 804.56 ms | **703.99 ms** | -12.5% latency / -18.2% GC |
-| 1,500 wrapped prose table rows | 262,077 bytes | 324.59 ms | **216.00 ms** | -33.5% latency (`1.50x`) / -24.6% GC |
-| 40 ephemeral jobs (`c=8`, `.paperforge` + TrueType) | 84,614 bytes each | 191.11 ms (209/s) | **137.03 ms (292/s)** | -28.3% latency (`1.39x`) / -23.1% GC |
-| 9,000 PDF objects (`Serializer.encode/1`) | 424,679 bytes | 14.59 ms | **2.53 ms** | -82.7% latency (`5.77x`) / -73.7% GC |
+| **Small** (1 page · 25-row table) | 3.3 KB → **1.8 KB** (-45.5%) | **2,425 PDFs/s** *(0.41 ms)* | **15,559 PDFs/s** | **5.0x** |
+| **Unicode Invoice + TrueType** (1 page · `SFNSMono.ttf` subset) | 71.8 KB → **12.9 KB** (-82.0%) | **1,274 PDFs/s** *(0.78 ms)* | **6,408 PDFs/s** | **11.8x – 13.6x** |
+| **Medium** (18 pages · 500-row table) | 49.9 KB → **21.3 KB** (-57.3%) | **102 PDFs/s** *(9.8 ms)* | **433 PDFs/s** *(~7,789 págs/s)* | **4.3x – 5.0x** |
+| **Large** (179 pages · 5,000-row table) | 491.3 KB → **203.0 KB** (-58.7%) | **7.4 PDFs/s** *(135.2 ms)* | **30.3 PDFs/s** *(~5,429 págs/s)* | **5.2x – 5.7x** |
+
+- **TrueType Font Subsetting**: enabled by default (`subset: true` in `PaperForge.register_font/3`; opt out with `subset: false`).
+- **Low-Latency Streaming**: tune zlib effort with `PaperForge.new(compress: true, compression_level: 1)` (valid `0..9`, default `6`).
 
 These are reference measurements, not cross-machine guarantees. See
 [Performance Envelope](#performance-envelope) for the runner, methodology,
-p95 values, concurrency profiles, and reproduction commands. The readable
-reference results and release-quality checks are also collected in
-[`BENCHMARKS.md`](BENCHMARKS.md).
+p95 values, concurrency profiles, and reproduction commands. Full tables and
+reproducible A/B methodology are collected in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## One Engine, Complete Document Lifecycle
 

@@ -4,6 +4,7 @@ defmodule PaperForge.Fonts.TrueType do
   """
 
   alias PaperForge.FontError
+  alias PaperForge.Fonts.Subsetter
 
   @required_tables [
     "head",
@@ -20,6 +21,10 @@ defmodule PaperForge.Fonts.TrueType do
 
   @type t :: %{
           optional(:data_hash) => binary(),
+          optional(:gid_to_codepoints) => %{
+            optional(non_neg_integer()) => [{non_neg_integer(), pos_integer()}]
+          },
+          optional(:static_table_checksums) => %{optional(binary()) => non_neg_integer()},
           data: binary(),
           units_per_em: pos_integer(),
           number_of_glyphs: non_neg_integer(),
@@ -42,6 +47,13 @@ defmodule PaperForge.Fonts.TrueType do
     entries = cmap |> Enum.reject(fn {_, gid} -> gid == 0 end) |> Enum.sort()
     if length(entries) > 65_535, do: raise(FontError, :invalid_font)
     entries |> Enum.with_index(1) |> Map.new(fn {{codepoint, _}, cid} -> {codepoint, cid} end)
+  end
+
+  defp build_gid_to_codepoints(unicode_to_cid, unicode_to_gid) do
+    Enum.reduce(unicode_to_cid, %{}, fn {codepoint, cid}, acc ->
+      gid = Map.fetch!(unicode_to_gid, codepoint)
+      Map.update(acc, gid, [{codepoint, cid}], &[{codepoint, cid} | &1])
+    end)
   end
 
   @spec parse(binary()) :: {:ok, t()} | {:error, term()}
@@ -67,6 +79,9 @@ defmodule PaperForge.Fonts.TrueType do
          {:ok, postscript_name} <- parse_name(table(data, tables, "name")),
          {:ok, os2} <- parse_os2(table(data, tables, "OS/2")),
          {:ok, post} <- parse_post(table(data, tables, "post")) do
+      unicode_to_cid = character_ids(unicode_to_gid)
+      tables_map = raw_tables(data, tables)
+
       {:ok,
        %{
          data: data,
@@ -74,7 +89,8 @@ defmodule PaperForge.Fonts.TrueType do
          units_per_em: head.units_per_em,
          number_of_glyphs: maxp.number_of_glyphs,
          unicode_to_gid: unicode_to_gid,
-         unicode_to_cid: character_ids(unicode_to_gid),
+         unicode_to_cid: unicode_to_cid,
+         gid_to_codepoints: build_gid_to_codepoints(unicode_to_cid, unicode_to_gid),
          widths: widths,
          bbox: head.bbox,
          ascent: hhea.ascent,
@@ -85,7 +101,8 @@ defmodule PaperForge.Fonts.TrueType do
          flags: font_flags(post.italic_angle),
          index_to_loc_format: head.index_to_loc_format,
          glyph_offsets: glyph_offsets,
-         raw_tables: raw_tables(data, tables)
+         raw_tables: tables_map,
+         static_table_checksums: Subsetter.static_table_checksums(tables_map)
        }}
     end
   rescue

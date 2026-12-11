@@ -5,6 +5,35 @@ All notable changes to PaperForge will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-11
+
+### Added
+
+- **Incremental (`append-only` / `/Prev`) PDF writing**: `PaperForge.write_incremental/3`, `PaperForge.write_incremental!/3`, `PaperForge.write_incremental_file/4`, and `PaperForge.PDF.IncrementalWriter`, preserving the exact original PDF byte prefix and existing digital signatures.
+- **Text and attachment extraction**: `PaperForge.extract_text/2` (decoding `/ToUnicode` CMaps, `WinAnsi`, and standard PDF text operators) and `PaperForge.extract_attachments/1` (extracting decoded `/EmbeddedFiles` payloads with metadata and `/AFRelationship`).
+- **Standard AES-128 (`V=4, R=4`) decryption**: `PaperForge.open/2` now decrypts AES-128 encrypted PDFs (both user and owner passwords) alongside AES-256 (`R=5/6`).
+- **PDF/A-3b readiness**: packaged MIT-licensed sRGB ICC v2.1 profile (`priv/icc/srgb.icc`, selectable via `icc_profile: :srgb` and `PaperForge.Compliance.default_srgb_icc/0`), `:relationship` option (`/AFRelationship` + catalog `/AF`) in `PaperForge.attach/4`, and PDF/A-3b `/AFRelationship` validation.
+- **Declarative CLI & Schema**: new `mix paper_forge.render` CLI task (`--output`, `--data`, `--root`, `--theme`, `--cache`) and complete typed JSON Schema (`priv/paperforge.schema.json`) for text, chart, image, QR, barcode, visual container, and table blocks.
+- **AI Developer Experience**: packaged `usage-rules.md`, `skills/paper_forge/SKILL.md`, and repo contributor guides (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`).
+
+- **TrueType font subsetting (`subset: true` default) & configurable Flate `compression_level`**: pure-Elixir SFNT subsetter preserving GIDs, recursively expanding OpenType composite glyphs (accented characters), stripping non-PDF tables (such as `gvar`, `GSUB`, `GPOS`, `STAT`, `fvar`, `DSIG`), compacting `post` to format 3.0, and recalculating exact `head.checkSumAdjustment` checksums — shrinking embedded Unicode PDFs by **82%** (`71.8 KB` -> `12.9 KB`). Opt out with `subset: false` in `PaperForge.register_font/3`, and tune zlib effort with `compression_level: 0..9` (default `6`) in `PaperForge.new/1`.
+- **Visual polish across forms, charts, SVG, math, and visual blocks**:
+  - `PaperForge.AcroForm`: full grayscale (`Color.white/0`, `Color.black/0`, `Color.gray/1`) and CMYK color conversion for RGB appearance streams, plus a crisp vector dropdown chevron indicator on `:combo` fields.
+  - `PaperForge.Chart`: executive-grade chart upgrades — horizontal bar charts (`chart_type: :horizontal_bar`), rounded bar corners (`bar_radius`), grouped multi-series `:bar` / `:horizontal_bar` and multi-series `:line` / `:area` / `:scatter` with automatic legends, Fritsch-Carlson smooth cubic Bezier splines (`smooth: true`), white-haloed data points, donut center KPI callouts (`center_value`, `center_label`), per-bar `:colors` cycling, rounded card borders (`border_color`, `border_width`, `border_radius`), bold chart titles (`:title_font`), and clean `%` donut legends.
+  - Executive `v1.6.0` showcase example (`examples/paper_forge_1_6_showcase.paperforge` and `examples/paper_forge_1_6_showcase.exs`) plus `README.md` showcase preview (`docs/assets/paperforge-1-6-showcase.png`).
+  - `PaperForge.SVG`: support rounded corners (`rx` / `ry`) on `<rect>` elements via cubic Bézier curves.
+  - `PaperForge.Math`: align integral differential `dx` vertically on the mathematical axis of fractional/tall integrands.
+  - Visual blocks (`PaperForge.Flow.visual/4`): auto-center `:badge` and `:button` text vertically (defaulting child `space_before: 0, space_after: 0`) and add `valign: :stretch` for equal-height `:row` / `:block_grid` cards.
+
+### Performance
+
+- **Pure-Elixir TrueType subsetting + bounded `:subset` cache in `PaperForge.Cache`**: path-keyed `{path, mtime, size}` font caching, bounded `:subset` caching of compressed subsets and `/ToUnicode` CMaps, and `O(|used|)` `/W` generation boost Unicode TrueType invoice throughput by **11.8x–13.6x** (`93.5` -> **`1,274 PDFs/s`** single-process; `544` -> **`6,408 PDFs/s`** on 10 processes) while shrinking output size by **82%** (`71.8 KB` -> `12.9 KB`).
+- **Batched table border paths & BEAM hot-path rendering optimizations**: grouped/deduplicated `Page.path` table borders per page slice, compile-time 256-entry ASCII width tuples in `PaperForge.Fonts.Metrics`, single-pass float formatting (`:compact`) in `PaperForge.Serializer`, flat iodata accumulation & builtin font fast-path in `PaperForge.PageCompiler`, and direct line compilation push 25-row PDFs to **`15,559 PDFs/s`** (10 processes; **`2,425 PDFs/s`** single-process) and cut 5,000-row (179-page) reports from `768.7 ms` to **`135.2 ms`** (**5.7x faster**, **`30.3 PDFs/s` / ~5,429 pages/s** on 10 processes, and **-58.7% smaller PDF size**).
+
+### Changed
+
+- Updated core documentation, `BENCHMARKS.md`, and interoperability guides for `v1.6.0`.
+
 ## [1.5.1] - 2026-12-02
 
 ### Added

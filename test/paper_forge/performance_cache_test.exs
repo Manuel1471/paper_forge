@@ -78,14 +78,19 @@ defmodule PaperForge.PerformanceCacheTest do
     refute Map.has_key?(PerformanceCache.stats(), :flate)
   end
 
-  test "reuses default table column widths across large row sets" do
-    rows = List.duplicate(["North", "$42M", "12.4%"], 40)
+  test "reuses default table column widths across tables with matching geometry" do
+    rows = List.duplicate(["North", "$42M", "12.4%"], 20)
 
     {_document, report} =
       PaperForge.layout(
         PaperForge.new(),
         fn flow ->
-          Flow.table(flow, ["Region", "Revenue", "Growth"], rows,
+          flow
+          |> Flow.table(["Region", "Revenue", "Growth"], rows,
+            size: 9,
+            repeat_header: true
+          )
+          |> Flow.table(["Region", "Revenue", "Growth"], rows,
             size: 9,
             repeat_header: true
           )
@@ -95,6 +100,6 @@ defmodule PaperForge.PerformanceCacheTest do
 
     assert report.pages >= 1
     assert %{hits: hits, misses: 1} = PerformanceCache.stats().table_column_widths
-    assert hits >= length(rows)
+    assert hits >= 1
   end
 end

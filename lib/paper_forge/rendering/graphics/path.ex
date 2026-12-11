@@ -23,12 +23,22 @@ defmodule PaperForge.Graphics.Path do
     [
       "q\n",
       maybe_clip(Keyword.get(options, :clip_path)),
-      Graphics.fill_color(Keyword.get(options, :fill_color, PaperForge.Color.black())),
-      "\n",
-      Graphics.stroke_color(Keyword.get(options, :stroke_color, PaperForge.Color.black())),
-      "\n",
-      Serializer.encode(Keyword.get(options, :line_width, 1)),
-      " w\n",
+      if(fill?,
+        do: [
+          Graphics.fill_color(Keyword.get(options, :fill_color, PaperForge.Color.black())),
+          "\n"
+        ],
+        else: []
+      ),
+      if(stroke?,
+        do: [
+          Graphics.stroke_color(Keyword.get(options, :stroke_color, PaperForge.Color.black())),
+          "\n",
+          Serializer.encode(Keyword.get(options, :line_width, 1)),
+          " w\n"
+        ],
+        else: []
+      ),
       Enum.map(segments, &segment/1),
       paint_operator(fill?, stroke?, Keyword.get(options, :fill_rule, :nonzero)),
       "\nQ"

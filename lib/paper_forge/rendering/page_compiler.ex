@@ -7,8 +7,11 @@ defmodule PaperForge.PageCompiler do
   registration, and page resource collection.
   """
 
+  alias PaperForge.Color
   alias PaperForge.Coordinates
   alias PaperForge.Document
+  alias PaperForge.Font
+  alias PaperForge.FontRegistry
   alias PaperForge.Fonts.Builtin
   alias PaperForge.Graphics.Circle
   alias PaperForge.Graphics.Image, as: ImageGraphics
@@ -22,6 +25,8 @@ defmodule PaperForge.PageCompiler do
   alias PaperForge.Images.PNG
   alias PaperForge.Page
   alias PaperForge.PageResources
+
+  @default_color Color.black()
 
   @doc """
   Compiles a page into `{document, content, resources}`.
@@ -89,30 +94,33 @@ defmodule PaperForge.PageCompiler do
   end
 
   defp compile_operations(%Page{} = page, %Document{} = document) do
-    page.operations
-    |> Enum.reverse()
-    |> Enum.reduce(
-      {
-        document,
-        [],
-        PageResources.new()
-      },
-      fn operation, {current_document, commands, resources} ->
-        {updated_document, command, updated_resources} =
-          compile_operation(
-            page,
-            current_document,
-            resources,
-            operation
-          )
-
+    {document, rev_commands, resources} =
+      page.operations
+      |> Enum.reverse()
+      |> Enum.reduce(
         {
-          updated_document,
-          [commands, command, "\n"],
-          updated_resources
-        }
-      end
-    )
+          document,
+          [],
+          PageResources.new()
+        },
+        fn operation, {current_document, commands, resources} ->
+          {updated_document, command, updated_resources} =
+            compile_operation(
+              page,
+              current_document,
+              resources,
+              operation
+            )
+
+          {
+            updated_document,
+            [[command, "\n"] | commands],
+            updated_resources
+          }
+        end
+      )
+
+    {document, Enum.reverse(rev_commands), resources}
   end
 
   defp compile_operation(page, document, resources, {:clip_start, segments}),
@@ -122,30 +130,10 @@ defmodule PaperForge.PageCompiler do
 
   defp compile_operation(page, document, resources, {:text, text, options}) do
     font_key = Document.resolve_text_font_key(document, options, text)
-
-    {document, _font} =
-      Document.register_font(
-        document,
-        font_key
-      )
-
-    {document, font} =
-      Document.use_font_text(
-        document,
-        font_key,
-        text
-      )
+    {document, font} = resolve_and_use_font(document, font_key, text)
 
     command_options =
-      options
-      |> put_default_position(page)
-      |> transform_text_coordinates(page)
-      |> Keyword.put(:font, font_key)
-      |> Keyword.put(:font_instance, font)
-      |> Keyword.put(
-        :resource_name,
-        font.resource_name
-      )
+      build_text_command_options(options, page, font_key, font, font.resource_name)
 
     command =
       Text.command(text, command_options)
@@ -161,30 +149,10 @@ defmodule PaperForge.PageCompiler do
 
   defp compile_operation(page, document, resources, {:text_box, text, options}) do
     font_key = Document.resolve_text_font_key(document, options, text)
-
-    {document, _font} =
-      Document.register_font(
-        document,
-        font_key
-      )
-
-    {document, font} =
-      Document.use_font_text(
-        document,
-        font_key,
-        text
-      )
+    {document, font} = resolve_and_use_font(document, font_key, text)
 
     command_options =
-      options
-      |> put_default_position(page)
-      |> transform_text_box_coordinates(page)
-      |> Keyword.put(:font, font_key)
-      |> Keyword.put(:font_instance, font)
-      |> Keyword.put(
-        :resource_name,
-        font.resource_name
-      )
+      build_text_command_options(options, page, font_key, font, font.resource_name)
 
     result =
       TextBox.commands(
@@ -319,15 +287,8 @@ defmodule PaperForge.PageCompiler do
     font_key =
       Keyword.get(options, :font, :helvetica)
 
-    command_options =
-      options
-      |> put_default_position(page)
-      |> transform_text_coordinates(page)
-      |> Keyword.put(:font, font_key)
-      |> Keyword.put(
-        :resource_name,
-        Map.fetch!(font_resources, font_key)
-      )
+    resource_name = Map.fetch!(font_resources, font_key)
+    command_options = build_local_text_command_options(options, page, font_key, resource_name)
 
     Text.command(text, command_options)
   end
@@ -336,15 +297,8 @@ defmodule PaperForge.PageCompiler do
     font_key =
       Keyword.get(options, :font, :helvetica)
 
-    command_options =
-      options
-      |> put_default_position(page)
-      |> transform_text_box_coordinates(page)
-      |> Keyword.put(:font, font_key)
-      |> Keyword.put(
-        :resource_name,
-        Map.fetch!(font_resources, font_key)
-      )
+    resource_name = Map.fetch!(font_resources, font_key)
+    command_options = build_local_text_command_options(options, page, font_key, resource_name)
 
     result =
       TextBox.commands(
@@ -403,71 +357,73 @@ defmodule PaperForge.PageCompiler do
   defp compile_local_operation(_page, {:annotation, _type, _options}, _font_resources), do: []
 
   defp compile_line_operation(page, options) do
-    origin =
-      Keyword.get(
+    {x1, y1, x2, y2, width, color, origin} =
+      extract_line_options(
         options,
-        :origin,
-        page.origin
+        :missing,
+        :missing,
+        :missing,
+        :missing,
+        :missing,
+        :missing,
+        :missing
       )
 
-    {y1, y2} =
-      Coordinates.line_y(
-        page.height,
-        Keyword.fetch!(options, :y1),
-        Keyword.fetch!(options, :y2),
-        origin
-      )
+    if is_number(x1) and is_number(y1) and is_number(x2) and is_number(y2) do
+      resolved_origin = if origin == :missing, do: page.origin, else: origin
+      {pdf_y1, pdf_y2} = Coordinates.line_y(page.height, y1, y2, resolved_origin)
+      resolved_width = if width == :missing, do: 1, else: width
+      resolved_color = if color == :missing, do: @default_color, else: color
+      Line.command_direct(x1, pdf_y1, x2, pdf_y2, resolved_width, resolved_color)
+    else
+      resolved_origin = if origin == :missing, do: page.origin, else: origin
 
-    options
-    |> Keyword.put(:y1, y1)
-    |> Keyword.put(:y2, y2)
-    |> Keyword.delete(:origin)
-    |> Line.command()
+      {pdf_y1, pdf_y2} =
+        Coordinates.line_y(
+          page.height,
+          Keyword.fetch!(options, :y1),
+          Keyword.fetch!(options, :y2),
+          resolved_origin
+        )
+
+      options
+      |> Keyword.put(:y1, pdf_y1)
+      |> Keyword.put(:y2, pdf_y2)
+      |> Keyword.delete(:origin)
+      |> Line.command()
+    end
   end
 
   defp compile_rectangle_operation(page, options) do
-    origin =
-      Keyword.get(
-        options,
-        :origin,
-        page.origin
-      )
+    {y, height, origin} = extract_rect_y_height_origin(options, :missing, :missing, :missing)
+    resolved_origin = if origin == :missing, do: page.origin, else: origin
+    resolved_height = if height == :missing, do: Keyword.fetch!(options, :height), else: height
+    resolved_y = if y == :missing, do: Keyword.fetch!(options, :y), else: y
 
-    height = Keyword.fetch!(options, :height)
-
-    y =
+    pdf_y =
       Coordinates.box_y(
         page.height,
-        Keyword.fetch!(options, :y),
-        height,
-        origin
+        resolved_y,
+        resolved_height,
+        resolved_origin
       )
 
-    options
-    |> Keyword.put(:y, y)
-    |> Keyword.delete(:origin)
-    |> Rectangle.command()
+    Rectangle.command([{:y, pdf_y} | options])
   end
 
   defp compile_circle_operation(page, options) do
-    origin =
-      Keyword.get(
-        options,
-        :origin,
-        page.origin
-      )
+    {y, origin} = extract_y_origin(options, :missing, :missing)
+    resolved_origin = if origin == :missing, do: page.origin, else: origin
+    resolved_y = if y == :missing, do: Keyword.fetch!(options, :y), else: y
 
-    y =
+    pdf_y =
       Coordinates.point_y(
         page.height,
-        Keyword.fetch!(options, :y),
-        origin
+        resolved_y,
+        resolved_origin
       )
 
-    options
-    |> Keyword.put(:y, y)
-    |> Keyword.delete(:origin)
-    |> Circle.command()
+    Circle.command([{:y, pdf_y} | options])
   end
 
   defp clip_command(page, segments) do
@@ -612,38 +568,104 @@ defmodule PaperForge.PageCompiler do
     end
   end
 
-  defp transform_text_coordinates(options, page) do
-    origin =
-      Keyword.get(
-        options,
-        :origin,
-        page.origin
-      )
+  defp build_text_command_options(options, page, font_key, font, resource_name) do
+    {x, y, origin} = extract_position_and_origin(options, :missing, :missing, :missing)
+    resolved_x = if x == :missing, do: Page.content_left(page), else: x
+    resolved_y = if y == :missing, do: default_y(page), else: y
+    resolved_origin = if origin == :missing, do: page.origin, else: origin
+    pdf_y = Coordinates.point_y(page.height, resolved_y, resolved_origin)
 
-    y =
-      Coordinates.point_y(
-        page.height,
-        Keyword.fetch!(options, :y),
-        origin
-      )
-
-    options
-    |> Keyword.put(:y, y)
-    |> Keyword.delete(:origin)
+    [
+      {:x, resolved_x},
+      {:y, pdf_y},
+      {:font, font_key},
+      {:font_instance, font},
+      {:resource_name, resource_name}
+      | options
+    ]
   end
 
-  defp transform_text_box_coordinates(options, page) do
-    transform_text_coordinates(
-      options,
-      page
-    )
+  defp build_local_text_command_options(options, page, font_key, resource_name) do
+    {x, y, origin} = extract_position_and_origin(options, :missing, :missing, :missing)
+    resolved_x = if x == :missing, do: Page.content_left(page), else: x
+    resolved_y = if y == :missing, do: default_y(page), else: y
+    resolved_origin = if origin == :missing, do: page.origin, else: origin
+    pdf_y = Coordinates.point_y(page.height, resolved_y, resolved_origin)
+
+    [
+      {:x, resolved_x},
+      {:y, pdf_y},
+      {:font, font_key},
+      {:resource_name, resource_name}
+      | options
+    ]
   end
 
-  defp put_default_position(options, page) do
-    options
-    |> Keyword.put_new(:x, Page.content_left(page))
-    |> Keyword.put_new(:y, default_y(page))
-  end
+  defp extract_position_and_origin([], x, y, origin), do: {x, y, origin}
+
+  defp extract_position_and_origin([{:x, v} | rest], :missing, y, origin),
+    do: extract_position_and_origin(rest, v, y, origin)
+
+  defp extract_position_and_origin([{:y, v} | rest], x, :missing, origin),
+    do: extract_position_and_origin(rest, x, v, origin)
+
+  defp extract_position_and_origin([{:origin, v} | rest], x, y, :missing),
+    do: extract_position_and_origin(rest, x, y, v)
+
+  defp extract_position_and_origin([_ | rest], x, y, origin),
+    do: extract_position_and_origin(rest, x, y, origin)
+
+  defp extract_line_options([], x1, y1, x2, y2, width, color, origin),
+    do: {x1, y1, x2, y2, width, color, origin}
+
+  defp extract_line_options([{:x1, v} | rest], :missing, y1, x2, y2, width, color, origin),
+    do: extract_line_options(rest, v, y1, x2, y2, width, color, origin)
+
+  defp extract_line_options([{:y1, v} | rest], x1, :missing, x2, y2, width, color, origin),
+    do: extract_line_options(rest, x1, v, x2, y2, width, color, origin)
+
+  defp extract_line_options([{:x2, v} | rest], x1, y1, :missing, y2, width, color, origin),
+    do: extract_line_options(rest, x1, y1, v, y2, width, color, origin)
+
+  defp extract_line_options([{:y2, v} | rest], x1, y1, x2, :missing, width, color, origin),
+    do: extract_line_options(rest, x1, y1, x2, v, width, color, origin)
+
+  defp extract_line_options([{:width, v} | rest], x1, y1, x2, y2, :missing, color, origin),
+    do: extract_line_options(rest, x1, y1, x2, y2, v, color, origin)
+
+  defp extract_line_options([{:color, v} | rest], x1, y1, x2, y2, width, :missing, origin),
+    do: extract_line_options(rest, x1, y1, x2, y2, width, v, origin)
+
+  defp extract_line_options([{:origin, v} | rest], x1, y1, x2, y2, width, color, :missing),
+    do: extract_line_options(rest, x1, y1, x2, y2, width, color, v)
+
+  defp extract_line_options([_ | rest], x1, y1, x2, y2, width, color, origin),
+    do: extract_line_options(rest, x1, y1, x2, y2, width, color, origin)
+
+  defp extract_rect_y_height_origin([], y, height, origin), do: {y, height, origin}
+
+  defp extract_rect_y_height_origin([{:y, v} | rest], :missing, height, origin),
+    do: extract_rect_y_height_origin(rest, v, height, origin)
+
+  defp extract_rect_y_height_origin([{:height, v} | rest], y, :missing, origin),
+    do: extract_rect_y_height_origin(rest, y, v, origin)
+
+  defp extract_rect_y_height_origin([{:origin, v} | rest], y, height, :missing),
+    do: extract_rect_y_height_origin(rest, y, height, v)
+
+  defp extract_rect_y_height_origin([_ | rest], y, height, origin),
+    do: extract_rect_y_height_origin(rest, y, height, origin)
+
+  defp extract_y_origin([], y, origin), do: {y, origin}
+
+  defp extract_y_origin([{:y, v} | rest], :missing, origin),
+    do: extract_y_origin(rest, v, origin)
+
+  defp extract_y_origin([{:origin, v} | rest], y, :missing),
+    do: extract_y_origin(rest, y, v)
+
+  defp extract_y_origin([_ | rest], y, origin),
+    do: extract_y_origin(rest, y, origin)
 
   defp default_y(%Page{origin: :top_left} = page) do
     page.margins.top
@@ -651,6 +673,17 @@ defmodule PaperForge.PageCompiler do
 
   defp default_y(%Page{origin: :bottom_left} = page) do
     page.margins.bottom
+  end
+
+  defp resolve_and_use_font(document, font_key, text) do
+    case FontRegistry.fetch(document.font_registry, font_key) do
+      {:ok, %Font{kind: :builtin} = font} ->
+        {document, font}
+
+      _ ->
+        {document, _font} = Document.register_font(document, font_key)
+        Document.use_font_text(document, font_key, text)
+    end
   end
 
   defp read_image_source!(source) when is_binary(source) do

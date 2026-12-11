@@ -37,18 +37,58 @@ defmodule PaperForge.TextWrapper do
 
     {font, size, space_em} = TextMetrics.prepare_wrap(options)
 
-    ctx = %{
-      width: width,
-      font: font,
-      size: size,
-      space_em: space_em,
-      hyphenate?: Keyword.get(options, :hyphenate, false)
-    }
+    case fast_single_line_wrap(text, font, size, width) do
+      {:ok, lines} ->
+        lines
 
-    text
-    |> :binary.split("\n", [:global])
-    |> Enum.flat_map(&wrap_paragraph(&1, ctx))
+      :fallback ->
+        ctx = %{
+          width: width,
+          font: font,
+          size: size,
+          space_em: space_em,
+          hyphenate?: Keyword.get(options, :hyphenate, false)
+        }
+
+        text
+        |> :binary.split("\n", [:global])
+        |> Enum.flat_map(&wrap_paragraph(&1, ctx))
+    end
   end
+
+  defp fast_single_line_wrap("", _font, _size, _width), do: {:ok, [""]}
+
+  defp fast_single_line_wrap(
+         <<byte, rest::binary>> = text,
+         {:table, table, _fallback},
+         size,
+         width
+       )
+       when byte > 32 and byte < 128 do
+    case scan_clean_ascii_em(rest, table, elem(table, byte), false) do
+      {:ok, total_em} when total_em * size / 1000 <= width ->
+        {:ok, [text]}
+
+      _ ->
+        :fallback
+    end
+  end
+
+  defp fast_single_line_wrap(_text, _font, _size, _width), do: :fallback
+
+  defp scan_clean_ascii_em(<<>>, _table, _total, true), do: :fallback
+  defp scan_clean_ascii_em(<<>>, _table, total, false), do: {:ok, total}
+
+  defp scan_clean_ascii_em(<<?\s, rest::binary>>, table, total, false) do
+    scan_clean_ascii_em(rest, table, total + elem(table, ?\s), true)
+  end
+
+  defp scan_clean_ascii_em(<<byte, rest::binary>>, table, total, _prev_space)
+       when byte > 32 and byte < 128 do
+    scan_clean_ascii_em(rest, table, total + elem(table, byte), false)
+  end
+
+  defp scan_clean_ascii_em(_rest, _table, _total, _prev_space), do: :fallback
 
   defp wrap_paragraph("", _ctx), do: [""]
 

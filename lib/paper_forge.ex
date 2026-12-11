@@ -436,6 +436,37 @@ defmodule PaperForge do
     to: PaperForge.Interoperability,
     as: :import_pages
 
+  @doc """
+  Extracts readable text from a PDF document using `/ToUnicode` CMaps and standard encodings.
+
+  Options include `:pages` (`:all`, `Range.t()`, or list of 1-based page numbers)
+  and `:format` (`:pages` returning `[%{page: pos_integer(), text: binary()}]`,
+  or `:text` returning a single joined string).
+  """
+  defdelegate extract_text(document, options \\ []), to: PaperForge.PDF.Inspection
+
+  @doc "Extracts and decodes all `/EmbeddedFiles` attachments from a document."
+  defdelegate extract_attachments(document), to: PaperForge.PDF.Inspection
+
+  @doc """
+  Appends an incremental (`append-only` / `/Prev`) revision to `base_pdf` containing
+  only modified or newly added objects from `document`, preserving the exact byte
+  prefix of `base_pdf` (including existing digital signatures).
+  """
+  defdelegate write_incremental(base_pdf, document, options \\ []),
+    to: PaperForge.PDF.IncrementalWriter,
+    as: :write
+
+  @doc "Appends an incremental revision to `base_pdf` and raises on failure."
+  defdelegate write_incremental!(base_pdf, document, options \\ []),
+    to: PaperForge.PDF.IncrementalWriter,
+    as: :write!
+
+  @doc "Writes an incremental revision atomically to `path`."
+  defdelegate write_incremental_file(base_pdf, document, path, options \\ []),
+    to: PaperForge.PDF.IncrementalWriter,
+    as: :write_file
+
   @doc "Merges PDF binaries or documents into a new document in order."
   defdelegate merge(documents, options \\ []), to: PaperForge.Interoperability, as: :compose
 

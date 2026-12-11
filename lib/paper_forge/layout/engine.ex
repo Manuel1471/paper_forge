@@ -808,11 +808,12 @@ defmodule PaperForge.Layout.Engine do
   defp place_block(%Block{type: :table} = block, state) do
     state = maybe_page_break_before(block, state)
     repeat_header = Keyword.get(block.options, :repeat_header, true)
-    header = measure_table_row(block.content.columns, block, state, true)
+    measure_ctx = table_measure_context(block, state)
+    {header, _header_spans} = measure_table_row(block.content.columns, measure_ctx, true, %{})
 
     {rows, _active_spans} =
       Enum.map_reduce(block.content.rows, %{}, fn row, spans ->
-        measure_table_row(row, block, state, false, spans)
+        measure_table_row(row, measure_ctx, false, spans)
       end)
 
     place_table_rows(rows, header, repeat_header, block, state, 1, true)
@@ -1060,6 +1061,15 @@ defmodule PaperForge.Layout.Engine do
 
   defp take_table_row_groups([], _available, taken), do: {Enum.reverse(taken), []}
 
+  defp take_table_row_groups([%{span_rows: span_rows} = row | rest] = rows, available, taken)
+       when span_rows <= 1 do
+    if row.height <= available do
+      take_table_row_groups(rest, available - row.height, [row | taken])
+    else
+      {Enum.reverse(taken), rows}
+    end
+  end
+
   defp take_table_row_groups([row | _rest] = rows, available, taken) do
     group_size = max(Map.get(row, :span_rows, 1), 1)
     group = Enum.take(rows, group_size)
@@ -1143,88 +1153,137 @@ defmodule PaperForge.Layout.Engine do
     {visible, continuation}
   end
 
-  defp measure_table_row(cells, block, state, header?) do
-    {row, _spans} = measure_table_row(cells, block, state, header?, %{})
-    row
+  defp table_measure_context(block, state) do
+    widths = table_column_widths(block, state)
+    widths_tuple = List.to_tuple(widths)
+    default_font = state.document.default_font
+    font_registry = state.document.font_registry
+    header_font_key = table_font(block, true, default_font)
+    body_font_key = table_font(block, false, default_font)
+    hyphenate? = Keyword.get(block.options, :hyphenate, false)
+
+    %{
+      widths: widths,
+      widths_tuple: widths_tuple,
+      column_count: tuple_size(widths_tuple),
+      padding_x: table_padding_x(block),
+      padding_y: table_padding_y(block),
+      minimum_row_height: Keyword.get(block.options, :row_height, 24),
+      header_line_height: table_line_height(block, true),
+      body_line_height: table_line_height(block, false),
+      header_text_options:
+        table_base_text_options(
+          header_font_key,
+          table_size(block, true),
+          hyphenate?,
+          font_registry
+        ),
+      body_text_options:
+        table_base_text_options(
+          body_font_key,
+          table_size(block, false),
+          hyphenate?,
+          font_registry
+        )
+    }
   end
 
-  defp measure_table_row(cells, block, state, header?, active_spans) do
-    widths = table_column_widths(block, state)
-    padding_x = table_padding_x(block)
-    font_key = table_font(block, header?, state.document.default_font)
-    size = table_size(block, header?)
+  defp table_base_text_options(font_key, size, hyphenate?, font_registry) do
+    base = [font: font_key, size: size, hyphenate: hyphenate?]
 
-    {wrapped, next_column, new_spans} =
-      Enum.reduce(cells, {[], 0, %{}}, fn raw_cell, {measured, column, spans} ->
+    case FontRegistry.fetch(font_registry, font_key) do
+      {:ok, font} -> [{:font_instance, font} | base]
+      :error -> base
+    end
+  end
+
+  defp measure_table_row(cells, ctx, header?, active_spans) do
+    line_height = if header?, do: ctx.header_line_height, else: ctx.body_line_height
+    base_text_options = if header?, do: ctx.header_text_options, else: ctx.body_text_options
+    padding_y_twice = ctx.padding_y * 2
+    padding_x_twice = ctx.padding_x * 2
+    no_active_spans? = map_size(active_spans) == 0
+
+    {wrapped, _next_column, new_spans, max_height, max_rowspan} =
+      Enum.reduce(cells, {[], 0, %{}, ctx.minimum_row_height, 1}, fn raw_cell,
+                                                                     {measured, column, spans,
+                                                                      row_height, row_span} ->
         cell = normalize_table_cell(raw_cell)
-        column = next_available_column(column, active_spans)
-        colspan = min(cell.colspan, max(length(widths) - column, 1))
-        width = widths |> Enum.slice(column, colspan) |> Enum.sum()
 
-        text_options = [
-          width: max(width - padding_x * 2, 1),
-          font: font_key,
-          size: size,
-          hyphenate: Keyword.get(block.options, :hyphenate, false)
-        ]
+        column =
+          if no_active_spans?, do: column, else: next_available_column(column, active_spans)
 
-        text_options =
-          case FontRegistry.fetch(state.document.font_registry, font_key) do
-            {:ok, font} -> Keyword.put(text_options, :font_instance, font)
-            :error -> text_options
-          end
+        colspan = min(cell.colspan, max(ctx.column_count - column, 1))
+        width = table_span_width(ctx.widths, ctx.widths_tuple, ctx.column_count, column, colspan)
 
-        lines = TextWrapper.wrap(table_cell_text(cell.content), text_options)
+        lines =
+          TextWrapper.wrap(
+            table_cell_text(cell.content),
+            [{:width, max(width - padding_x_twice, 1)} | base_text_options]
+          )
 
-        measured_cell =
-          cell
-          |> Map.put(:lines, lines)
-          |> Map.put(:column, column)
-          |> Map.put(:colspan, colspan)
+        measured_cell = %{cell | lines: lines, column: column, colspan: colspan}
+        cell_height = (length(lines) * line_height + padding_y_twice) / cell.rowspan
 
-        spans = extend_row_spans(spans, column, colspan, cell.rowspan)
+        spans =
+          if cell.rowspan > 1,
+            do: extend_row_spans(spans, column, colspan, cell.rowspan),
+            else: spans
 
-        {[measured_cell | measured], column + colspan, spans}
+        {
+          [measured_cell | measured],
+          column + colspan,
+          spans,
+          max(row_height, cell_height),
+          max(row_span, cell.rowspan)
+        }
       end)
 
-    _next_column = next_column
-    wrapped = Enum.reverse(wrapped)
-
-    active_spans =
-      active_spans
-      |> Enum.flat_map(fn
-        {column, remaining} when remaining > 1 -> [{column, remaining - 1}]
-        _entry -> []
-      end)
-      |> Map.new()
-      |> Map.merge(new_spans)
+    next_spans = advance_active_spans(active_spans, new_spans)
 
     {
       %{
-        cells: wrapped,
-        height: table_row_height(wrapped, block, header?),
-        span_rows: Enum.max(Enum.map(wrapped, & &1.rowspan), fn -> 1 end),
+        cells: Enum.reverse(wrapped),
+        height: max_height,
+        span_rows: max_rowspan,
         header?: header?,
         index: if(header?, do: 0, else: :body)
       },
-      active_spans
+      next_spans
     }
+  end
+
+  defp table_span_width(_widths, widths_tuple, column_count, column, 1)
+       when column < column_count do
+    elem(widths_tuple, column)
+  end
+
+  defp table_span_width(widths, _widths_tuple, _column_count, column, colspan) do
+    widths |> Enum.slice(column, colspan) |> Enum.sum()
+  end
+
+  defp advance_active_spans(active_spans, new_spans)
+       when map_size(active_spans) == 0 and map_size(new_spans) == 0,
+       do: %{}
+
+  defp advance_active_spans(active_spans, new_spans) do
+    active_spans
+    |> Enum.flat_map(fn
+      {column, remaining} when remaining > 1 -> [{column, remaining - 1}]
+      _entry -> []
+    end)
+    |> Map.new()
+    |> Map.merge(new_spans)
   end
 
   defp table_row_height(cells, block, header?) do
     padding_y = table_padding_y(block)
     minimum = Keyword.get(block.options, :row_height, 24)
+    line_height = table_line_height(block, header?)
 
-    max(
-      minimum,
-      Enum.max(
-        Enum.map(cells, fn cell ->
-          (length(cell.lines) * table_line_height(block, header?) + padding_y * 2) /
-            cell.rowspan
-        end),
-        fn -> 1 end
-      )
-    )
+    Enum.reduce(cells, minimum, fn cell, acc ->
+      max(acc, (length(cell.lines) * line_height + padding_y * 2) / cell.rowspan)
+    end)
   end
 
   defp normalize_table_cell(%{content: _content} = cell) do
@@ -1237,7 +1296,9 @@ defmodule PaperForge.Layout.Engine do
       borders: Map.get(cell, :borders),
       border_color: Map.get(cell, :border_color),
       fill_color: Map.get(cell, :fill_color),
-      color: Map.get(cell, :color)
+      color: Map.get(cell, :color),
+      lines: [],
+      column: 0
     }
   end
 
@@ -1251,7 +1312,9 @@ defmodule PaperForge.Layout.Engine do
       borders: nil,
       border_color: nil,
       fill_color: nil,
-      color: nil
+      color: nil,
+      lines: [],
+      column: 0
     }
   end
 
@@ -2035,53 +2098,7 @@ defmodule PaperForge.Layout.Engine do
          _context,
          document
        ) do
-    options =
-      [
-        x: Keyword.get(block.options, :x, Page.content_left(page)),
-        y: y,
-        width: placement.width,
-        row_heights: Enum.map(measured_rows, & &1.height),
-        line_height: table_line_height(block),
-        padding: Keyword.get(block.options, :padding, 6),
-        padding_x: table_padding_x(block),
-        padding_y: table_padding_y(block),
-        header: table_fragment_header?(block, measured_rows),
-        font: Keyword.get(block.options, :font, document.default_font),
-        size: Keyword.get(block.options, :size, 9),
-        header_font:
-          Keyword.get(
-            block.options,
-            :header_font,
-            Keyword.get(block.options, :font, document.default_font)
-          ),
-        header_size:
-          Keyword.get(block.options, :header_size, Keyword.get(block.options, :size, 9)),
-        header_line_height: table_line_height(block, true),
-        column_widths: Keyword.get(block.options, :column_widths),
-        header_fill_color:
-          Keyword.get(block.options, :header_fill_color, PaperForge.Color.gray(0.92)),
-        header_color: Keyword.get(block.options, :header_color, PaperForge.Color.black()),
-        body_fill_color: Keyword.get(block.options, :body_fill_color),
-        stripe_fill_color: Keyword.get(block.options, :stripe_fill_color),
-        stroke_color: Keyword.get(block.options, :stroke_color, PaperForge.Color.gray(0.65)),
-        line_width: Keyword.get(block.options, :line_width, 0.5),
-        cell_align: Keyword.get(block.options, :cell_align, :left),
-        cell_valign: Keyword.get(block.options, :cell_valign, :top),
-        color: Keyword.get(block.options, :color, PaperForge.Color.black())
-      ]
-      |> Enum.reject(fn {_key, value} -> is_nil(value) end)
-
-    rows =
-      Enum.map(measured_rows, fn row ->
-        Enum.map(row.cells, fn cell ->
-          cell
-          |> Map.put(:content, Enum.join(cell.lines, "\n"))
-          |> Map.put(:borders, cell.borders || Keyword.get(block.options, :borders, :all))
-          |> Map.delete(:lines)
-        end)
-      end)
-
-    Page.table(page, rows, options)
+    render_table_placement(page, block, y, placement.width, measured_rows, document)
   end
 
   defp render_placement(
@@ -2097,6 +2114,356 @@ defmodule PaperForge.Layout.Engine do
 
   defp render_placement(page, placement, context, document),
     do: render_special_placement(page, placement, context, document)
+
+  defp render_table_placement(page, block, y, width, measured_rows, document) do
+    layout = table_render_layout(page, block, y, width, measured_rows, document)
+    initial_borders = {%{}, %{}, %{}, []}
+
+    {page, borders, text_ops, _row_index} =
+      Enum.reduce(measured_rows, {page, initial_borders, [], 0}, fn row,
+                                                                    {current_page, border_acc,
+                                                                     texts, row_index} ->
+        {next_page, next_borders, next_texts} =
+          render_table_row(row, row_index, current_page, border_acc, texts, layout)
+
+        {next_page, next_borders, next_texts, row_index + 1}
+      end)
+
+    page
+    |> emit_table_borders(borders, layout)
+    |> emit_table_texts(Enum.reverse(text_ops))
+  end
+
+  defp table_render_layout(page, block, y, width, measured_rows, document) do
+    opts = block.options
+    x = Keyword.get(opts, :x, Page.content_left(page))
+
+    column_count =
+      Enum.reduce(measured_rows, 1, fn row, acc -> max(acc, length(row.cells)) end)
+
+    column_widths =
+      Keyword.get(opts, :column_widths) || List.duplicate(width / column_count, column_count)
+
+    col_offsets = prefix_offsets_tuple(column_widths, x)
+    row_offsets = prefix_offsets_tuple(Enum.map(measured_rows, & &1.height), y)
+
+    body_font = Keyword.get(opts, :font, document.default_font)
+    body_size = Keyword.get(opts, :size, 9)
+    body_color = Keyword.get(opts, :color, PaperForge.Color.black())
+    line_width = Keyword.get(opts, :line_width, 0.5)
+
+    %{
+      col_offsets: col_offsets,
+      col_count: tuple_size(col_offsets) - 1,
+      row_offsets: row_offsets,
+      row_count: tuple_size(row_offsets) - 1,
+      padding_x: table_padding_x(block),
+      padding_y: table_padding_y(block),
+      header?: table_fragment_header?(block, measured_rows),
+      body_font: body_font,
+      body_size: body_size,
+      body_line_height: table_line_height(block, false),
+      body_color: body_color,
+      header_font: Keyword.get(opts, :header_font, body_font),
+      header_size: Keyword.get(opts, :header_size, body_size),
+      header_line_height: table_line_height(block, true),
+      header_color: Keyword.get(opts, :header_color, body_color),
+      header_fill_color: Keyword.get(opts, :header_fill_color, PaperForge.Color.gray(0.92)),
+      body_fill_color: Keyword.get(opts, :body_fill_color),
+      stripe_fill_color: Keyword.get(opts, :stripe_fill_color),
+      default_border_color: Keyword.get(opts, :stroke_color, PaperForge.Color.gray(0.65)),
+      line_width: line_width,
+      borders_enabled?: is_number(line_width) and line_width > 0,
+      default_borders: Keyword.get(opts, :borders, :all),
+      default_align: Keyword.get(opts, :cell_align, :left),
+      default_valign: Keyword.get(opts, :cell_valign, :top),
+      origin: page.origin
+    }
+  end
+
+  defp prefix_offsets_tuple(sizes, start) do
+    {reversed, _cursor} =
+      Enum.reduce(sizes, {[start], start}, fn size, {acc, cursor} ->
+        next = cursor + size
+        {[next | acc], next}
+      end)
+
+    reversed |> Enum.reverse() |> List.to_tuple()
+  end
+
+  defp render_table_row(row, row_index, page, border_acc, texts, layout) do
+    row_style = table_row_style(row_index, layout)
+    row_y = elem(layout.row_offsets, row_index)
+
+    {page, border_acc, texts, _next_col} =
+      Enum.reduce(row.cells, {page, border_acc, texts, 0}, fn cell, acc ->
+        render_table_cell(cell, row_index, row_y, row_style, layout, acc)
+      end)
+
+    {page, border_acc, texts}
+  end
+
+  defp table_row_style(row_index, layout) do
+    if layout.header? and row_index == 0 do
+      %{
+        fill: layout.header_fill_color,
+        font: layout.header_font,
+        size: layout.header_size,
+        line_height: layout.header_line_height,
+        color: layout.header_color
+      }
+    else
+      stripe? = rem(row_index, 2) == 1 and not is_nil(layout.stripe_fill_color)
+
+      %{
+        fill: if(stripe?, do: layout.stripe_fill_color, else: layout.body_fill_color),
+        font: layout.body_font,
+        size: layout.body_size,
+        line_height: layout.body_line_height,
+        color: layout.body_color
+      }
+    end
+  end
+
+  defp render_table_cell(cell, row_index, row_y, row_style, layout, acc) do
+    {cur_page, cur_borders, cur_texts, next_col} = acc
+    column = cell.column || next_col
+    colspan = min(cell.colspan, max(layout.col_count - column, 1))
+    cell_x = elem(layout.col_offsets, column)
+    cell_x2 = elem(layout.col_offsets, column + colspan)
+    cell_y2 = elem(layout.row_offsets, min(row_index + cell.rowspan, layout.row_count))
+    rect = {cell_x, row_y, cell_x2 - cell_x, cell_y2 - row_y}
+
+    cur_page = maybe_draw_table_cell_fill(cur_page, cell.fill_color || row_style.fill, rect)
+
+    cur_borders =
+      collect_cell_borders(cur_borders, cell, {cell_x, row_y, cell_x2, cell_y2}, layout)
+
+    text_op = build_table_cell_text_op(cell, rect, row_style, layout)
+
+    {cur_page, cur_borders, [text_op | cur_texts], column + colspan}
+  end
+
+  defp maybe_draw_table_cell_fill(page, nil, _rect), do: page
+
+  defp maybe_draw_table_cell_fill(page, fill_color, {x, y, width, height}) do
+    Page.rectangle(page,
+      x: x,
+      y: y,
+      width: width,
+      height: height,
+      stroke: false,
+      fill: true,
+      fill_color: fill_color
+    )
+  end
+
+  defp collect_cell_borders(border_acc, _cell, _bounds, %{borders_enabled?: false}),
+    do: border_acc
+
+  defp collect_cell_borders(border_acc, cell, bounds, layout) do
+    borders = cell.borders || layout.default_borders
+    color = cell.border_color || layout.default_border_color
+
+    cond do
+      borders == :none or is_nil(color) ->
+        border_acc
+
+      is_nil(cell.border_color) or cell.border_color == layout.default_border_color ->
+        {def_h, def_v, overrides, order} = border_acc
+        {def_h, def_v} = add_cell_border_segments(def_h, def_v, borders, bounds)
+        {def_h, def_v, overrides, order}
+
+      true ->
+        collect_override_border(border_acc, color, borders, bounds)
+    end
+  end
+
+  defp collect_override_border({def_h, def_v, overrides, order}, color, borders, bounds) do
+    {bucket_h, bucket_v, order} =
+      case Map.fetch(overrides, color) do
+        {:ok, {h, v}} -> {h, v, order}
+        :error -> {%{}, %{}, [color | order]}
+      end
+
+    {bucket_h, bucket_v} = add_cell_border_segments(bucket_h, bucket_v, borders, bounds)
+    {def_h, def_v, Map.put(overrides, color, {bucket_h, bucket_v}), order}
+  end
+
+  defp add_cell_border_segments(h_map, v_map, :all, {x1, y1, x2, y2}) do
+    h_map =
+      h_map
+      |> prepend_segment(y1, {x1, x2})
+      |> prepend_segment(y2, {x1, x2})
+
+    v_map =
+      v_map
+      |> prepend_segment(x1, {y1, y2})
+      |> prepend_segment(x2, {y1, y2})
+
+    {h_map, v_map}
+  end
+
+  defp add_cell_border_segments(h_map, v_map, borders, {x1, y1, x2, y2}) do
+    Enum.reduce(List.wrap(borders), {h_map, v_map}, fn
+      :top, {h, v} -> {prepend_segment(h, y1, {x1, x2}), v}
+      :bottom, {h, v} -> {prepend_segment(h, y2, {x1, x2}), v}
+      :left, {h, v} -> {h, prepend_segment(v, x1, {y1, y2})}
+      :right, {h, v} -> {h, prepend_segment(v, x2, {y1, y2})}
+      _unknown, acc -> acc
+    end)
+  end
+
+  defp prepend_segment(map, key, interval) do
+    case Map.fetch(map, key) do
+      {:ok, list} -> Map.put(map, key, [interval | list])
+      :error -> Map.put(map, key, [interval])
+    end
+  end
+
+  defp emit_table_borders(page, _borders, %{borders_enabled?: false}), do: page
+
+  defp emit_table_borders(page, {def_h, def_v, overrides, order}, layout) do
+    page =
+      if map_size(def_h) > 0 or map_size(def_v) > 0 do
+        emit_border_bucket(page, def_h, def_v, layout.default_border_color, layout.line_width)
+      else
+        page
+      end
+
+    order
+    |> Enum.reverse()
+    |> Enum.reduce(page, fn color, current ->
+      {h_map, v_map} = Map.fetch!(overrides, color)
+      emit_border_bucket(current, h_map, v_map, color, layout.line_width)
+    end)
+  end
+
+  defp emit_border_bucket(page, h_map, v_map, color, line_width) do
+    lines = merge_horizontal_segments(h_map) ++ merge_vertical_segments(v_map)
+
+    case lines do
+      [] ->
+        page
+
+      [{x1, y1, x2, y2}] ->
+        Page.line(page,
+          x1: x1,
+          y1: y1,
+          x2: x2,
+          y2: y2,
+          color: color,
+          width: line_width
+        )
+
+      many ->
+        segments =
+          Enum.flat_map(many, fn {x1, y1, x2, y2} ->
+            [{:move_to, x1, y1}, {:line_to, x2, y2}]
+          end)
+
+        Page.path(page, segments,
+          fill: false,
+          stroke: true,
+          stroke_color: color,
+          line_width: line_width
+        )
+    end
+  end
+
+  defp merge_horizontal_segments(h_map) when map_size(h_map) == 0, do: []
+
+  defp merge_horizontal_segments(h_map) do
+    h_map
+    |> Map.to_list()
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.flat_map(fn {y, intervals} ->
+      intervals
+      |> Enum.sort()
+      |> merge_intervals()
+      |> Enum.map(fn {x1, x2} -> {x1, y, x2, y} end)
+    end)
+  end
+
+  defp merge_vertical_segments(v_map) when map_size(v_map) == 0, do: []
+
+  defp merge_vertical_segments(v_map) do
+    v_map
+    |> Map.to_list()
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.flat_map(fn {x, intervals} ->
+      intervals
+      |> Enum.sort()
+      |> merge_intervals()
+      |> Enum.map(fn {y1, y2} -> {x, y1, x, y2} end)
+    end)
+  end
+
+  defp merge_intervals([]), do: []
+
+  defp merge_intervals([{start, stop} | rest]), do: merge_intervals(rest, start, stop, [])
+
+  defp merge_intervals([], start, stop, acc), do: Enum.reverse([{start, stop} | acc])
+
+  defp merge_intervals([{next_start, next_stop} | rest], start, stop, acc)
+       when next_start <= stop + 1.0e-6 do
+    merge_intervals(rest, start, max(stop, next_stop), acc)
+  end
+
+  defp merge_intervals([{next_start, next_stop} | rest], start, stop, acc) do
+    merge_intervals(rest, next_start, next_stop, [{start, stop} | acc])
+  end
+
+  defp build_table_cell_text_op(
+         cell,
+         {cell_x, row_y, cell_width, cell_height},
+         row_style,
+         layout
+       ) do
+    {cell_text, line_count} =
+      case cell.lines do
+        [single] -> {single, 1}
+        [] -> {"", 1}
+        many -> {Enum.join(many, "\n"), length(many)}
+      end
+
+    text_height = line_count * row_style.line_height
+    valign = cell.valign || layout.default_valign
+    top_offset = table_cell_top_offset(cell_height, text_height, layout.padding_y, valign)
+
+    text_y =
+      if layout.origin == :top_left,
+        do: row_y + top_offset + row_style.size,
+        else: row_y + cell_height - top_offset - row_style.size
+
+    options = [
+      x: cell_x + layout.padding_x,
+      y: text_y,
+      width: max(cell_width - layout.padding_x * 2, 1),
+      height: max(cell_height - layout.padding_y * 2, row_style.line_height),
+      size: row_style.size,
+      line_height: row_style.line_height,
+      color: cell.color || row_style.color,
+      align: cell.align || layout.default_align
+    ]
+
+    options = if row_style.font, do: [{:font, row_style.font} | options], else: options
+    {cell_text, options}
+  end
+
+  defp table_cell_top_offset(cell_height, text_height, padding, :middle),
+    do: max((cell_height - text_height) / 2, padding)
+
+  defp table_cell_top_offset(cell_height, text_height, padding, :bottom),
+    do: max(cell_height - text_height - padding, padding)
+
+  defp table_cell_top_offset(_cell_height, _text_height, padding, _valign), do: padding
+
+  defp emit_table_texts(page, text_ops) do
+    Enum.reduce(text_ops, page, fn {text, options}, current ->
+      Page.text_box(current, text, options)
+    end)
+  end
 
   defp render_text_background(page, block, placement, y, height) do
     fill_color =

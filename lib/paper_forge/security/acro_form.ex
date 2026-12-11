@@ -468,7 +468,8 @@ defmodule PaperForge.AcroForm do
 
     padding = non_negative_option!(options, :padding, 6)
     requested_size = positive_option!(options, :font_size, 10)
-    available = max(width - 2 * padding, 0.1)
+    chevron_space = if(type == :combo, do: min(height * 0.75, 18), else: 0)
+    available = max(width - 2 * padding - chevron_space, 0.1)
     measured = TextMetrics.width(text, font: metrics_font, size: requested_size)
 
     size =
@@ -503,8 +504,19 @@ defmodule PaperForge.AcroForm do
 
     {document, text_content, resources} = PageCompiler.compile(page, document)
 
+    chevron =
+      if type == :combo do
+        cx = width - chevron_space / 2
+        cy = height / 2
+        arm = min(chevron_space * 0.22, 3.5)
+
+        " #{border} RG 1.2 w 1 J 1 j #{cx - arm} #{cy + arm * 0.5} m #{cx} #{cy - arm * 0.5} l #{cx + arm} #{cy + arm * 0.5} l S "
+      else
+        " "
+      end
+
     content =
-      "q 0 0 #{width} #{height} re W n #{background} rg #{border} RG #{border_width} w #{shape} #{paint} #{text_color} rg " <>
+      "q 0 0 #{width} #{height} re W n #{background} rg #{border} RG #{border_width} w #{shape} #{paint}#{chevron}#{text_color} rg " <>
         text_content <> " Q"
 
     stream =
@@ -699,6 +711,16 @@ defmodule PaperForge.AcroForm do
     if is_number(value) and value >= 0,
       do: value,
       else: raise(ArgumentError, "#{key} must be a non-negative number")
+  end
+
+  defp color_components(%PaperForge.Color{space: :gray, components: [g]}),
+    do: Enum.map_join([g, g, g], " ", &PaperForge.Serializer.encode/1)
+
+  defp color_components(%PaperForge.Color{space: :cmyk, components: [c, m, y, k]}) do
+    r = (1 - c) * (1 - k)
+    g = (1 - m) * (1 - k)
+    b = (1 - y) * (1 - k)
+    Enum.map_join([r, g, b], " ", &PaperForge.Serializer.encode/1)
   end
 
   defp color_components(%PaperForge.Color{components: components}),

@@ -1,0 +1,676 @@
+{
+  "version": "1",
+  "id": "solstice-energy-2026-showcase",
+  "document": {
+    "compress": true,
+    "pdf_version": "1.7"
+  },
+  "metadata": {
+    "title": "Solstice Energy — 2026 Annual Financial & Clean Grid Report",
+    "author": "PaperForge v1.6.0 Showcase",
+    "subject": "Pure-Elixir PDF Executive Report Demo"
+  },
+  "page_templates": {
+    "executive": {
+      "size": [595, 842],
+      "margins": {
+        "top": 46,
+        "bottom": 50,
+        "left": 44,
+        "right": 44
+      },
+      "header": "SOLSTICE ENERGY  ·  2026 ANNUAL FINANCIAL & CLEAN GRID REPORT",
+      "footer": "Generated purely in Elixir with PaperForge v1.6.0  |  Page {page} of {total}"
+    }
+  },
+  "layout_options": {
+    "template": "executive"
+  },
+  "design_system": {
+    "tokens": {
+      "colors": {
+        "navy": "#0F2537",
+        "slate": "#3B4B5C",
+        "muted": "#64748B",
+        "teal": "#0D9488",
+        "cyan": "#0284C7",
+        "amber": "#D97706",
+        "coral": "#DC2626",
+        "surface": "#F8FAFC",
+        "tint": "#ECFEFF",
+        "border": "#D8E2EC"
+      }
+    },
+    "styles": {
+      "section_title": {
+        "size": 15,
+        "line_height": 20,
+        "font": "helvetica_bold",
+        "color": "$colors.navy",
+        "space_after": 6
+      },
+      "body": {
+        "size": 9.5,
+        "line_height": 14,
+        "color": "$colors.slate",
+        "space_after": 10
+      },
+      "kpi_card": {
+        "background_color": "$colors.surface",
+        "border_color": "$colors.border",
+        "border_width": 0.75,
+        "border_radius": 7,
+        "padding": 10
+      },
+      "chart_card": {
+        "chart_padding": 14,
+        "background_color": "$colors.surface",
+        "border_color": "$colors.border",
+        "border_width": 0.75,
+        "border_radius": 8,
+        "grid_color": "#E2E8F0",
+        "axis_color": "#94A3B8",
+        "label_color": "#334155",
+        "title_size": 12.5,
+        "subtitle_size": 8.5,
+        "label_size": 8,
+        "value_size": 8,
+        "legend_size": 8.5,
+        "space_after": 14
+      }
+    }
+  },
+  "blocks": [
+    {
+      "type": "container",
+      "options": {
+        "background_color": "$colors.navy",
+        "border_radius": 10,
+        "padding": 22,
+        "gap": 8,
+        "space_after": 14
+      },
+      "blocks": [
+        {
+          "type": "row",
+          "options": {
+            "column_widths": [365, 86],
+            "gap": 12,
+            "valign": "middle"
+          },
+          "blocks": [
+            {
+              "type": "column",
+              "options": {
+                "gap": 6
+              },
+              "blocks": [
+                {
+                  "type": "badge",
+                  "text": "2026 ANNUAL REPORT  ·  AUDITED",
+                  "options": {
+                    "background_color": "$colors.teal",
+                    "color": "#FFFFFF",
+                    "font": "helvetica_bold",
+                    "border_radius": 4,
+                    "padding": 5,
+                    "size": 8
+                  }
+                },
+                {
+                  "type": "heading",
+                  "text": "Powering Clean Grids at Continental Scale.",
+                  "options": {
+                    "level": 1,
+                    "size": 22,
+                    "line_height": 27,
+                    "color": "#FFFFFF",
+                    "space_before": 2,
+                    "space_after": 2
+                  }
+                },
+                {
+                  "type": "paragraph",
+                  "text": "Annual financial performance, utility-scale storage deployment, and regional reliability metrics across 34 interconnected transmission corridors.",
+                  "options": {
+                    "size": 9.5,
+                    "line_height": 14,
+                    "color": "#CBD5E1",
+                    "space_after": 0
+                  }
+                }
+              ]
+            },
+            {
+              "type": "svg",
+              "content": "<svg width=\"86\" height=\"86\" viewBox=\"0 0 86 86\"><rect x=\"2\" y=\"2\" width=\"82\" height=\"82\" rx=\"16\" fill=\"#16344D\"/><circle cx=\"43\" cy=\"43\" r=\"24\" fill=\"#0D9488\"/><circle cx=\"51\" cy=\"35\" r=\"11\" fill=\"#F59E0B\"/><circle cx=\"33\" cy=\"53\" r=\"7\" fill=\"#38BDF8\"/></svg>",
+              "options": {
+                "width": 86,
+                "height": 86
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "options": {
+        "gap": 9,
+        "valign": "stretch",
+        "space_after": 14
+      },
+      "blocks": [
+        {
+          "type": "container",
+          "options": {
+            "style": "kpi_card",
+            "gap": 4
+          },
+          "blocks": [
+            {
+              "type": "badge",
+              "text": "+18.4% YOY",
+              "options": {
+                "background_color": "#CCFBF1",
+                "color": "#0F766E",
+                "font": "helvetica_bold",
+                "border_radius": 4,
+                "padding": 4,
+                "size": 7.5
+              }
+            },
+            {
+              "type": "heading",
+              "text": "$842M",
+              "options": {
+                "level": 2,
+                "size": 17,
+                "color": "$colors.navy",
+                "space_before": 2,
+                "space_after": 0
+              }
+            },
+            {
+              "type": "paragraph",
+              "text": "Clean Energy Revenue",
+              "options": {
+                "size": 8,
+                "color": "$colors.muted",
+                "space_after": 0
+              }
+            }
+          ]
+        },
+        {
+          "type": "container",
+          "options": {
+            "style": "kpi_card",
+            "gap": 4
+          },
+          "blocks": [
+            {
+              "type": "badge",
+              "text": "+31.0% GW",
+              "options": {
+                "background_color": "#E0F2FE",
+                "color": "#0369A1",
+                "font": "helvetica_bold",
+                "border_radius": 4,
+                "padding": 4,
+                "size": 7.5
+              }
+            },
+            {
+              "type": "heading",
+              "text": "4.2 GW",
+              "options": {
+                "level": 2,
+                "size": 17,
+                "color": "$colors.navy",
+                "space_before": 2,
+                "space_after": 0
+              }
+            },
+            {
+              "type": "paragraph",
+              "text": "Installed Grid Capacity",
+              "options": {
+                "size": 8,
+                "color": "$colors.muted",
+                "space_after": 0
+              }
+            }
+          ]
+        },
+        {
+          "type": "container",
+          "options": {
+            "style": "kpi_card",
+            "gap": 4
+          },
+          "blocks": [
+            {
+              "type": "badge",
+              "text": "SLA EXCEEDED",
+              "options": {
+                "background_color": "#FEF3C7",
+                "color": "#B45309",
+                "font": "helvetica_bold",
+                "border_radius": 4,
+                "padding": 4,
+                "size": 7.5
+              }
+            },
+            {
+              "type": "heading",
+              "text": "99.94%",
+              "options": {
+                "level": 2,
+                "size": 17,
+                "color": "$colors.navy",
+                "space_before": 2,
+                "space_after": 0
+              }
+            },
+            {
+              "type": "paragraph",
+              "text": "Transmission Uptime",
+              "options": {
+                "size": 8,
+                "color": "$colors.muted",
+                "space_after": 0
+              }
+            }
+          ]
+        },
+        {
+          "type": "container",
+          "options": {
+            "style": "kpi_card",
+            "gap": 4
+          },
+          "blocks": [
+            {
+              "type": "badge",
+              "text": "ISO VERIFIED",
+              "options": {
+                "background_color": "#DCFCE7",
+                "color": "#15803D",
+                "font": "helvetica_bold",
+                "border_radius": 4,
+                "padding": 4,
+                "size": 7.5
+              }
+            },
+            {
+              "type": "heading",
+              "text": "1.9M t",
+              "options": {
+                "level": 2,
+                "size": 17,
+                "color": "$colors.navy",
+                "space_before": 2,
+                "space_after": 0
+              }
+            },
+            {
+              "type": "paragraph",
+              "text": "CO2 Emissions Avoided",
+              "options": {
+                "size": 8,
+                "color": "$colors.muted",
+                "space_after": 0
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "chart",
+      "content": [
+        {
+          "name": "FY 2025",
+          "color": "#94A3B8",
+          "data": [
+            ["Q1", 158],
+            ["Q2", 174],
+            ["Q3", 186],
+            ["Q4", 193]
+          ]
+        },
+        {
+          "name": "FY 2026",
+          "color": "#0D9488",
+          "data": [
+            ["Q1", 188],
+            ["Q2", 204],
+            ["Q3", 218],
+            ["Q4", 232]
+          ]
+        }
+      ],
+      "options": {
+        "style": "chart_card",
+        "chart_type": "bar",
+        "title": "Quarterly Clean Energy Revenue Comparison ($M)",
+        "subtitle": "Grouped multi-series bar chart with rounded caps  ·  FY 2025 vs FY 2026",
+        "width": 507,
+        "height": 225,
+        "bar_radius": 4,
+        "show_values": true,
+        "show_grid": true,
+        "show_legend": true,
+        "value_prefix": "USD ",
+        "value_suffix": "M"
+      }
+    },
+    {
+      "type": "container",
+      "options": {
+        "background_color": "#F0FDFA",
+        "border_color": "#99F6E4",
+        "border_width": 0.9,
+        "border_radius": 7,
+        "padding": 12,
+        "gap": 6,
+        "space_after": 12
+      },
+      "blocks": [
+        {
+          "type": "paragraph",
+          "text": "EXECUTIVE OUTLOOK  ·  2027 STORAGE EXPANSION",
+          "options": {
+            "font": "helvetica_bold",
+            "size": 8,
+            "color": "#0F766E",
+            "space_after": 2
+          }
+        },
+        {
+          "type": "paragraph",
+          "text": "Grid-scale lithium-iron-phosphate battery parks commissioned in Q3 reduced peak curtailment by 41% across Northern and Coastal corridors, lifting EBITDA margin to 34.8% while lowering wholesale delivery costs.",
+          "options": {
+            "size": 9.5,
+            "line_height": 14,
+            "color": "$colors.navy",
+            "space_after": 0
+          }
+        }
+      ]
+    },
+    {
+      "type": "button",
+      "text": "Explore PaperForge v1.6.0 on HexDocs",
+      "options": {
+        "link": "https://hexdocs.pm/paper_forge",
+        "background_color": "$colors.navy",
+        "color": "#FFFFFF",
+        "font": "helvetica_bold",
+        "border_radius": 5,
+        "padding": 8,
+        "size": 9
+      }
+    },
+    {
+      "type": "page_break"
+    },
+    {
+      "type": "heading",
+      "text": "Generation Trajectory & Capital Allocation",
+      "options": {
+        "style": "section_title",
+        "size": 17,
+        "space_after": 4
+      }
+    },
+    {
+      "type": "paragraph",
+      "text": "PaperForge v1.6.0 introduces smooth Fritsch-Carlson cubic Bezier curves, haloed data markers, horizontal ranking bars, grouped multi-series charts, and donut center KPI callouts — all rendered as crisp native PDF vectors.",
+      "options": {
+        "style": "body",
+        "space_after": 12
+      }
+    },
+    {
+      "type": "chart",
+      "content": [
+        {
+          "name": "Utility Solar (GWh)",
+          "color": "#0D9488",
+          "data": [
+            ["Jan", 310],
+            ["Mar", 390],
+            ["May", 485],
+            ["Jul", 540],
+            ["Sep", 510],
+            ["Nov", 470]
+          ]
+        },
+        {
+          "name": "Offshore Wind (GWh)",
+          "color": "#0284C7",
+          "data": [
+            ["Jan", 260],
+            ["Mar", 285],
+            ["May", 305],
+            ["Jul", 320],
+            ["Sep", 375],
+            ["Nov", 435]
+          ]
+        }
+      ],
+      "options": {
+        "style": "chart_card",
+        "chart_type": "area",
+        "title": "Bi-Monthly Clean Generation Curve (GWh)",
+        "subtitle": "Smooth multi-series area chart with monotone cubic splines and haloed points",
+        "width": 507,
+        "height": 210,
+        "smooth": true,
+        "show_values": false,
+        "show_grid": true,
+        "show_legend": true,
+        "line_width": 2.2,
+        "point_radius": 3.0
+      }
+    },
+    {
+      "type": "chart",
+      "content": [
+        ["Pacific Corridor", 1280],
+        ["Northern Plains", 1040],
+        ["Iberian Intertie", 860],
+        ["Gulf Storage", 640],
+        ["Andean High-Alt", 410]
+      ],
+      "options": {
+        "style": "chart_card",
+        "chart_type": "horizontal_bar",
+        "title": "Installed Clean Capacity by Corridor (MW)",
+        "subtitle": "Horizontal bar chart with rounded caps and per-bar palette",
+        "width": 507,
+        "height": 195,
+        "bar_radius": 4,
+        "colors": ["#0F2537", "#0D9488", "#0284C7", "#D97706", "#6366F1"],
+        "show_values": true,
+        "show_grid": true,
+        "value_suffix": " MW"
+      }
+    },
+    {
+      "type": "chart",
+      "content": [
+        ["Grid Storage", 42],
+        ["Utility Solar", 29],
+        ["HVDC Lines", 19],
+        ["AI Dispatch", 10]
+      ],
+      "options": {
+        "style": "chart_card",
+        "chart_type": "donut",
+        "title": "2026 Capital Expenditure Allocation (%)",
+        "subtitle": "Donut chart with center KPI callout and clean percentage legend",
+        "width": 507,
+        "height": 185,
+        "colors": ["#0F2537", "#0D9488", "#0284C7", "#D97706"],
+        "show_legend": true,
+        "show_values": true,
+        "value_suffix": "%",
+        "center_value": "310M",
+        "center_label": "USD CapEx",
+        "space_after": 0
+      }
+    },
+    {
+      "type": "page_break"
+    },
+    {
+      "type": "heading",
+      "text": "Audited Corridor Performance & Verification",
+      "options": {
+        "style": "section_title",
+        "size": 17,
+        "space_after": 4
+      }
+    },
+    {
+      "type": "paragraph",
+      "text": "Role-aware styled financial tables with batched vector gridlines, independent header typography, zebra striping, and per-cell semantic status borders.",
+      "options": {
+        "style": "body",
+        "space_after": 10
+      }
+    },
+    {
+      "type": "table",
+      "columns": ["Corridor", "Primary Asset & Operational Highlights", "Output", "EBITDA", "Status"],
+      "rows": [
+        [
+          "Pacific Corridor",
+          "1.28 GW utility solar + 420 MWh LFP battery dispatch; zero curtailment events in Q4.",
+          "2,140 GWh",
+          "$118.4M",
+          {"content": "Ahead", "options": {"align": "center", "color": "#0F766E", "border_color": "#0D9488"}}
+        ],
+        [
+          "Northern Plains",
+          "Hybrid wind-storage cluster with automated frequency stabilization across 11 substations.",
+          "1,890 GWh",
+          "$96.2M",
+          {"content": "On Track", "options": {"align": "center", "color": "#0369A1", "border_color": "#0284C7"}}
+        ],
+        [
+          "Iberian Intertie",
+          "Cross-border 400 kV HVDC link commissioned 6 weeks ahead of regulatory schedule.",
+          "1,420 GWh",
+          "$74.8M",
+          {"content": "Completed", "options": {"align": "center", "color": "#15803D", "border_color": "#16A34A"}}
+        ],
+        [
+          "Gulf Storage Hub",
+          "Coastal resilience battery bank upgrading inverter firmware for black-start certification.",
+          "980 GWh",
+          "$51.5M",
+          {"content": "Watch", "options": {"align": "center", "color": "#B45309", "border_color": "#D97706"}}
+        ],
+        [
+          "Andean High-Alt",
+          "High-irradiance bifacial array achieving 31.4% net capacity factor with snow-shedding trackers.",
+          "760 GWh",
+          "$44.1M",
+          {"content": "Ahead", "options": {"align": "center", "color": "#0F766E", "border_color": "#0D9488"}}
+        ]
+      ],
+      "options": {
+        "column_widths": [92, 223, 66, 60, 66],
+        "repeat_header": true,
+        "header_font": "helvetica_bold",
+        "header_size": 9,
+        "header_line_height": 12,
+        "header_fill_color": "$colors.navy",
+        "header_color": "#FFFFFF",
+        "size": 8.5,
+        "cell_line_height": 12,
+        "padding_x": 6,
+        "padding_y": 5.5,
+        "stripe_fill_color": "$colors.surface",
+        "border_color": "$colors.border",
+        "space_after": 18
+      }
+    },
+    {
+      "type": "container",
+      "options": {
+        "background_color": "$colors.surface",
+        "border_color": "$colors.border",
+        "border_width": 0.75,
+        "border_radius": 8,
+        "padding": 14,
+        "space_after": 14
+      },
+      "blocks": [
+        {
+          "type": "row",
+          "options": {
+            "column_widths": [84, 238, 128],
+            "gap": 14,
+            "valign": "middle"
+          },
+          "blocks": [
+            {
+              "type": "qr_code",
+              "content": "https://hex.pm/packages/paper_forge",
+              "options": {
+                "width": 84,
+                "height": 84
+              }
+            },
+            {
+              "type": "column",
+              "options": {
+                "gap": 4
+              },
+              "blocks": [
+                {
+                  "type": "heading",
+                  "text": "Deterministic Cryptographic Audit Trail",
+                  "options": {
+                    "level": 3,
+                    "size": 11,
+                    "color": "$colors.navy",
+                    "space_after": 2
+                  }
+                },
+                {
+                  "type": "paragraph",
+                  "text": "This report was rendered natively in Elixir/OTP using PaperForge v1.6.0 with zero browser or native binaries. Supports PDF/A-3b sRGB profiles, AES-128/256 encryption, PAdES digital signatures, and append-only incremental updates.",
+                  "options": {
+                    "size": 8.5,
+                    "line_height": 12.5,
+                    "color": "$colors.slate",
+                    "space_after": 0
+                  }
+                }
+              ]
+            },
+            {
+              "type": "barcode",
+              "content": "160202612110",
+              "options": {
+                "width": 128,
+                "height": 48,
+                "caption": "AUDIT-2026-V160"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "footnote",
+      "text": "All financial figures in this showcase are illustrative sample data demonstrating PaperForge v1.6.0 declarative authoring, upgraded vector charts, batched table borders, and deterministic PDF generation."
+    }
+  ]
+}

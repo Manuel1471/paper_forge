@@ -8,6 +8,7 @@ defmodule PaperForge.Compliance do
   """
 
   alias PaperForge.Document
+  alias PaperForge.PDF.Inspection
   alias PaperForge.Reference
   alias PaperForge.Stream
 
@@ -48,7 +49,7 @@ defmodule PaperForge.Compliance do
       |> require_metadata(document, profiles)
       |> require_xmp(catalog, profiles)
       |> require_pdf_ua(catalog, profiles)
-      |> require_pdf_a(catalog, profiles, options)
+      |> require_pdf_a(document, catalog, profiles, options)
 
     report = %{
       profiles: profiles,
@@ -73,6 +74,12 @@ defmodule PaperForge.Compliance do
         raise ArgumentError,
               "alternate text target must be an image stream, got: #{inspect(other)}"
     end)
+  end
+
+  @doc "Returns the packaged sRGB ICC profile binary for PDF/A output intents."
+  @spec default_srgb_icc() :: binary()
+  def default_srgb_icc do
+    srgb_icc_path() |> File.read!()
   end
 
   defp tag_document(document, options) do
@@ -162,9 +169,13 @@ defmodule PaperForge.Compliance do
   end
 
   defp add_output_intent(document, options) do
-    data = load_icc!(Keyword.get(options, :icc_profile))
+    icc_option = Keyword.get(options, :icc_profile)
+    data = load_icc!(icc_option)
     validate_icc!(data)
     components = icc_components(data)
+
+    default_condition = if icc_option == :srgb, do: "sRGB IEC61966-2.1", else: "Custom RGB"
+    condition = Keyword.get(options, :output_condition, default_condition)
 
     {document, profile_ref} =
       Document.add_object(
@@ -176,8 +187,8 @@ defmodule PaperForge.Compliance do
       Document.add_object(document, %{
         "Type" => {:name, "OutputIntent"},
         "S" => {:name, "GTS_PDFA1"},
-        "OutputConditionIdentifier" => Keyword.get(options, :output_condition, "Custom RGB"),
-        "Info" => Keyword.get(options, :output_condition, "Custom RGB"),
+        "OutputConditionIdentifier" => condition,
+        "Info" => condition,
         "DestOutputProfile" => profile_ref
       })
 
@@ -281,7 +292,7 @@ defmodule PaperForge.Compliance do
     end
   end
 
-  defp require_pdf_a(issues, catalog, profiles, options) do
+  defp require_pdf_a(issues, document, catalog, profiles, options) do
     if Enum.any?(profiles, &(&1 in [:pdf_a_2b, :pdf_a_3b])) do
       issues
       |> maybe_add(
@@ -296,10 +307,28 @@ defmodule PaperForge.Compliance do
         "PDF/A documents cannot be encrypted",
         "write.security"
       )
+      |> maybe_add(
+        missing_af_relationship?(document, catalog, profiles),
+        :af_relationship_missing,
+        "PDF/A-3b embedded files require /AFRelationship",
+        "catalog.Names.EmbeddedFiles"
+      )
     else
       issues
     end
   end
+
+  defp missing_af_relationship?(document, catalog, profiles) do
+    :pdf_a_3b in profiles and not is_nil(catalog["Names"]) and
+      document
+      |> Inspection.attachments()
+      |> Enum.any?(&missing_af_relationship_entry?/1)
+  end
+
+  defp missing_af_relationship_entry?(%{dictionary: dict}) when is_map(dict),
+    do: is_nil(dict["AFRelationship"])
+
+  defp missing_af_relationship_entry?(_attachment), do: true
 
   defp metadata_title(%Document{info_reference: nil}), do: nil
 
@@ -311,9 +340,21 @@ defmodule PaperForge.Compliance do
   end
 
   defp load_icc!(nil), do: raise(ArgumentError, "PDF/A requires :icc_profile binary or path")
+  defp load_icc!(:srgb), do: default_srgb_icc()
 
   defp load_icc!(data) when is_binary(data) do
     if File.regular?(data), do: File.read!(data), else: data
+  end
+
+  defp srgb_icc_path do
+    candidate = Application.app_dir(:paper_forge, "priv/icc/srgb.icc")
+    if File.regular?(candidate), do: candidate, else: fallback_srgb_icc_path()
+  rescue
+    ArgumentError -> fallback_srgb_icc_path()
+  end
+
+  defp fallback_srgb_icc_path do
+    Path.expand("../../../priv/icc/srgb.icc", __DIR__)
   end
 
   defp validate_icc!(data) when byte_size(data) >= 128 do

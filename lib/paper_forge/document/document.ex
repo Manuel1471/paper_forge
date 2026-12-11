@@ -7,13 +7,14 @@ defmodule PaperForge.Document do
   """
 
   alias PaperForge.Cache
+  alias PaperForge.Compression
   alias PaperForge.Document.Objects, as: DocumentObjects
   alias PaperForge.Font
   alias PaperForge.FontError
   alias PaperForge.FontRegistry
   alias PaperForge.Fonts.Builtin
+  alias PaperForge.Fonts.Subsetter
   alias PaperForge.Fonts.TrueType
-  alias PaperForge.Fonts.TrueType.Subsetter
   alias PaperForge.Image
   alias PaperForge.ImageRegistry
   alias PaperForge.Images.JPEG
@@ -30,6 +31,7 @@ defmodule PaperForge.Document do
   @catalog_object_id 2
   @first_dynamic_object_id 3
   @default_compression true
+  @default_compression_level 6
   @default_pdf_version "1.7"
   @supported_pdf_versions MapSet.new([
                             "1.0",
@@ -56,12 +58,15 @@ defmodule PaperForge.Document do
             font_fallbacks: %{},
             font_program_registry: %{},
             font_source_data: %{},
+            font_parsed_data: %{},
+            font_compressed_cid_maps: %{},
             default_font: :helvetica,
             page_templates: %{},
             styles: %{},
             components: %{},
             image_registry: nil,
             compress: @default_compression,
+            compression_level: @default_compression_level,
             limits: %{
               max_objects: 500_000,
               max_uncompressed_stream_bytes: 50_000_000,
@@ -86,12 +91,15 @@ defmodule PaperForge.Document do
           font_fallbacks: %{optional(atom()) => [atom()]},
           font_program_registry: %{optional(binary()) => Reference.t()},
           font_source_data: %{optional(atom()) => binary()},
+          font_parsed_data: %{optional(atom()) => TrueType.t()},
+          font_compressed_cid_maps: %{optional(atom()) => binary()},
           default_font: atom(),
           page_templates: %{optional(atom() | binary()) => keyword()},
           styles: %{optional(atom() | binary()) => keyword()},
           components: %{optional(atom()) => function()},
           image_registry: ImageRegistry.t(),
           compress: boolean(),
+          compression_level: 0..9,
           limits: %{
             max_objects: pos_integer(),
             max_uncompressed_stream_bytes: pos_integer(),
@@ -112,6 +120,7 @@ defmodule PaperForge.Document do
   ## Options
 
   - `:compress` — enables Flate compression. Defaults to `true`.
+  - `:compression_level` — Flate compression level (`0..9`). Defaults to `6`.
   - `:pdf_version` — PDF header version. Defaults to `"1.7"`.
   - `:default_font` — default font key for text operations. Defaults to
     `:helvetica`.
@@ -127,6 +136,11 @@ defmodule PaperForge.Document do
       options
       |> Keyword.get(:compress, @default_compression)
       |> validate_compression!()
+
+    compression_level =
+      options
+      |> Keyword.get(:compression_level, @default_compression_level)
+      |> validate_compression_level!()
 
     pdf_version =
       options
@@ -177,12 +191,15 @@ defmodule PaperForge.Document do
       font_fallbacks: %{},
       font_program_registry: %{},
       font_source_data: %{},
+      font_parsed_data: %{},
+      font_compressed_cid_maps: %{},
       default_font: default_font,
       page_templates: %{},
       styles: %{},
       components: %{},
       image_registry: ImageRegistry.new(),
       compress: compress,
+      compression_level: compression_level,
       limits: limits,
       named_destinations: %{},
       outlines_reference: nil,
@@ -238,6 +255,8 @@ defmodule PaperForge.Document do
   @spec attach(t(), binary(), binary(), keyword()) :: t()
   def attach(%__MODULE__{} = document, filename, data, options \\ [])
       when is_binary(filename) and byte_size(filename) > 0 and is_binary(data) do
+    relationship = attachment_relationship(Keyword.get(options, :relationship))
+
     stream =
       Stream.new(data,
         dictionary: %{
@@ -255,14 +274,15 @@ defmodule PaperForge.Document do
 
     {document, stream_reference} = add_object(document, stream)
 
-    file_spec = %{
-      "Type" => {:name, "Filespec"},
-      "F" => PaperForge.StringEncoding.auto(filename),
-      "UF" => PaperForge.StringEncoding.utf16be_hex(filename),
-      "Desc" => PaperForge.StringEncoding.auto(Keyword.get(options, :description, filename)),
-      "AFRelationship" => {:name, Atom.to_string(Keyword.get(options, :relationship, :Data))},
-      "EF" => %{"F" => stream_reference, "UF" => stream_reference}
-    }
+    file_spec =
+      %{
+        "Type" => {:name, "Filespec"},
+        "F" => PaperForge.StringEncoding.auto(filename),
+        "UF" => PaperForge.StringEncoding.utf16be_hex(filename),
+        "Desc" => PaperForge.StringEncoding.auto(Keyword.get(options, :description, filename)),
+        "EF" => %{"F" => stream_reference, "UF" => stream_reference}
+      }
+      |> maybe_put_relationship(relationship)
 
     {document, file_reference} = add_object(document, file_spec)
 
@@ -281,22 +301,44 @@ defmodule PaperForge.Document do
           "Names" =>
             (existing ++ [PaperForge.StringEncoding.auto(filename), file_reference])
             |> Enum.chunk_every(2)
-            |> Enum.sort_by(fn [key, _] ->
-              case key do
-                {:hex_string, bytes} -> bytes
-                bytes -> bytes
-              end
-            end)
+            |> Enum.sort_by(&embedded_file_sort_key/1)
             |> List.flatten()
         })
       )
-      |> Map.update(
-        "AF",
-        [file_reference],
-        &((Graph.resolve!(document, &1) || []) ++ [file_reference])
-      )
+      |> maybe_put_af_array(document, file_reference, relationship)
     end)
   end
+
+  defp attachment_relationship(nil), do: nil
+  defp attachment_relationship(:data), do: {:name, "Data"}
+  defp attachment_relationship(:source), do: {:name, "Source"}
+  defp attachment_relationship(:alternative), do: {:name, "Alternative"}
+  defp attachment_relationship(:supplement), do: {:name, "Supplement"}
+  defp attachment_relationship(:unspecified), do: {:name, "Unspecified"}
+
+  defp attachment_relationship(other) do
+    raise ArgumentError, "invalid attachment relationship: #{inspect(other)}"
+  end
+
+  defp maybe_put_relationship(file_spec, nil), do: file_spec
+
+  defp maybe_put_relationship(file_spec, relationship) do
+    Map.put(file_spec, "AFRelationship", relationship)
+  end
+
+  defp maybe_put_af_array(catalog, _document, _file_reference, nil), do: catalog
+
+  defp maybe_put_af_array(catalog, document, file_reference, _relationship) do
+    Map.update(
+      catalog,
+      "AF",
+      [file_reference],
+      &((Graph.resolve!(document, &1) || []) ++ [file_reference])
+    )
+  end
+
+  defp embedded_file_sort_key([{:hex_string, bytes}, _]), do: bytes
+  defp embedded_file_sort_key([bytes, _]), do: bytes
 
   @doc """
   Fetches a page template.
@@ -634,7 +676,7 @@ defmodule PaperForge.Document do
             document =
               document
               |> put_font(font)
-              |> update_true_type_subset(font)
+              |> maybe_update_true_type_subset(font)
 
             {document, font}
         end
@@ -775,6 +817,117 @@ defmodule PaperForge.Document do
       )
 
     %{document | info_reference: info_reference}
+  end
+
+  @doc false
+  @spec finalize_fonts(t()) :: t()
+  def finalize_fonts(%__MODULE__{} = document) do
+    document.font_registry
+    |> FontRegistry.all()
+    |> Enum.reduce(document, &finalize_font/2)
+  end
+
+  defp finalize_font(%Font{kind: :truetype} = font, document) do
+    document
+    |> finalize_true_type_cid_map(font)
+    |> finalize_true_type_subset(font)
+  end
+
+  defp finalize_font(_font, document), do: document
+
+  defp finalize_true_type_cid_map(
+         %__MODULE__{compression_level: 6} = document,
+         %Font{key: font_key, cid_map_reference: %Reference{} = cid_map_ref}
+       ) do
+    case Map.fetch(document.font_compressed_cid_maps, font_key) do
+      {:ok, compressed_cid_map} ->
+        update_object(document, cid_map_ref, fn %Stream{} = stream ->
+          %{
+            stream
+            | data: compressed_cid_map,
+              filters: [],
+              dictionary: Map.put(stream.dictionary, "Filter", {:name, "FlateDecode"})
+          }
+        end)
+
+      :error ->
+        document
+    end
+  end
+
+  defp finalize_true_type_cid_map(document, _font), do: document
+
+  defp finalize_true_type_subset(document, %Font{used_glyphs: used_glyphs} = font) do
+    if Cache.active?() and MapSet.size(used_glyphs) > 0 do
+      apply_cached_true_type_subset(document, font)
+    else
+      document
+    end
+  end
+
+  defp apply_cached_true_type_subset(document, font) do
+    source_data = Map.fetch!(document.font_source_data, font.key)
+    source_hash = font_source_hash(font, source_data)
+    level = document.compression_level
+
+    glyph_signature =
+      font.used_glyphs
+      |> MapSet.to_list()
+      |> Enum.sort()
+
+    gid_binary = IO.iodata_to_binary(for gid <- glyph_signature, do: <<gid::16-big>>)
+    cache_key = {source_hash, font.subset, level, gid_binary}
+
+    {widths, compressed_to_unicode, subset_entry} =
+      Cache.fetch(:subset, cache_key, fn ->
+        compute_cached_true_type_subset(document, font, source_data, glyph_signature, level)
+      end)
+
+    document
+    |> maybe_apply_cached_font_program(font, subset_entry)
+    |> update_object(font.cid_font_reference, &Map.put(&1, "W", widths))
+    |> update_object(font.to_unicode_reference, fn %Stream{} = stream ->
+      %{
+        stream
+        | data: compressed_to_unicode,
+          filters: [],
+          dictionary: Map.put(stream.dictionary, "Filter", {:name, "FlateDecode"})
+      }
+    end)
+  end
+
+  defp compute_cached_true_type_subset(document, font, source_data, glyph_signature, level) do
+    widths = true_type_widths(font, font.used_glyphs)
+    compressed_to_unicode = font |> to_unicode_cmap() |> Compression.flate(level)
+
+    subset_entry =
+      if font.subset do
+        parsed = Map.get(document.font_parsed_data, font.key) || TrueType.parse!(source_data)
+        subset_data = Subsetter.subset_parsed(parsed, glyph_signature)
+        {Compression.flate(subset_data, level), byte_size(subset_data)}
+      else
+        nil
+      end
+
+    {widths, compressed_to_unicode, subset_entry}
+  end
+
+  defp maybe_apply_cached_font_program(document, _font, nil), do: document
+
+  defp maybe_apply_cached_font_program(document, font, {compressed_subset, length1}) do
+    program_reference = font.font_file_reference || font_program_reference(document, font)
+
+    update_object(document, program_reference, fn %Stream{} = stream ->
+      %{
+        stream
+        | data: compressed_subset,
+          filters: [],
+          dictionary:
+            stream.dictionary
+            |> Map.put("Filter", {:name, "FlateDecode"})
+            |> Map.put("Length1", length1)
+      }
+    end)
   end
 
   @doc """
@@ -926,25 +1079,10 @@ defmodule PaperForge.Document do
          font_key,
          options
        ) do
-    data =
-      true_type_data!(options)
+    subset = validate_subset_option!(options)
 
-    font_hash =
-      :crypto.hash(:sha256, data)
-
-    {true_type, cid_map_iodata} =
-      Cache.fetch(:font, font_hash, fn ->
-        parsed = TrueType.parse!(data)
-
-        cid_map =
-          parsed.unicode_to_cid
-          |> Enum.sort_by(&elem(&1, 1))
-          |> Enum.map(fn {codepoint, _cid} ->
-            <<Map.fetch!(parsed.unicode_to_gid, codepoint)::16-big>>
-          end)
-
-        {parsed, [<<0, 0>> | cid_map]}
-      end)
+    {data, hex_hash, true_type, compressed_font_data, cid_map_binary, compressed_cid_map,
+     default_to_unicode} = load_true_type!(options)
 
     resource_name =
       FontRegistry.next_resource_name(document.font_registry)
@@ -953,18 +1091,29 @@ defmodule PaperForge.Document do
       embedded_base_font_name(resource_name, true_type.postscript_name)
 
     font_file_stream =
-      Stream.new(
-        data,
-        dictionary: %{
-          "Length1" => byte_size(data)
-        },
-        filters: [:flate]
-      )
+      if document.compression_level == 6 do
+        Stream.new(
+          compressed_font_data,
+          dictionary: %{
+            "Length1" => byte_size(data),
+            "Filter" => {:name, "FlateDecode"}
+          },
+          filters: []
+        )
+      else
+        Stream.new(
+          data,
+          dictionary: %{
+            "Length1" => byte_size(data)
+          },
+          filters: [:flate]
+        )
+      end
 
     {document, font_file_reference} =
       register_font_program(
         document,
-        data,
+        hex_hash,
         font_file_stream
       )
 
@@ -987,8 +1136,10 @@ defmodule PaperForge.Document do
         descriptor_dictionary
       )
 
+    cid_map_stream = Stream.new(cid_map_binary, filters: [:flate])
+
     {document, cid_map_reference} =
-      add_object(document, Stream.new(cid_map_iodata, filters: [:flate]))
+      add_object(document, cid_map_stream)
 
     cid_font_dictionary = %{
       "Type" => {:name, "Font"},
@@ -1002,7 +1153,7 @@ defmodule PaperForge.Document do
       "FontDescriptor" => descriptor_reference,
       "CIDToGIDMap" => cid_map_reference,
       "DW" => 1000,
-      "W" => true_type_widths(true_type, MapSet.new())
+      "W" => []
     }
 
     {document, cid_font_reference} =
@@ -1013,7 +1164,7 @@ defmodule PaperForge.Document do
 
     to_unicode_stream =
       Stream.new(
-        to_unicode_cmap(true_type),
+        default_to_unicode,
         filters: [:flate]
       )
 
@@ -1048,7 +1199,11 @@ defmodule PaperForge.Document do
           resource_name,
           type0_reference,
           cid_font_reference: cid_font_reference,
-          to_unicode_reference: to_unicode_reference
+          to_unicode_reference: to_unicode_reference,
+          font_file_reference: font_file_reference,
+          cid_map_reference: cid_map_reference,
+          data_hash: hex_hash,
+          subset: subset
         )
       )
 
@@ -1061,15 +1216,74 @@ defmodule PaperForge.Document do
     %{
       document
       | font_registry: font_registry,
-        font_source_data: Map.put(document.font_source_data, font_key, data)
+        font_source_data: Map.put(document.font_source_data, font_key, data),
+        font_parsed_data: Map.put(document.font_parsed_data, font_key, true_type),
+        font_compressed_cid_maps:
+          Map.put(document.font_compressed_cid_maps, font_key, compressed_cid_map)
     }
   end
 
-  defp register_font_program(%__MODULE__{} = document, data, %Stream{} = stream) do
-    hash =
-      :crypto.hash(:sha256, data)
-      |> Base.encode16(case: :lower)
+  defp load_true_type!(options) do
+    case {Keyword.fetch(options, :path), Keyword.fetch(options, :data)} do
+      {{:ok, path}, :error} when is_binary(path) and byte_size(path) > 0 ->
+        load_true_type_from_path!(path)
 
+      {:error, {:ok, data}} when is_binary(data) and byte_size(data) > 0 ->
+        font_hash = :crypto.hash(:sha256, data)
+        Cache.fetch(:font, font_hash, fn -> build_cached_font_entry(data, font_hash) end)
+
+      _other ->
+        raise FontError, :invalid_font
+    end
+  end
+
+  defp load_true_type_from_path!(path) do
+    if Cache.active?() do
+      stat = File.stat!(path)
+      cache_key = {:path, path, stat.mtime, stat.size}
+
+      Cache.fetch(:font, cache_key, fn ->
+        data = File.read!(path)
+        build_cached_font_entry(data, :crypto.hash(:sha256, data))
+      end)
+    else
+      data = File.read!(path)
+      build_cached_font_entry(data, :crypto.hash(:sha256, data))
+    end
+  end
+
+  defp build_cached_font_entry(data, font_hash) do
+    parsed = TrueType.parse!(data)
+
+    cid_map =
+      parsed.unicode_to_cid
+      |> Enum.sort_by(&elem(&1, 1))
+      |> Enum.map(fn {codepoint, _cid} ->
+        <<Map.fetch!(parsed.unicode_to_gid, codepoint)::16-big>>
+      end)
+
+    compressed_font_data = :zlib.compress(data)
+    cid_map_binary = IO.iodata_to_binary([<<0, 0>> | cid_map])
+    compressed_cid_map = :zlib.compress(cid_map_binary)
+    default_to_unicode = to_unicode_cmap(parsed)
+    hex_hash = Base.encode16(font_hash, case: :lower)
+
+    {data, hex_hash, parsed, compressed_font_data, cid_map_binary, compressed_cid_map,
+     default_to_unicode}
+  end
+
+  defp validate_subset_option!(options) do
+    case Keyword.get(options, :subset, true) do
+      value when is_boolean(value) ->
+        value
+
+      other ->
+        raise ArgumentError, "subset must be true or false, received: #{inspect(other)}"
+    end
+  end
+
+  defp register_font_program(%__MODULE__{} = document, hash, %Stream{} = stream)
+       when is_binary(hash) do
     case Map.fetch(document.font_program_registry, hash) do
       {:ok, reference} ->
         {
@@ -1099,24 +1313,6 @@ defmodule PaperForge.Document do
     end
   end
 
-  defp true_type_data!(options) do
-    case {Keyword.fetch(options, :path), Keyword.fetch(options, :data)} do
-      {{:ok, path}, :error}
-      when is_binary(path) and byte_size(path) > 0 ->
-        File.read!(path)
-
-      {:error, {:ok, data}}
-      when is_binary(data) and byte_size(data) > 0 ->
-        data
-
-      {{:ok, _path}, {:ok, _data}} ->
-        raise FontError, :invalid_font
-
-      _other ->
-        raise FontError, :invalid_font
-    end
-  end
-
   defp embedded_base_font_name(resource_name, postscript_name) do
     prefix =
       resource_name
@@ -1137,44 +1333,56 @@ defmodule PaperForge.Document do
     %{document | font_registry: font_registry}
   end
 
+  defp maybe_update_true_type_subset(document, font) do
+    if Cache.active?() do
+      document
+    else
+      update_true_type_subset(document, font)
+    end
+  end
+
   defp update_true_type_subset(%__MODULE__{} = document, %Font{kind: :truetype} = font) do
     document =
-      document
-      |> update_embedded_font_program(font)
-      |> update_object(
-        font.cid_font_reference,
-        fn dictionary ->
-          Map.put(
-            dictionary,
-            "W",
-            true_type_widths(font, font.used_glyphs)
-          )
-        end
-      )
-      |> update_object(
-        font.to_unicode_reference,
-        fn stream ->
-          %{
-            stream
-            | data: to_unicode_cmap(font)
-          }
-        end
-      )
+      if font.subset do
+        update_embedded_font_program(document, font)
+      else
+        document
+      end
 
     document
+    |> update_object(
+      font.cid_font_reference,
+      fn dictionary ->
+        Map.put(
+          dictionary,
+          "W",
+          true_type_widths(font, font.used_glyphs)
+        )
+      end
+    )
+    |> update_object(
+      font.to_unicode_reference,
+      fn stream ->
+        %{
+          stream
+          | data: to_unicode_cmap(font)
+        }
+      end
+    )
   end
 
   defp update_embedded_font_program(document, font) do
-    program_reference = font_program_reference(document, font)
+    program_reference = font.font_file_reference || font_program_reference(document, font)
     source_data = Map.fetch!(document.font_source_data, font.key)
-    source_hash = Subsetter.binary_hash(source_data)
+
+    source_hash = font_source_hash(font, source_data)
 
     glyph_signature =
       font.used_glyphs
       |> MapSet.to_list()
       |> Enum.sort()
 
-    subset =
+    subset_data =
       PerformanceCache.fetch(
         :true_type_subset,
         {source_hash, glyph_signature},
@@ -1183,11 +1391,13 @@ defmodule PaperForge.Document do
             PerformanceCache.fetch(
               :true_type_parsed,
               source_hash,
-              fn -> TrueType.parse!(source_data) end,
+              fn ->
+                Map.get(document.font_parsed_data, font.key) || TrueType.parse!(source_data)
+              end,
               8
             )
 
-          Subsetter.subset(parsed, glyph_signature)
+          Subsetter.subset_parsed(parsed, glyph_signature)
         end,
         32
       )
@@ -1195,8 +1405,12 @@ defmodule PaperForge.Document do
     update_object(document, program_reference, fn stream ->
       %{
         stream
-        | data: subset.data,
-          dictionary: Map.put(stream.dictionary, "Length1", byte_size(subset.data))
+        | data: subset_data,
+          filters: [:flate],
+          dictionary:
+            stream.dictionary
+            |> Map.delete("Filter")
+            |> Map.put("Length1", byte_size(subset_data))
       }
     end)
   end
@@ -1208,12 +1422,15 @@ defmodule PaperForge.Document do
     Map.fetch!(descriptor, "FontFile2")
   end
 
+  defp font_source_hash(%Font{data_hash: hash}, _source_data) when is_binary(hash), do: hash
+
+  defp font_source_hash(_font, source_data) do
+    :crypto.hash(:sha256, source_data) |> Base.encode16(case: :lower)
+  end
+
   defp true_type_widths(true_type, used_glyphs) do
-    true_type.unicode_to_cid
-    |> Enum.filter(fn {codepoint, _cid} ->
-      MapSet.member?(used_glyphs, true_type.unicode_to_gid[codepoint])
-    end)
-    |> Enum.sort_by(&elem(&1, 1))
+    true_type
+    |> used_codepoint_entries(used_glyphs)
     |> Enum.flat_map(fn {codepoint, cid} ->
       [cid, [TrueType.pdf_width(true_type, true_type.unicode_to_gid[codepoint])]]
     end)
@@ -1228,12 +1445,11 @@ defmodule PaperForge.Document do
       )
 
     entries =
-      true_type.unicode_to_cid
-      |> Enum.filter(fn {codepoint, _cid} ->
-        MapSet.size(used_glyphs) == 0 or
-          MapSet.member?(used_glyphs, true_type.unicode_to_gid[codepoint])
-      end)
-      |> Enum.sort_by(&elem(&1, 1))
+      if MapSet.size(used_glyphs) == 0 do
+        Enum.sort_by(true_type.unicode_to_cid, &elem(&1, 1))
+      else
+        used_codepoint_entries(true_type, used_glyphs)
+      end
 
     [
       "/CIDInit /ProcSet findresource begin\n",
@@ -1252,6 +1468,21 @@ defmodule PaperForge.Document do
       "end\n"
     ]
     |> IO.iodata_to_binary()
+  end
+
+  defp used_codepoint_entries(%{gid_to_codepoints: gid_to_codepoints}, used_glyphs)
+       when is_map(gid_to_codepoints) do
+    used_glyphs
+    |> Enum.flat_map(&Map.get(gid_to_codepoints, &1, []))
+    |> Enum.sort_by(&elem(&1, 1))
+  end
+
+  defp used_codepoint_entries(true_type, used_glyphs) do
+    true_type.unicode_to_cid
+    |> Enum.filter(fn {codepoint, _cid} ->
+      MapSet.member?(used_glyphs, true_type.unicode_to_gid[codepoint])
+    end)
+    |> Enum.sort_by(&elem(&1, 1))
   end
 
   defp encode_bfchar_entries(entries) do
@@ -1517,7 +1748,8 @@ defmodule PaperForge.Document do
   end
 
   defp validate_options!(options) do
-    supported_options = MapSet.new([:compress, :pdf_version, :default_font, :limits])
+    supported_options =
+      MapSet.new([:compress, :compression_level, :pdf_version, :default_font, :limits])
 
     invalid_options =
       options
@@ -1543,6 +1775,17 @@ defmodule PaperForge.Document do
   defp validate_compression!(value) do
     raise ArgumentError,
           "compress must be true or false, received: " <>
+            inspect(value)
+  end
+
+  defp validate_compression_level!(value)
+       when is_integer(value) and value in 0..9 do
+    value
+  end
+
+  defp validate_compression_level!(value) do
+    raise ArgumentError,
+          "compression_level must be an integer between 0 and 9, received: " <>
             inspect(value)
   end
 
