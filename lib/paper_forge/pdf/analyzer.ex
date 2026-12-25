@@ -166,23 +166,69 @@ defmodule PaperForge.PDF.Analyzer do
 
   defp build_audit(document) do
     pages = Graph.pages!(document)
+    cat = catalog(document)
+    page_audit = scan_pages(document, pages, Map.has_key?(cat, "AA"))
+    object_audit = scan_objects(document, page_audit.content_ids)
 
-    page_infos =
-      pages |> Enum.with_index(1) |> Enum.map(fn {p, n} -> analyze_page(document, p, n) end)
-
-    fonts = collect_fonts(document, pages)
-    images = collect_images(document, pages)
-    security = audit_security(document, pages)
-    structure = audit_structure(document, pages, fonts, images)
+    fonts = finalize_fonts(page_audit.fonts_acc)
+    images = finalize_images(page_audit.images_acc)
+    security = build_security_report(document, cat, page_audit, object_audit)
+    structure = build_structure_report(document, cat, fonts, images, page_audit, object_audit)
 
     %{
       pdf_version: document.pdf_version,
-      page_count: length(pages),
-      pages: page_infos,
+      page_count: page_audit.page_count,
+      pages: Enum.reverse(page_audit.page_infos),
       fonts: fonts,
       images: images,
       security: security,
       structure: structure
+    }
+  end
+
+  defp scan_pages(document, pages, cat_has_aa) do
+    initial = %{
+      page_count: 0,
+      page_infos: [],
+      font_cache: %{},
+      fonts_acc: %{},
+      images_acc: %{},
+      has_aa: cat_has_aa,
+      external_links_count: 0,
+      content_ids: MapSet.new()
+    }
+
+    Enum.reduce(pages, initial, fn page, acc ->
+      page_num = acc.page_count + 1
+      scan_single_page(document, page, page_num, acc)
+    end)
+  end
+
+  defp scan_single_page(document, page, page_num, acc) do
+    page_info = analyze_page(document, page, page_num)
+    resources = resolve_dict(document, page.dictionary["Resources"])
+
+    {fonts_acc, font_cache} =
+      accumulate_page_fonts(document, resources, page_num, acc.fonts_acc, acc.font_cache)
+
+    images_acc =
+      accumulate_page_images(document, page, resources, page_num, acc.images_acc)
+
+    {has_aa, external_links_count} =
+      scan_page_annots(document, page, acc.has_aa, acc.external_links_count)
+
+    content_ids = collect_page_content_ids(document, page, acc.content_ids)
+
+    %{
+      acc
+      | page_count: page_num,
+        page_infos: [page_info | acc.page_infos],
+        font_cache: font_cache,
+        fonts_acc: fonts_acc,
+        images_acc: images_acc,
+        has_aa: has_aa,
+        external_links_count: external_links_count,
+        content_ids: content_ids
     }
   end
 
@@ -252,93 +298,187 @@ defmodule PaperForge.PDF.Analyzer do
 
   # --- Font Inventory ---
 
-  defp collect_fonts(document, pages) do
-    pages
-    |> Enum.with_index(1)
-    |> Enum.flat_map(fn {page, page_num} ->
-      page_font_entries(document, page.dictionary["Resources"], page_num, MapSet.new())
-    end)
-    |> Enum.group_by(& &1.dedup_key)
-    |> Enum.map(fn {_key, entries} -> merge_font_entries(entries) end)
-    |> Enum.sort_by(fn f -> {f.pages, f.base_font, f.name} end)
+  defp accumulate_page_fonts(_document, nil, _page_num, fonts_acc, font_cache) do
+    {fonts_acc, font_cache}
   end
 
-  defp page_font_entries(document, resources_ref, page_num, seen) do
-    case resolve_dict(document, resources_ref) do
-      nil ->
-        []
-
-      resources ->
-        direct = extract_fonts_from_dict(document, resources["Font"], page_num)
-        nested = extract_fonts_from_xobjects(document, resources["XObject"], page_num, seen)
-        direct ++ nested
-    end
+  defp accumulate_page_fonts(document, resources, page_num, fonts_acc, font_cache) do
+    accumulate_resources_fonts(
+      document,
+      resources,
+      page_num,
+      MapSet.new(),
+      fonts_acc,
+      font_cache
+    )
   end
 
-  defp extract_fonts_from_dict(document, font_dict_ref, page_num) do
+  defp accumulate_resources_fonts(document, resources, page_num, seen, fonts_acc, font_cache) do
+    {fonts_acc, font_cache} =
+      accumulate_font_dict(document, resources["Font"], page_num, fonts_acc, font_cache)
+
+    accumulate_xobject_fonts(
+      document,
+      resources["XObject"],
+      page_num,
+      seen,
+      fonts_acc,
+      font_cache
+    )
+  end
+
+  defp accumulate_font_dict(_document, nil, _page_num, fonts_acc, font_cache) do
+    {fonts_acc, font_cache}
+  end
+
+  defp accumulate_font_dict(document, font_dict_ref, page_num, fonts_acc, font_cache) do
     case resolve_dict(document, font_dict_ref) do
       nil ->
-        []
+        {fonts_acc, font_cache}
 
       font_dict ->
-        Enum.flat_map(font_dict, fn {res_name, ref_or_dict} ->
-          build_font_entry(document, res_name, ref_or_dict, page_num)
+        Enum.reduce(font_dict, {fonts_acc, font_cache}, fn {res_name, ref_or_dict},
+                                                           {f_acc, cache} ->
+          record_font_entry(document, res_name, ref_or_dict, page_num, f_acc, cache)
         end)
     end
   end
 
-  defp extract_fonts_from_xobjects(document, xobj_ref, page_num, seen) do
+  defp accumulate_xobject_fonts(_document, nil, _page_num, _seen, fonts_acc, font_cache) do
+    {fonts_acc, font_cache}
+  end
+
+  defp accumulate_xobject_fonts(document, xobj_ref, page_num, seen, fonts_acc, font_cache) do
     case resolve_dict(document, xobj_ref) do
       nil ->
-        []
+        {fonts_acc, font_cache}
 
       xobj_dict ->
-        Enum.flat_map(xobj_dict, fn {_name, ref} ->
-          xobject_nested_fonts(document, ref, page_num, seen)
+        Enum.reduce(xobj_dict, {fonts_acc, font_cache}, fn {_name, ref}, {f_acc, cache} ->
+          accumulate_nested_xobject_fonts(document, ref, page_num, seen, f_acc, cache)
         end)
     end
   end
 
-  defp xobject_nested_fonts(document, ref, page_num, seen) do
+  defp accumulate_nested_xobject_fonts(document, ref, page_num, seen, fonts_acc, font_cache) do
     if MapSet.member?(seen, ref) do
-      []
+      {fonts_acc, font_cache}
     else
-      case Graph.resolve!(document, ref) do
-        %Stream{dictionary: %{"Subtype" => {:name, "Form"}} = dict} ->
-          page_font_entries(document, dict["Resources"], page_num, MapSet.put(seen, ref))
-
-        _ ->
-          []
-      end
+      do_accumulate_nested_xobject_fonts(document, ref, page_num, seen, fonts_acc, font_cache)
     end
   end
 
-  defp build_font_entry(document, res_name, ref_or_dict, page_num) do
-    case Graph.resolve!(document, ref_or_dict) do
-      dict when is_map(dict) and not is_struct(dict) ->
-        base_font = name_string(dict["BaseFont"]) || res_name
-        subtype = name_string(dict["Subtype"]) || "Unknown"
-        encoding = font_encoding(document, dict["Encoding"])
-        embedded = font_embedded?(document, dict)
-        subset = Regex.match?(~r/^[A-Z]{6}\+/, base_font)
-        dedup_key = font_dedup_key(ref_or_dict, base_font, subtype, embedded, encoding)
+  defp do_accumulate_nested_xobject_fonts(document, ref, page_num, seen, fonts_acc, font_cache) do
+    case Graph.resolve!(document, ref) do
+      %Stream{dictionary: %{"Subtype" => {:name, "Form"}} = dict} ->
+        case resolve_dict(document, dict["Resources"]) do
+          nil ->
+            {fonts_acc, font_cache}
 
-        [
-          %{
-            dedup_key: dedup_key,
-            name: res_name,
-            base_font: base_font,
-            subtype: subtype,
-            embedded: embedded,
-            subset: subset,
-            encoding: encoding,
-            page: page_num
-          }
-        ]
+          nested_res ->
+            accumulate_resources_fonts(
+              document,
+              nested_res,
+              page_num,
+              MapSet.put(seen, ref),
+              fonts_acc,
+              font_cache
+            )
+        end
 
       _ ->
-        []
+        {fonts_acc, font_cache}
     end
+  end
+
+  defp record_font_entry(document, res_name, ref_or_dict, page_num, fonts_acc, font_cache) do
+    {resolved, font_cache} = resolve_font_meta(document, ref_or_dict, font_cache)
+
+    case resolved do
+      {:ok, meta} ->
+        base_font = meta.base_font_raw || res_name
+        subset = if meta.base_font_raw, do: meta.subset, else: subset_font_name?(base_font)
+
+        dedup_key =
+          font_dedup_key(ref_or_dict, base_font, meta.subtype, meta.embedded, meta.encoding)
+
+        updated = put_font_acc(fonts_acc, dedup_key, res_name, base_font, subset, meta, page_num)
+        {updated, font_cache}
+
+      :not_a_font ->
+        {fonts_acc, font_cache}
+    end
+  end
+
+  defp resolve_font_meta(document, %Reference{object_id: id} = ref, font_cache) do
+    case Map.fetch(font_cache, id) do
+      {:ok, cached} ->
+        {cached, font_cache}
+
+      :error ->
+        result = extract_font_meta(document, Graph.resolve!(document, ref))
+        {result, Map.put(font_cache, id, result)}
+    end
+  end
+
+  defp resolve_font_meta(document, ref_or_dict, font_cache) do
+    {extract_font_meta(document, Graph.resolve!(document, ref_or_dict)), font_cache}
+  end
+
+  defp extract_font_meta(document, dict) when is_map(dict) and not is_struct(dict) do
+    base_font_raw = name_string(dict["BaseFont"])
+
+    {:ok,
+     %{
+       base_font_raw: base_font_raw,
+       subtype: name_string(dict["Subtype"]) || "Unknown",
+       encoding: font_encoding(document, dict["Encoding"]),
+       embedded: font_embedded?(document, dict),
+       subset: if(base_font_raw, do: subset_font_name?(base_font_raw), else: false)
+     }}
+  end
+
+  defp extract_font_meta(_document, _other), do: :not_a_font
+
+  defp put_font_acc(fonts_acc, dedup_key, res_name, base_font, subset, meta, page_num) do
+    case Map.fetch(fonts_acc, dedup_key) do
+      {:ok, existing} ->
+        updated = %{
+          existing
+          | name: min(existing.name, res_name),
+            pages: prepend_unique_page(existing.pages, page_num)
+        }
+
+        Map.put(fonts_acc, dedup_key, updated)
+
+      :error ->
+        Map.put(fonts_acc, dedup_key, %{
+          name: res_name,
+          base_font: base_font,
+          subtype: meta.subtype,
+          embedded: meta.embedded,
+          subset: subset,
+          encoding: meta.encoding,
+          pages: [page_num]
+        })
+    end
+  end
+
+  defp subset_font_name?(<<a, b, c, d, e, f, ?+, _::binary>>)
+       when a in ?A..?Z and b in ?A..?Z and c in ?A..?Z and
+              d in ?A..?Z and e in ?A..?Z and f in ?A..?Z,
+       do: true
+
+  defp subset_font_name?(_), do: false
+
+  defp prepend_unique_page([page_num | _] = pages, page_num), do: pages
+  defp prepend_unique_page(pages, page_num), do: [page_num | pages]
+
+  defp finalize_fonts(fonts_acc) do
+    fonts_acc
+    |> Map.values()
+    |> Enum.map(fn font -> %{font | pages: Enum.reverse(font.pages)} end)
+    |> Enum.sort_by(fn f -> {f.pages, f.base_font, f.name} end)
   end
 
   defp font_dedup_key(%Reference{object_id: id}, _bf, _st, _emb, _enc), do: {:ref, id}
@@ -382,78 +522,64 @@ defmodule PaperForge.PDF.Analyzer do
     end
   end
 
-  defp merge_font_entries([first | _] = entries) do
-    pages = entries |> Enum.map(& &1.page) |> Enum.uniq() |> Enum.sort()
-    names = entries |> Enum.map(& &1.name) |> Enum.uniq() |> Enum.sort()
-
-    %{
-      name: hd(names),
-      base_font: first.base_font,
-      subtype: first.subtype,
-      embedded: first.embedded,
-      subset: first.subset,
-      encoding: first.encoding,
-      pages: pages
-    }
-  end
-
   # --- Image Inventory & Extraction ---
 
-  defp collect_images(document, pages) do
-    pages
-    |> Enum.with_index(1)
-    |> Enum.flat_map(fn {page, page_num} ->
-      placements = page_image_placements(document, page, page_num)
+  defp accumulate_page_images(_document, _page, nil, _page_num, images_acc), do: images_acc
 
-      page_image_entries(
-        document,
-        page.dictionary["Resources"],
-        page_num,
-        MapSet.new(),
-        placements
-      )
-    end)
-    |> Enum.group_by(& &1.dedup_key)
-    |> Enum.map(fn {_key, entries} -> merge_image_entries(entries) end)
-    |> Enum.sort_by(fn img -> {img.pages, img.object_id || 0, img.name} end)
-  end
-
-  defp page_image_entries(document, resources_ref, page_num, seen, placements) do
-    case resolve_xobject_dict(document, resources_ref) do
+  defp accumulate_page_images(document, page, resources, page_num, images_acc) do
+    case resolve_dict(document, resources["XObject"]) do
       nil ->
-        []
+        images_acc
+
+      xobj_dict when map_size(xobj_dict) == 0 ->
+        images_acc
 
       xobj_dict ->
-        Enum.flat_map(xobj_dict, fn {res_name, ref} ->
-          inspect_xobject_image(document, res_name, ref, page_num, seen, placements)
-        end)
+        case collect_xobject_image_entries(document, xobj_dict, page_num, MapSet.new()) do
+          [] ->
+            images_acc
+
+          entries ->
+            placements = page_image_placements(document, page, resources, page_num)
+            merge_page_image_entries(entries, placements, page_num, images_acc)
+        end
     end
   end
 
-  defp inspect_xobject_image(document, res_name, ref, page_num, seen, placements) do
+  defp collect_xobject_image_entries(document, xobj_dict, page_num, seen) do
+    Enum.flat_map(xobj_dict, fn {res_name, ref} ->
+      inspect_xobject_image(document, res_name, ref, page_num, seen)
+    end)
+  end
+
+  defp inspect_xobject_image(document, res_name, ref, page_num, seen) do
     if MapSet.member?(seen, ref) do
       []
     else
-      case Graph.resolve!(document, ref) do
-        %Stream{dictionary: %{"Subtype" => {:name, "Image"}} = dict} = stream ->
-          [build_image_inventory_entry(res_name, ref, dict, stream, page_num, placements)]
-
-        %Stream{dictionary: %{"Subtype" => {:name, "Form"}} = dict} ->
-          page_image_entries(
-            document,
-            dict["Resources"],
-            page_num,
-            MapSet.put(seen, ref),
-            placements
-          )
-
-        _ ->
-          []
-      end
+      do_inspect_xobject_image(document, res_name, ref, page_num, seen)
     end
   end
 
-  defp build_image_inventory_entry(res_name, ref, dict, stream, page_num, placements) do
+  defp do_inspect_xobject_image(document, res_name, ref, page_num, seen) do
+    case Graph.resolve!(document, ref) do
+      %Stream{dictionary: %{"Subtype" => {:name, "Image"}} = dict} = stream ->
+        [build_image_inventory_entry(res_name, ref, dict, stream, page_num)]
+
+      %Stream{dictionary: %{"Subtype" => {:name, "Form"}} = dict} ->
+        case resolve_xobject_dict(document, dict["Resources"]) do
+          nil ->
+            []
+
+          nested_xobj ->
+            collect_xobject_image_entries(document, nested_xobj, page_num, MapSet.put(seen, ref))
+        end
+
+      _ ->
+        []
+    end
+  end
+
+  defp build_image_inventory_entry(res_name, ref, dict, stream, page_num) do
     object_id = if match?(%Reference{}, ref), do: ref.object_id, else: nil
     dedup_key = if object_id, do: {:ref, object_id}, else: {:inline, page_num, res_name}
 
@@ -467,15 +593,47 @@ defmodule PaperForge.PDF.Analyzer do
       bits_per_component: image_bpc(dict),
       filter: image_filter(stream),
       compressed_bytes: IO.iodata_length(stream.data),
-      has_alpha: Map.has_key?(dict, "SMask") or Map.has_key?(dict, "Mask"),
-      page: page_num,
-      placements: Map.get(placements, dedup_key, [])
+      has_alpha: Map.has_key?(dict, "SMask") or Map.has_key?(dict, "Mask")
     }
   end
 
-  defp merge_image_entries([first | _] = entries) do
-    pages = entries |> Enum.map(& &1.page) |> Enum.uniq() |> Enum.sort()
-    all_placements = Enum.flat_map(entries, & &1.placements)
+  defp merge_page_image_entries(entries, placements, page_num, images_acc) do
+    Enum.reduce(entries, images_acc, fn entry, acc ->
+      key = entry.dedup_key
+      entry_placements = Map.get(placements, key, [])
+
+      case Map.fetch(acc, key) do
+        {:ok, existing} ->
+          updated = %{
+            existing
+            | pages: prepend_unique_page(existing.pages, page_num),
+              placement_chunks: [entry_placements | existing.placement_chunks]
+          }
+
+          Map.put(acc, key, updated)
+
+        :error ->
+          record =
+            entry
+            |> Map.delete(:dedup_key)
+            |> Map.put(:pages, [page_num])
+            |> Map.put(:placement_chunks, [entry_placements])
+
+          Map.put(acc, key, record)
+      end
+    end)
+  end
+
+  defp finalize_images(images_acc) do
+    images_acc
+    |> Map.values()
+    |> Enum.map(&finalize_image_entry/1)
+    |> Enum.sort_by(fn img -> {img.pages, img.object_id || 0, img.name} end)
+  end
+
+  defp finalize_image_entry(entry) do
+    pages = Enum.reverse(entry.pages)
+    all_placements = entry.placement_chunks |> Enum.reverse() |> List.flatten()
 
     {eff_dpi, eff_x, eff_y} =
       case all_placements do
@@ -483,8 +641,8 @@ defmodule PaperForge.PDF.Analyzer do
         list -> Enum.min_by(list, &elem(&1, 0))
       end
 
-    first
-    |> Map.drop([:dedup_key, :page, :placements])
+    entry
+    |> Map.delete(:placement_chunks)
     |> Map.put(:pages, pages)
     |> Map.put(:effective_dpi, eff_dpi)
     |> Map.put(:effective_dpi_x, eff_x)
@@ -493,12 +651,12 @@ defmodule PaperForge.PDF.Analyzer do
 
   # --- Image DPI Preflight ---
 
-  defp page_image_placements(document, page, page_num) do
+  defp page_image_placements(document, page, resources, page_num) do
     content = decode_page_content(document, page)
 
     collect_content_placements(
       document,
-      page.dictionary["Resources"],
+      resources,
       content,
       @identity_ctm,
       page_num,
@@ -531,14 +689,18 @@ defmodule PaperForge.PDF.Analyzer do
   defp collect_content_placements(_doc, _res_ref, "", _ctm, _page_num, _seen), do: %{}
 
   defp collect_content_placements(document, resources_ref, content, initial_ctm, page_num, seen) do
-    xobj_dict = resolve_xobject_dict(document, resources_ref) || %{}
+    case resolve_xobject_dict(document, resources_ref) do
+      xobj_dict when is_map(xobj_dict) and map_size(xobj_dict) > 0 ->
+        content
+        |> tokenize_content_ops([])
+        |> walk_content_ops(initial_ctm, [], [], [])
+        |> Enum.reduce(%{}, fn {res_name, ctm}, acc ->
+          accumulate_xobject_placement(document, xobj_dict, res_name, ctm, page_num, seen, acc)
+        end)
 
-    content
-    |> tokenize_content_ops([])
-    |> walk_content_ops(initial_ctm, [], [], [])
-    |> Enum.reduce(%{}, fn {res_name, ctm}, acc ->
-      accumulate_xobject_placement(document, xobj_dict, res_name, ctm, page_num, seen, acc)
-    end)
+      _ ->
+        %{}
+    end
   end
 
   defp accumulate_xobject_placement(document, xobj_dict, res_name, ctm, page_num, seen, acc) do
@@ -562,13 +724,26 @@ defmodule PaperForge.PDF.Analyzer do
         record_image_dpi(res_name, ref, dict, ctm, page_num, acc)
 
       %Stream{dictionary: %{"Subtype" => {:name, "Form"}} = dict} = stream ->
+        resolve_form_xobject_placements(document, ref, dict, stream, ctm, page_num, seen, acc)
+
+      _ ->
+        acc
+    end
+  end
+
+  defp resolve_form_xobject_placements(document, ref, dict, stream, ctm, page_num, seen, acc) do
+    case resolve_dict(document, dict["Resources"]) do
+      nil ->
+        acc
+
+      form_resources ->
         form_ctm = multiply_ctm(parse_matrix(dict["Matrix"]), ctm)
         form_bytes = safe_decode_stream(stream)
 
         nested =
           collect_content_placements(
             document,
-            dict["Resources"],
+            form_resources,
             form_bytes,
             form_ctm,
             page_num,
@@ -576,9 +751,6 @@ defmodule PaperForge.PDF.Analyzer do
           )
 
         Map.merge(acc, nested, fn _k, v1, v2 -> v1 ++ v2 end)
-
-      _ ->
-        acc
     end
   end
 
@@ -695,12 +867,12 @@ defmodule PaperForge.PDF.Analyzer do
   end
 
   defp tokenize_content_ops(<<"/", rest::binary>>, acc) do
-    {name, tail} = read_pdf_word(rest, <<>>)
+    {name, tail} = read_pdf_word(rest)
     tokenize_content_ops(tail, [{:name, name} | acc])
   end
 
   defp tokenize_content_ops(bin, acc) do
-    {word, tail} = read_pdf_word(bin, <<>>)
+    {word, tail} = read_pdf_word(bin)
     tokenize_content_ops(tail, [classify_pdf_word(word) | acc])
   end
 
@@ -719,19 +891,29 @@ defmodule PaperForge.PDF.Analyzer do
   defp skip_hex_string(<<">", rest::binary>>), do: rest
   defp skip_hex_string(<<_, rest::binary>>), do: skip_hex_string(rest)
 
-  defp read_pdf_word(<<>>, acc), do: {acc, <<>>}
-
-  defp read_pdf_word(<<c, _::binary>> = bin, acc) when c in @pdf_white or c in @pdf_delim do
-    {acc, bin}
+  defp read_pdf_word(bin) do
+    len = scan_pdf_word_len(bin, 0)
+    <<word::binary-size(^len), tail::binary>> = bin
+    {word, tail}
   end
 
-  defp read_pdf_word(<<c, rest::binary>>, acc), do: read_pdf_word(rest, <<acc::binary, c>>)
+  defp scan_pdf_word_len(<<>>, len), do: len
+
+  defp scan_pdf_word_len(<<c, _::binary>>, len) when c in @pdf_white or c in @pdf_delim, do: len
+
+  defp scan_pdf_word_len(<<_, rest::binary>>, len), do: scan_pdf_word_len(rest, len + 1)
 
   defp classify_pdf_word("q"), do: :q
   defp classify_pdf_word("Q"), do: :Q
   defp classify_pdf_word("cm"), do: :cm
   defp classify_pdf_word("Do"), do: :do
-  defp classify_pdf_word(word), do: parse_pdf_number(word)
+
+  defp classify_pdf_word(<<c, _::binary>> = word)
+       when c in ?0..?9 or c in [?-, ?+, ?.] do
+    parse_pdf_number(word)
+  end
+
+  defp classify_pdf_word(_word), do: :other
 
   defp parse_pdf_number(word) do
     case Float.parse(word) do
@@ -873,18 +1055,17 @@ defmodule PaperForge.PDF.Analyzer do
 
   # --- Security & Threat Audit ---
 
-  defp audit_security(document, pages) do
+  defp build_security_report(document, cat, page_audit, object_audit) do
     enc_info = document.source_info[:encryption]
     trailer_enc = get_in(document.source_info, [:trailer, "Encrypt"])
     encrypted = enc_info != nil or trailer_enc != nil
     algorithm = encryption_algorithm(encrypted, enc_info)
 
-    cat = catalog(document)
-    has_js = detect_javascript?(document)
+    has_js = object_audit.has_js
     has_open_action = Map.has_key?(cat, "OpenAction")
-    has_aa = detect_additional_actions?(document, cat, pages)
-    has_launch = detect_launch_actions?(document)
-    external_links_count = count_external_links(document, pages)
+    has_aa = page_audit.has_aa
+    has_launch = object_audit.has_launch
+    external_links_count = page_audit.external_links_count
     embedded_files_count = count_embedded_files(document)
     signatures_count = length(Inspection.signatures(document))
 
@@ -919,63 +1100,53 @@ defmodule PaperForge.PDF.Analyzer do
   defp encryption_algorithm(true, %{revision: rev}) when rev in [5, 6], do: :aes_256
   defp encryption_algorithm(true, _), do: :unknown
 
-  defp detect_javascript?(document) do
-    Enum.any?(document.objects, fn {_id, obj} -> value_has_javascript?(obj.value) end)
-  end
+  defp scan_page_annots(document, page, has_aa, external_links_count) do
+    has_aa = has_aa or Map.has_key?(page.dictionary, "AA")
 
-  defp value_has_javascript?(%Stream{dictionary: dict}), do: value_has_javascript?(dict)
+    case page.dictionary["Annots"] do
+      nil ->
+        {has_aa, external_links_count}
 
-  defp value_has_javascript?(map) when is_map(map) and not is_struct(map) do
-    Map.has_key?(map, "JS") or
-      Map.has_key?(map, "JavaScript") or
-      map["S"] == {:name, "JavaScript"} or
-      Enum.any?(Map.values(map), &value_has_javascript?/1)
-  end
-
-  defp value_has_javascript?(list) when is_list(list) do
-    Enum.any?(list, &value_has_javascript?/1)
-  end
-
-  defp value_has_javascript?(_), do: false
-
-  defp detect_additional_actions?(document, cat, pages) do
-    Map.has_key?(cat, "AA") or
-      Enum.any?(pages, fn page ->
-        Map.has_key?(page.dictionary, "AA") or page_annots_have_aa?(document, page)
-      end)
-  end
-
-  defp page_annots_have_aa?(document, page) do
-    case Graph.resolve!(document, page.dictionary["Annots"]) do
-      annots when is_list(annots) ->
-        Enum.any?(annots, fn ref ->
-          match?(%{"AA" => _}, Graph.resolve!(document, ref))
-        end)
-
-      _ ->
-        false
+      annots_ref ->
+        scan_annots_list(
+          document,
+          Graph.resolve!(document, annots_ref),
+          has_aa,
+          external_links_count
+        )
     end
   end
 
-  defp detect_launch_actions?(document) do
-    Enum.any?(document.objects, fn {_id, obj} -> value_has_launch?(obj.value) end)
+  defp scan_annots_list(document, annots, has_aa, external_links_count) when is_list(annots) do
+    Enum.reduce(annots, {has_aa, external_links_count}, fn ref, {aa_acc, links_acc} ->
+      scan_single_annot(document, ref, aa_acc, links_acc)
+    end)
   end
 
-  defp value_has_launch?(%Stream{dictionary: dict}), do: value_has_launch?(dict)
-
-  defp value_has_launch?(map) when is_map(map) and not is_struct(map) do
-    map["S"] == {:name, "Launch"} or Enum.any?(Map.values(map), &value_has_launch?/1)
+  defp scan_annots_list(_document, _other, has_aa, external_links_count) do
+    {has_aa, external_links_count}
   end
 
-  defp value_has_launch?(list) when is_list(list), do: Enum.any?(list, &value_has_launch?/1)
-  defp value_has_launch?(_), do: false
+  defp scan_single_annot(document, ref, aa_acc, links_acc) do
+    case Graph.resolve!(document, ref) do
+      annot when is_map(annot) ->
+        next_aa = aa_acc or Map.has_key?(annot, "AA")
+        next_links = links_acc + uri_link_increment(document, annot)
+        {next_aa, next_links}
 
-  defp count_external_links(document, pages) do
-    pages
-    |> Enum.with_index(1)
-    |> Enum.flat_map(fn {page, num} -> extract_page_links(document, page, num) end)
-    |> Enum.count(&(&1.type == :uri))
+      _ ->
+        {aa_acc, links_acc}
+    end
   end
+
+  defp uri_link_increment(document, %{"Subtype" => {:name, "Link"}, "A" => action_ref}) do
+    case resolve_dict(document, action_ref) do
+      %{"S" => {:name, "URI"}} -> 1
+      _ -> 0
+    end
+  end
+
+  defp uri_link_increment(_document, _annot), do: 0
 
   defp count_embedded_files(document) do
     length(Inspection.attachments(document))
@@ -986,41 +1157,164 @@ defmodule PaperForge.PDF.Analyzer do
   defp maybe_flag(flags, true, flag), do: flags ++ [flag]
   defp maybe_flag(flags, false, _flag), do: flags
 
-  # --- Structural & Bloat Audit ---
+  # --- Single-Pass Object Scan & Structural Audit ---
 
-  defp audit_structure(document, pages, fonts, images) do
-    total_objects = map_size(document.objects)
+  defp scan_objects(document, content_ids) do
     reachable = Graph.reachable(document, [document.root_reference, document.info_reference])
 
-    orphan_objects =
-      Enum.count(document.objects, fn {id, obj} ->
-        not MapSet.member?(reachable, Reference.new(id, obj.generation))
+    initial = %{
+      has_js: false,
+      has_launch: false,
+      orphan_objects: 0,
+      font_stream_ids: MapSet.new(),
+      embedded_ids: MapSet.new(),
+      image_bytes: 0,
+      other_bytes: 0,
+      pending_streams: []
+    }
+
+    acc =
+      Enum.reduce(document.objects, initial, fn {id, obj}, state ->
+        scan_single_object(id, obj, reachable, state)
       end)
 
-    cat = catalog(document)
-    content_ids = collect_content_stream_ids(document, pages)
-    font_stream_ids = collect_font_stream_ids(document)
-    embedded_ids = collect_embedded_stream_ids(document)
-    size_breakdown = compute_size_breakdown(document, content_ids, font_stream_ids, embedded_ids)
-
-    hints =
-      optimization_hints(document, fonts, images, orphan_objects, content_ids)
+    size_breakdown =
+      finalize_size_breakdown(
+        acc.pending_streams,
+        acc.image_bytes,
+        acc.other_bytes,
+        content_ids,
+        acc.font_stream_ids,
+        acc.embedded_ids
+      )
 
     %{
-      total_objects: total_objects,
-      orphan_objects: orphan_objects,
+      has_js: acc.has_js,
+      has_launch: acc.has_launch,
+      orphan_objects: acc.orphan_objects,
+      size_breakdown: size_breakdown
+    }
+  end
+
+  defp scan_single_object(id, obj, reachable, state) do
+    value = obj.value
+    {has_js, has_launch} = scan_value_threats(value, state.has_js, state.has_launch)
+
+    orphan_objects =
+      if MapSet.member?(reachable, Reference.new(id, obj.generation)) do
+        state.orphan_objects
+      else
+        state.orphan_objects + 1
+      end
+
+    state = %{state | has_js: has_js, has_launch: has_launch, orphan_objects: orphan_objects}
+    accumulate_object_metadata_and_size(id, value, state)
+  end
+
+  defp accumulate_object_metadata_and_size(id, %Stream{dictionary: dict} = stream, state) do
+    bytes = IO.iodata_length(stream.data)
+
+    if dict["Subtype"] == {:name, "Image"} do
+      %{state | image_bytes: state.image_bytes + bytes}
+    else
+      %{state | pending_streams: [{id, bytes, dict} | state.pending_streams]}
+    end
+  end
+
+  defp accumulate_object_metadata_and_size(_id, value, state) do
+    font_stream_ids = maybe_collect_font_stream_ids(value, state.font_stream_ids)
+    embedded_ids = maybe_collect_embedded_ids(value, state.embedded_ids)
+    other_bytes = state.other_bytes + byte_size(:erlang.term_to_binary(value))
+
+    %{
+      state
+      | font_stream_ids: font_stream_ids,
+        embedded_ids: embedded_ids,
+        other_bytes: other_bytes
+    }
+  end
+
+  defp maybe_collect_font_stream_ids(%{"Type" => {:name, "FontDescriptor"}} = desc, acc) do
+    collect_dict_ref_ids(desc, ["FontFile", "FontFile2", "FontFile3"], acc)
+  end
+
+  defp maybe_collect_font_stream_ids(_value, acc), do: acc
+
+  defp maybe_collect_embedded_ids(%{"EF" => ef}, acc) when is_map(ef) do
+    collect_dict_ref_ids(ef, ["UF", "F"], acc)
+  end
+
+  defp maybe_collect_embedded_ids(_value, acc), do: acc
+
+  defp scan_value_threats(_value, true, true), do: {true, true}
+
+  defp scan_value_threats(%Stream{dictionary: dict}, has_js, has_launch) do
+    scan_value_threats(dict, has_js, has_launch)
+  end
+
+  defp scan_value_threats(map, has_js, has_launch) when is_map(map) and not is_struct(map) do
+    s_val = Map.get(map, "S")
+
+    has_js =
+      has_js or
+        Map.has_key?(map, "JS") or
+        Map.has_key?(map, "JavaScript") or
+        s_val == {:name, "JavaScript"}
+
+    has_launch = has_launch or s_val == {:name, "Launch"}
+
+    if has_js and has_launch do
+      {true, true}
+    else
+      scan_map_threats(map, has_js, has_launch)
+    end
+  end
+
+  defp scan_value_threats(list, has_js, has_launch) when is_list(list) do
+    scan_list_threats(list, has_js, has_launch)
+  end
+
+  defp scan_value_threats(_value, has_js, has_launch), do: {has_js, has_launch}
+
+  defp scan_map_threats(map, has_js, has_launch) do
+    Enum.reduce_while(map, {has_js, has_launch}, fn {_k, v}, {js, launch} ->
+      case scan_value_threats(v, js, launch) do
+        {true, true} -> {:halt, {true, true}}
+        next -> {:cont, next}
+      end
+    end)
+  end
+
+  defp scan_list_threats(list, has_js, has_launch) do
+    Enum.reduce_while(list, {has_js, has_launch}, fn v, {js, launch} ->
+      case scan_value_threats(v, js, launch) do
+        {true, true} -> {:halt, {true, true}}
+        next -> {:cont, next}
+      end
+    end)
+  end
+
+  defp build_structure_report(document, cat, fonts, images, page_audit, object_audit) do
+    hints =
+      optimization_hints(
+        document,
+        fonts,
+        images,
+        object_audit.orphan_objects,
+        page_audit.content_ids
+      )
+
+    %{
+      total_objects: map_size(document.objects),
+      orphan_objects: object_audit.orphan_objects,
       tagged: Map.has_key?(cat, "StructTreeRoot"),
       lang: decode_text(Graph.resolve!(document, cat["Lang"])),
       has_xmp_metadata: Map.has_key?(cat, "Metadata"),
       has_outlines: Map.has_key?(cat, "Outlines"),
       has_acroform: Map.has_key?(cat, "AcroForm"),
-      size_breakdown: size_breakdown,
+      size_breakdown: object_audit.size_breakdown,
       optimization_hints: hints
     }
-  end
-
-  defp collect_content_stream_ids(document, pages) do
-    Enum.reduce(pages, MapSet.new(), &collect_page_content_ids(document, &1, &2))
   end
 
   defp collect_page_content_ids(document, page, acc) do
@@ -1050,30 +1344,6 @@ defmodule PaperForge.PDF.Analyzer do
     end)
   end
 
-  defp collect_font_stream_ids(document) do
-    Enum.reduce(document.objects, MapSet.new(), fn {_id, obj}, acc ->
-      case obj.value do
-        %{"Type" => {:name, "FontDescriptor"}} = desc ->
-          collect_dict_ref_ids(desc, ["FontFile", "FontFile2", "FontFile3"], acc)
-
-        _ ->
-          acc
-      end
-    end)
-  end
-
-  defp collect_embedded_stream_ids(document) do
-    Enum.reduce(document.objects, MapSet.new(), fn {_id, obj}, acc ->
-      case obj.value do
-        %{"EF" => ef} when is_map(ef) ->
-          collect_dict_ref_ids(ef, ["UF", "F"], acc)
-
-        _ ->
-          acc
-      end
-    end)
-  end
-
   defp collect_dict_ref_ids(dict, keys, acc) do
     Enum.reduce(keys, acc, fn key, inner ->
       case dict[key] do
@@ -1083,54 +1353,46 @@ defmodule PaperForge.PDF.Analyzer do
     end)
   end
 
-  defp compute_size_breakdown(document, content_ids, font_stream_ids, embedded_ids) do
+  defp finalize_size_breakdown(
+         pending_streams,
+         image_bytes,
+         other_bytes,
+         content_ids,
+         font_stream_ids,
+         embedded_ids
+       ) do
     initial = %{
-      images: 0,
+      images: image_bytes,
       fonts: 0,
       content_streams: 0,
       metadata: 0,
       embedded_files: 0,
-      other: 0
+      other: other_bytes
     }
 
-    Enum.reduce(document.objects, initial, fn {id, obj}, acc ->
-      {bucket, bytes} =
-        classify_object_size(id, obj.value, content_ids, font_stream_ids, embedded_ids)
-
+    Enum.reduce(pending_streams, initial, fn {id, bytes, dict}, acc ->
+      bucket = classify_stream_bucket(id, dict, content_ids, font_stream_ids, embedded_ids)
       Map.update!(acc, bucket, &(&1 + bytes))
     end)
   end
 
-  defp classify_object_size(id, %Stream{} = stream, content_ids, font_stream_ids, embedded_ids) do
-    bytes = IO.iodata_length(stream.data)
-    dict = stream.dictionary
+  defp classify_stream_bucket(id, dict, content_ids, font_stream_ids, embedded_ids) do
+    cond do
+      MapSet.member?(font_stream_ids, id) ->
+        :fonts
 
-    bucket =
-      cond do
-        dict["Subtype"] == {:name, "Image"} ->
-          :images
+      MapSet.member?(content_ids, id) ->
+        :content_streams
 
-        MapSet.member?(font_stream_ids, id) ->
-          :fonts
+      dict["Type"] == {:name, "Metadata"} ->
+        :metadata
 
-        MapSet.member?(content_ids, id) ->
-          :content_streams
+      dict["Type"] == {:name, "EmbeddedFile"} or MapSet.member?(embedded_ids, id) ->
+        :embedded_files
 
-        dict["Type"] == {:name, "Metadata"} ->
-          :metadata
-
-        dict["Type"] == {:name, "EmbeddedFile"} or MapSet.member?(embedded_ids, id) ->
-          :embedded_files
-
-        true ->
-          :other
-      end
-
-    {bucket, bytes}
-  end
-
-  defp classify_object_size(_id, value, _content_ids, _font_stream_ids, _embedded_ids) do
-    {:other, byte_size(:erlang.term_to_binary(value))}
+      true ->
+        :other
+    end
   end
 
   defp optimization_hints(document, fonts, images, orphan_objects, content_ids) do

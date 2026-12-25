@@ -73,21 +73,26 @@ defmodule PaperForge.PDF.Parser do
   defp inspect_objects(objects, limits) do
     max_stream_size = limits.max_stream_size
     max_total = limits.max_total_decoded_bytes
+    z = :zlib.open()
 
-    {decoded_bytes, linearized, max_id} =
-      Enum.reduce(objects, {0, false, nil}, fn {id, object}, {total, lin?, max_id} ->
-        value = object.value
-        next_total = total + validate_stream(value, max_stream_size)
+    try do
+      {decoded_bytes, linearized, max_id} =
+        Enum.reduce(objects, {0, false, nil}, fn {id, object}, {total, lin?, max_id} ->
+          value = object.value
+          next_total = total + validate_stream(value, max_stream_size, z)
 
-        if next_total > max_total,
-          do: Syntax.fail({:max_total_decoded_bytes_exceeded, max_total})
+          if next_total > max_total,
+            do: Syntax.fail({:max_total_decoded_bytes_exceeded, max_total})
 
-        next_lin? = lin? or linearized_dict?(value)
-        next_max_id = if max_id == nil or id > max_id, do: id, else: max_id
-        {next_total, next_lin?, next_max_id}
-      end)
+          next_lin? = lin? or linearized_dict?(value)
+          next_max_id = if max_id == nil or id > max_id, do: id, else: max_id
+          {next_total, next_lin?, next_max_id}
+        end)
 
-    {decoded_bytes, linearized, max_id || 2}
+      {decoded_bytes, linearized, max_id || 2}
+    after
+      :zlib.close(z)
+    end
   end
 
   defp linearized_dict?(%{} = value) when not is_struct(value),
@@ -140,16 +145,16 @@ defmodule PaperForge.PDF.Parser do
 
   defp header_version(_), do: Syntax.fail(:invalid_pdf_header)
 
-  defp validate_stream(%PaperForge.Stream{} = stream, limit) do
-    case Filters.decode(stream, limit) do
-      {:ok, bytes} -> byte_size(bytes)
+  defp validate_stream(%PaperForge.Stream{} = stream, limit, z) do
+    case Filters.decoded_size(stream, limit, z) do
+      {:ok, size} -> size
       {:error, {:unsupported_stream_filter, _}} -> IO.iodata_length(stream.data)
       {:error, {:unsupported_predictor, _}} -> IO.iodata_length(stream.data)
       {:error, reason} -> Syntax.fail(reason)
     end
   end
 
-  defp validate_stream(_, _), do: 0
+  defp validate_stream(_, _, _), do: 0
 
   defp catalog_and_pages(objects, root) do
     catalog = resolve(objects, root)
