@@ -14,8 +14,9 @@ defmodule PaperForge.Signature.Providers.OTP do
   import Bitwise
 
   alias PaperForge.Document
-  alias PaperForge.PDF.{Graph, IncrementalWriter, Parser}
-  alias PaperForge.Reference
+  alias PaperForge.Object
+  alias PaperForge.PDF.{Decryption, Graph, IncrementalWriter, Parser, Syntax}
+  alias PaperForge.{Reference, Serializer}
 
   @contents_byte_size 8192
   @byte_range_sentinel 9_999_999_999
@@ -118,12 +119,31 @@ defmodule PaperForge.Signature.Providers.OTP do
   def sign(pdf, options) when is_binary(pdf) and is_list(options) do
     with :ok <- validate_requested_capabilities(options),
          {:ok, material} <- load_signing_material(options),
-         {:ok, alg_spec} <- resolve_algorithm(options, material.key_type),
-         {:ok, base_doc} <- Parser.parse(pdf),
-         {:ok, updated_doc} <- append_signature_objects(base_doc, options),
-         {:ok, draft_pdf} <-
-           IncrementalWriter.write(pdf, updated_doc, base_document: base_doc) do
-      finalize_signature(draft_pdf, byte_size(pdf), material, alg_spec)
+         {:ok, alg_spec} <- resolve_algorithm(options, material.key_type) do
+      sign_with_parsed_or_encrypted(pdf, options, material, alg_spec)
+    end
+  end
+
+  defp sign_with_parsed_or_encrypted(pdf, options, material, alg_spec) do
+    password = Keyword.get(options, :password)
+    parse_opts = if is_binary(password), do: [password: password], else: []
+
+    case Parser.parse(pdf, parse_opts) do
+      {:ok, %Document{source_info: %{trailer: %{"Encrypt" => enc}}}} when not is_nil(enc) ->
+        sign_encrypted_pdf(pdf, options, material, alg_spec, password)
+
+      {:ok, base_doc} ->
+        with {:ok, updated_doc} <- append_signature_objects(base_doc, options),
+             {:ok, draft_pdf} <-
+               IncrementalWriter.write(pdf, updated_doc, base_document: base_doc) do
+          finalize_signature(draft_pdf, byte_size(pdf), material, alg_spec)
+        end
+
+      {:error, :password_required} ->
+        sign_encrypted_pdf(pdf, options, material, alg_spec, nil)
+
+      {:error, _} = err ->
+        err
     end
   end
 
@@ -166,11 +186,45 @@ defmodule PaperForge.Signature.Providers.OTP do
       {:pkcs8, cert_opts} when is_list(cert_opts) ->
         load_pkcs8_material(cert_opts)
 
+      {:pkcs12, path, p12_opts} when is_binary(path) and is_list(p12_opts) ->
+        load_pkcs12_material(path, p12_opts)
+
       nil ->
         {:error, :missing_certificate}
 
       other ->
         {:error, {:invalid_certificate_source, other}}
+    end
+  end
+
+  defp load_pkcs12_material(path, p12_opts) do
+    cond do
+      not File.exists?(path) ->
+        {:error, {:bundle_not_found, path}}
+
+      is_nil(System.find_executable("openssl")) ->
+        {:error, :openssl_not_found}
+
+      true ->
+        extract_pkcs12_pem(path, Keyword.get(p12_opts, :password) || "")
+    end
+  end
+
+  defp extract_pkcs12_pem(path, password) do
+    openssl = System.find_executable("openssl")
+    base_args = ["pkcs12", "-in", path, "-nodes", "-passin", "pass:#{password}"]
+
+    case System.cmd(openssl, base_args, stderr_to_stdout: true) do
+      {pem, 0} ->
+        load_pkcs8_material(key_pem: pem, cert_pem: pem)
+
+      {_err, _code} ->
+        legacy_args = ["pkcs12", "-in", path, "-nodes", "-legacy", "-passin", "pass:#{password}"]
+
+        case System.cmd(openssl, legacy_args, stderr_to_stdout: true) do
+          {pem, 0} -> load_pkcs8_material(key_pem: pem, cert_pem: pem)
+          {err_output, _code} -> {:error, {:pkcs12_decode_failed, String.trim(err_output)}}
+        end
     end
   end
 
@@ -415,6 +469,485 @@ defmodule PaperForge.Signature.Providers.OTP do
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, val) when is_binary(val), do: Map.put(map, key, val)
   defp maybe_put(map, _key, _val), do: map
+
+  # --- Encrypted PDF Raw Structural Fallback & Incremental Revision ---
+
+  defp sign_encrypted_pdf(pdf, options, material, alg_spec, password) do
+    with {:ok, raw_info} <- read_raw_structure(pdf),
+         {:ok, changed_objects, size} <-
+           build_encrypted_sig_objects(pdf, raw_info, options, password) do
+      draft_pdf =
+        encode_incremental_revision(
+          pdf,
+          changed_objects,
+          raw_info.prev_xref_offset,
+          raw_info.trailer,
+          size
+        )
+
+      finalize_signature(draft_pdf, byte_size(pdf), material, alg_spec)
+    end
+  end
+
+  defp read_raw_structure(pdf) do
+    with {:ok, prev_xref_offset} <- extract_raw_startxref(pdf),
+         {:ok, {entries, trailer}} <-
+           read_raw_xref_chain(pdf, prev_xref_offset, MapSet.new(), %{}, %{}),
+         %Reference{} = root_ref <- Map.get(trailer, "Root"),
+         {:ok, catalog} when is_map(catalog) <- resolve_raw_object(pdf, entries, root_ref),
+         {:ok, page1_ref, page1_dict} <- walk_raw_first_page(pdf, entries, catalog["Pages"]),
+         {:ok, existing_fields, acro_ref, acro_dict} <-
+           resolve_raw_acro_form(pdf, entries, catalog),
+         {:ok, existing_annots} <- resolve_raw_annots(pdf, entries, page1_dict) do
+      {:ok,
+       %{
+         prev_xref_offset: prev_xref_offset,
+         entries: entries,
+         trailer: trailer,
+         root_ref: root_ref,
+         catalog: catalog,
+         page1_ref: page1_ref,
+         page1_dict: page1_dict,
+         existing_fields: existing_fields,
+         acro_ref: acro_ref,
+         acro_dict: acro_dict,
+         existing_annots: existing_annots
+       }}
+    else
+      nil -> {:error, :missing_root_reference}
+      %{} -> {:error, :invalid_catalog}
+      {:error, _} = err -> err
+      _ -> {:error, :invalid_pdf_structure}
+    end
+  end
+
+  defp extract_raw_startxref(pdf) do
+    case Regex.scan(~r/startxref[\x00\t\n\f\r ]+(\d+)[\x00\t\n\f\r ]+%%EOF/, pdf,
+           capture: :all_but_first
+         ) do
+      [] ->
+        {:error, :missing_startxref}
+
+      matches ->
+        [offset_str] = List.last(matches)
+        {:ok, String.to_integer(offset_str)}
+    end
+  end
+
+  defp read_raw_xref_chain(pdf, offset, seen, entries, trailer) do
+    cond do
+      MapSet.member?(seen, offset) ->
+        {:error, :cyclic_xref_chain}
+
+      MapSet.size(seen) >= 100 ->
+        {:error, {:max_depth_exceeded, 100}}
+
+      offset < 0 or offset >= byte_size(pdf) ->
+        {:error, :invalid_pdf_offset}
+
+      true ->
+        step_raw_xref_chain(pdf, offset, seen, entries, trailer)
+    end
+  end
+
+  defp step_raw_xref_chain(pdf, offset, seen, entries, trailer) do
+    case parse_raw_xref_section(binary_part(pdf, offset, byte_size(pdf) - offset)) do
+      {:ok, current_entries, dict} ->
+        merged_entries = Map.merge(current_entries, entries)
+        merged_trailer = Map.merge(dict, trailer)
+
+        case Map.get(dict, "Prev") do
+          prev when is_integer(prev) ->
+            read_raw_xref_chain(
+              pdf,
+              prev,
+              MapSet.put(seen, offset),
+              merged_entries,
+              merged_trailer
+            )
+
+          _ ->
+            {:ok, {merged_entries, merged_trailer}}
+        end
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp parse_raw_xref_section(<<"xref", rest::binary>>) do
+    {entries, dict} = parse_raw_xref_table(rest, %{})
+    {:ok, entries, dict}
+  catch
+    {:pdf_error, reason} -> {:error, reason}
+  end
+
+  defp parse_raw_xref_section(_), do: {:error, :unsupported_xref_format}
+
+  defp parse_raw_xref_table(source, entries) do
+    case Syntax.skip(source) do
+      <<"trailer", rest::binary>> ->
+        {dict, _} = Syntax.value(rest, 100)
+
+        if is_map(dict) and not is_struct(dict),
+          do: {entries, dict},
+          else: Syntax.fail(:invalid_trailer)
+
+      other ->
+        {first, rest} = Syntax.integer(other)
+        {count, rest} = Syntax.integer(rest)
+        {entries, rest} = parse_raw_xref_entries(rest, first, count, entries)
+        parse_raw_xref_table(rest, entries)
+    end
+  end
+
+  defp parse_raw_xref_entries(rest, _id, 0, entries), do: {entries, rest}
+
+  defp parse_raw_xref_entries(source, id, count, entries) do
+    {offset, rest} = Syntax.integer(source)
+    {gen, rest} = Syntax.integer(rest)
+    {flag, rest} = Syntax.word(rest)
+
+    if flag in ["n", "f"] do
+      entry = {if(flag == "n", do: :direct, else: :free), offset, gen}
+      parse_raw_xref_entries(rest, id + 1, count - 1, Map.put(entries, id, entry))
+    else
+      Syntax.fail(:invalid_xref_entry)
+    end
+  end
+
+  defp resolve_raw_object(pdf, entries, %Reference{object_id: id, generation: gen}) do
+    case Map.get(entries, id) do
+      {:direct, offset, ^gen} when offset >= 0 and offset < byte_size(pdf) ->
+        parse_raw_indirect_object(binary_part(pdf, offset, byte_size(pdf) - offset))
+
+      {:compressed, _, _} ->
+        {:error, :unsupported_compressed_object}
+
+      _ ->
+        {:error, {:broken_reference, id, gen}}
+    end
+  end
+
+  defp parse_raw_indirect_object(source) do
+    {_id, rest} = Syntax.integer(source)
+    {_gen, rest} = Syntax.integer(rest)
+
+    case Syntax.word(rest) do
+      {"obj", obj_rest} ->
+        {value, _} = Syntax.value(obj_rest, 100)
+        {:ok, value}
+
+      _ ->
+        {:error, :invalid_indirect_object}
+    end
+  catch
+    {:pdf_error, reason} -> {:error, reason}
+  end
+
+  defp walk_raw_first_page(pdf, entries, %Reference{} = ref) do
+    case resolve_raw_object(pdf, entries, ref) do
+      {:ok, node} when is_map(node) ->
+        case Map.get(node, "Kids") do
+          [%Reference{} = first_kid | _] -> walk_raw_first_page(pdf, entries, first_kid)
+          _ -> {:ok, ref, node}
+        end
+
+      {:ok, _} ->
+        {:error, :invalid_page_node}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp walk_raw_first_page(_pdf, _entries, _other), do: {:error, :missing_pages_tree}
+
+  defp resolve_raw_acro_form(pdf, entries, catalog) do
+    case Map.get(catalog, "AcroForm") do
+      nil ->
+        {:ok, [], nil, nil}
+
+      %Reference{} = ref ->
+        case resolve_raw_object(pdf, entries, ref) do
+          {:ok, form} when is_map(form) ->
+            {:ok, List.wrap(Map.get(form, "Fields", [])), ref, form}
+
+          {:ok, _} ->
+            {:error, :invalid_acro_form}
+
+          {:error, _} = err ->
+            err
+        end
+
+      form when is_map(form) ->
+        {:ok, List.wrap(Map.get(form, "Fields", [])), nil, form}
+
+      _ ->
+        {:error, :invalid_acro_form}
+    end
+  end
+
+  defp resolve_raw_annots(pdf, entries, page_dict) do
+    case Map.get(page_dict, "Annots") do
+      nil ->
+        {:ok, []}
+
+      annots when is_list(annots) ->
+        {:ok, annots}
+
+      %Reference{} = ref ->
+        case resolve_raw_object(pdf, entries, ref) do
+          {:ok, annots} when is_list(annots) -> {:ok, annots}
+          _ -> {:error, :invalid_page_annots}
+        end
+
+      _ ->
+        {:error, :invalid_page_annots}
+    end
+  end
+
+  defp build_encrypted_sig_objects(pdf, raw_info, options, password) do
+    aes_key = resolve_aes256_key(pdf, raw_info.entries, raw_info.trailer, password)
+
+    next_id =
+      max(Enum.max(Map.keys(raw_info.entries), fn -> 0 end) + 1, raw_info.trailer["Size"] || 1)
+
+    sig_ref = Reference.new(next_id, 0)
+    field_ref = Reference.new(next_id + 1, 0)
+
+    sig_dict = build_encrypted_sig_dict(options, aes_key)
+    field_name = "Signature#{length(raw_info.existing_fields) + 1}"
+    sig_field = build_encrypted_sig_field(field_name, sig_ref, raw_info.page1_ref, aes_key)
+
+    updated_page1 = %Object{
+      id: raw_info.page1_ref.object_id,
+      generation: raw_info.page1_ref.generation,
+      value: Map.put(raw_info.page1_dict, "Annots", raw_info.existing_annots ++ [field_ref])
+    }
+
+    updated_acro_or_catalog = build_updated_acro_or_catalog(raw_info, field_ref)
+
+    changed =
+      [
+        %Object{id: next_id, generation: 0, value: sig_dict},
+        %Object{id: next_id + 1, generation: 0, value: sig_field},
+        updated_page1,
+        updated_acro_or_catalog
+      ]
+      |> Enum.sort_by(& &1.id)
+
+    size = max(next_id + 2, raw_info.trailer["Size"] || 0)
+    {:ok, changed, size}
+  end
+
+  defp resolve_aes256_key(_pdf, _entries, _trailer, nil), do: nil
+
+  defp resolve_aes256_key(pdf, entries, trailer, password) when is_binary(password) do
+    enc_dict =
+      case Map.get(trailer, "Encrypt") do
+        %Reference{} = ref ->
+          case resolve_raw_object(pdf, entries, ref) do
+            {:ok, dict} when is_map(dict) -> dict
+            _ -> nil
+          end
+
+        dict when is_map(dict) ->
+          dict
+
+        _ ->
+          nil
+      end
+
+    if is_map(enc_dict) do
+      authenticate_aes256(enc_dict, trailer, password)
+    else
+      nil
+    end
+  end
+
+  defp authenticate_aes256(enc_dict, trailer, password) do
+    case Decryption.authenticate(enc_dict, trailer, password) do
+      %{cipher: :aes_256_cbc, key: key} -> key
+      _ -> nil
+    end
+  catch
+    {:pdf_error, _} -> nil
+  end
+
+  defp build_encrypted_sig_dict(_options, nil) do
+    %{
+      "Type" => {:name, "Sig"},
+      "Filter" => {:name, "Adobe.PPKLite"},
+      "SubFilter" => {:name, "ETSI.CAdES.detached"},
+      "ByteRange" => [
+        0,
+        @byte_range_sentinel,
+        @byte_range_sentinel,
+        @byte_range_sentinel
+      ],
+      "Contents" => {:hex_string, :binary.copy(<<0>>, @contents_byte_size)}
+    }
+  end
+
+  defp build_encrypted_sig_dict(options, aes_key) do
+    build_encrypted_sig_dict(options, nil)
+    |> maybe_put_encrypted("Reason", Keyword.get(options, :reason), aes_key)
+    |> maybe_put_encrypted("Location", Keyword.get(options, :location), aes_key)
+    |> maybe_put_encrypted("ContactInfo", Keyword.get(options, :contact_info), aes_key)
+    |> maybe_put_encrypted(
+      "M",
+      Keyword.get(options, :m) || Keyword.get(options, :signing_time),
+      aes_key
+    )
+  end
+
+  defp maybe_put_encrypted(map, _key, nil, _aes_key), do: map
+
+  defp maybe_put_encrypted(map, key, val, aes_key) when is_binary(val) do
+    Map.put(map, key, encrypt_aes256_string(val, aes_key))
+  end
+
+  defp maybe_put_encrypted(map, _key, _val, _aes_key), do: map
+
+  defp build_encrypted_sig_field(_name, sig_ref, page_ref, nil) do
+    %{
+      "Type" => {:name, "Annot"},
+      "Subtype" => {:name, "Widget"},
+      "FT" => {:name, "Sig"},
+      "Rect" => [0, 0, 0, 0],
+      "V" => sig_ref,
+      "P" => page_ref
+    }
+  end
+
+  defp build_encrypted_sig_field(name, sig_ref, page_ref, aes_key) do
+    build_encrypted_sig_field(name, sig_ref, page_ref, nil)
+    |> Map.put("T", encrypt_aes256_string(name, aes_key))
+  end
+
+  defp encrypt_aes256_string(value, aes_key) do
+    iv = :crypto.hash(:sha256, "paperforge-sig-iv:" <> value) |> binary_part(0, 16)
+    pad_len = 16 - rem(byte_size(value), 16)
+    padded = value <> :binary.copy(<<pad_len>>, pad_len)
+    encrypted = :crypto.crypto_one_time(:aes_256_cbc, aes_key, iv, padded, true)
+    {:hex_string, iv <> encrypted}
+  end
+
+  defp build_updated_acro_or_catalog(%{acro_ref: nil} = raw_info, field_ref) do
+    existing_form = raw_info.acro_dict || %{}
+
+    updated_form =
+      existing_form
+      |> Map.put("Fields", raw_info.existing_fields ++ [field_ref])
+      |> Map.put("SigFlags", 3)
+
+    %Object{
+      id: raw_info.root_ref.object_id,
+      generation: raw_info.root_ref.generation,
+      value: Map.put(raw_info.catalog, "AcroForm", updated_form)
+    }
+  end
+
+  defp build_updated_acro_or_catalog(raw_info, field_ref) do
+    updated_form =
+      raw_info.acro_dict
+      |> Map.put("Fields", raw_info.existing_fields ++ [field_ref])
+      |> Map.put("SigFlags", 3)
+
+    %Object{
+      id: raw_info.acro_ref.object_id,
+      generation: raw_info.acro_ref.generation,
+      value: updated_form
+    }
+  end
+
+  defp encode_incremental_revision(base_pdf, objects, prev_xref_offset, orig_trailer, size) do
+    prefix =
+      if byte_size(base_pdf) > 0 and :binary.last(base_pdf) == ?\n do
+        base_pdf
+      else
+        [base_pdf, "\n"]
+      end
+
+    initial_offset = IO.iodata_length(prefix)
+
+    {encoded_objects, offsets, xref_offset} =
+      Enum.reduce(objects, {[], %{}, initial_offset}, fn object, {acc, off_map, cur_off} ->
+        encoded = [
+          Integer.to_string(object.id),
+          " ",
+          Integer.to_string(object.generation),
+          " obj\n",
+          Serializer.encode(object.value),
+          "\nendobj\n"
+        ]
+
+        len = IO.iodata_length(encoded)
+
+        {[encoded | acc], Map.put(off_map, object.id, {cur_off, object.generation}),
+         cur_off + len}
+      end)
+
+    xref_sections = encode_raw_xref_sections(offsets)
+    trailer_dict = build_encrypted_trailer(orig_trailer, prev_xref_offset, size)
+
+    trailer = [
+      "trailer\n",
+      Serializer.encode(trailer_dict),
+      "\n",
+      "startxref\n",
+      Integer.to_string(xref_offset),
+      "\n",
+      "%%EOF\n"
+    ]
+
+    IO.iodata_to_binary([prefix, Enum.reverse(encoded_objects), xref_sections, trailer])
+  end
+
+  defp encode_raw_xref_sections(offsets) do
+    sections =
+      offsets
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.with_index()
+      |> Enum.chunk_by(fn {id, index} -> id - index end)
+      |> Enum.map(fn [{first, _} | _] = group ->
+        entries =
+          Enum.map(group, fn {id, _idx} ->
+            {offset, gen} = Map.fetch!(offsets, id)
+
+            [
+              offset |> Integer.to_string() |> String.pad_leading(10, "0"),
+              " ",
+              gen |> Integer.to_string() |> String.pad_leading(5, "0"),
+              " n \n"
+            ]
+          end)
+
+        [Integer.to_string(first), " ", Integer.to_string(length(group)), "\n", entries]
+      end)
+
+    ["xref\n", sections]
+  end
+
+  defp build_encrypted_trailer(orig_trailer, prev_xref_offset, size) do
+    %{
+      "Prev" => prev_xref_offset,
+      "Root" => orig_trailer["Root"],
+      "Size" => size
+    }
+    |> maybe_copy_trailer_key(orig_trailer, "Info")
+    |> maybe_copy_trailer_key(orig_trailer, "Encrypt")
+    |> maybe_copy_trailer_key(orig_trailer, "ID")
+  end
+
+  defp maybe_copy_trailer_key(dict, orig_trailer, key) do
+    case Map.get(orig_trailer, key) do
+      nil -> dict
+      val -> Map.put(dict, key, val)
+    end
+  end
 
   # --- ByteRange & CMS Finalization ---
 

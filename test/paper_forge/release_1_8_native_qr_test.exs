@@ -93,17 +93,63 @@ defmodule PaperForge.Release18NativeQRTest do
     assert m1 == m2
   end
 
-  test "validates inputs and v10 capacity limits" do
+  test "validates inputs and v40 capacity limits" do
     assert_raise ArgumentError, fn -> Native.to_matrix!("") end
     assert_raise ArgumentError, fn -> Native.to_matrix!("abc", level: :invalid) end
     assert_raise ArgumentError, fn -> Native.to_matrix!("abc", quiet_zone: 3) end
     assert_raise ArgumentError, fn -> Native.to_matrix!("abc", quiet_zone: 33) end
 
-    for {limit, level} <- [{271, :l}, {213, :m}, {151, :q}, {119, :h}] do
+    for {limit, level} <- [{2953, :l}, {2331, :m}, {1663, :q}, {1273, :h}] do
       assert match?([_ | _], Native.to_matrix!(String.duplicate("x", limit), level: level))
 
       assert_raise ArgumentError, fn ->
         Native.to_matrix!(String.duplicate("x", limit + 1), level: level)
+      end
+    end
+  end
+
+  test "encodes Version 15, Version 25, and Version 40 payloads with valid patterns" do
+    cases = [
+      {15, String.duplicate("a", 500), :l, 4, [6, 26, 48, 70]},
+      {25, String.duplicate("b", 1200), :l, 4, [6, 32, 58, 84, 110]},
+      {40, String.duplicate("c", 2900), :l, 4, [6, 30, 58, 86, 114, 142, 170]}
+    ]
+
+    for {expected_version, payload, level, quiet, align_coords} <- cases do
+      matrix = Native.to_matrix!(payload, level: level, quiet_zone: quiet)
+      qr_size = 17 + 4 * expected_version
+      expected_dim = qr_size + 2 * quiet
+      assert length(matrix) == expected_dim
+      assert Enum.all?(matrix, &(length(&1) == expected_dim))
+      assert_quiet_zone_zero(matrix, quiet)
+
+      case Code.ensure_loaded(Elixir.Qiroex) do
+        {:module, mod} ->
+          qiroex_matrix = mod.to_matrix!(payload, level: level, quiet_zone: quiet)
+          assert length(qiroex_matrix) == expected_dim
+
+        {:error, _} ->
+          :ok
+      end
+
+      inner = strip_quiet_zone(matrix, quiet)
+      assert_finder_at(inner, 0, 0)
+      assert_finder_at(inner, 0, qr_size - 7)
+      assert_finder_at(inner, qr_size - 7, 0)
+
+      for i <- 8..(qr_size - 9) do
+        expected_bit = if rem(i, 2) == 0, do: 1, else: 0
+        assert at(inner, 6, i) == expected_bit
+        assert at(inner, i, 6) == expected_bit
+      end
+
+      assert at(inner, 4 * expected_version + 9, 8) == 1
+
+      for r <- align_coords,
+          c <- align_coords,
+          not ((r <= 8 and c <= 8) or (r <= 8 and c >= qr_size - 9) or
+                 (r >= qr_size - 9 and c <= 8)) do
+        assert_alignment_at(inner, r, c)
       end
     end
   end
@@ -149,6 +195,13 @@ defmodule PaperForge.Release18NativeQRTest do
         end
 
       assert at(inner, r0 + dr, c0 + dc) == expected
+    end
+  end
+
+  defp assert_alignment_at(inner, cr, cc) do
+    for dr <- -2..2, dc <- -2..2 do
+      expected = if max(abs(dr), abs(dc)) == 1, do: 0, else: 1
+      assert at(inner, cr + dr, cc + dc) == expected
     end
   end
 

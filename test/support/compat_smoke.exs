@@ -205,7 +205,7 @@ enc_pdf =
 {:ok, reopened} = PaperForge.Interoperability.parse_pdf(enc_pdf, password: "secret")
 true = PaperForge.analyze!(reopened).page_count == audit.page_count
 
-# 8. Pure-OTP PAdES Signing + Cryptographic Verification + X.509 Trust Store
+# 8. Pure-OTP PAdES Signing (unencrypted + encrypted PDFs) + Cryptographic Verification + X.509 Trust Store
 {:ok, signed_pdf} =
   Signature.sign(pdf,
     certificate: {:pkcs8, key_path: key_path, cert_path: cert_path},
@@ -219,6 +219,21 @@ true = sig_res.digest_valid?
 true = sig_res.signature_valid?
 true = sig_res.covers_whole_document?
 :trusted = sig_res.trust_status
+
+{:ok, signed_enc_pdf} =
+  Signature.sign(enc_pdf,
+    certificate: {:pkcs8, key_path: key_path, cert_path: cert_path},
+    alg: :RS256
+  )
+
+{:ok, [enc_sig]} = PaperForge.verify_signatures(signed_enc_pdf, password: "secret")
+true = enc_sig.valid?
+
+# 8b. Native QR Version 40 (full ISO/IEC 18004 capacity)
+v40_matrix =
+  PaperForge.QRCode.Native.to_matrix!(String.duplicate("A", 2900), level: :l, quiet_zone: 4)
+
+185 = length(v40_matrix)
 
 # 9. Factur-X & PDF/UA-1
 fx_doc =

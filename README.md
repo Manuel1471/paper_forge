@@ -63,7 +63,7 @@ def deps do
 end
 ```
 
-*QR codes (`PaperForge.QRCode.Native`) and PAdES PKCS#8 signing/verification (`PaperForge.Signature.Providers.OTP`) work out of the box in pure Elixir/OTP on Elixir `1.15+`. Optionally add `{:qiroex, "~> 1.0"}` (Elixir `1.18+`) or `{:sign_core, "~> 0.1.4"}` + `{:soft_signer, "~> 0.1.0"}` (Elixir `1.19+`) for PKCS#12/PFX or SignCore workflows.*
+*Full ISO/IEC 18004 QR codes (`PaperForge.QRCode.Native`, versions 1–40) and PAdES signing/verification (`PaperForge.Signature.Providers.OTP`, PKCS#8, PKCS#12, encrypted PDFs, X.509 `trust_store:`) work out of the box on Elixir `1.15+`. Optionally add `{:qiroex, "~> 1.0"}` (Elixir `1.18+`) or `{:sign_core, "~> 0.1.4"}` + `{:soft_signer, "~> 0.1.0"}` (Elixir `1.19+`) for external SignCore/HSM workflows.*
 
 ---
 
