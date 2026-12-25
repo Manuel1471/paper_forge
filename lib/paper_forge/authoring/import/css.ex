@@ -43,6 +43,14 @@ defmodule PaperForge.Import.CSS do
 
   @inheritable ~w(color font-family font-size font-weight font-style text-align line-height)
 
+  @box_styling_keys ~w(
+    background background-color border border-top border-right border-bottom border-left
+    border-color border-width border-radius box-shadow opacity
+    padding padding-top padding-right padding-bottom padding-left
+    height min-height
+    break-inside page-break-inside
+  )
+
   @page_margin_boxes %{
     "@top-left" => :top_left,
     "@top-center" => :top_center,
@@ -209,22 +217,262 @@ defmodule PaperForge.Import.CSS do
     |> put_font_faces(Enum.reverse(font_faces))
   end
 
-  @spec styles_for(map(), list(), map()) :: map()
-  def styles_for(node, rules, inherited \\ %{}) do
-    base_vars = Map.merge(root_variables(rules), custom_properties(inherited))
+  @doc false
+  @spec index_rules(list()) :: map()
+  def index_rules(rules) when is_list(rules) do
+    initial = %{
+      root_vars: %{},
+      has_non_root_vars?: false,
+      by_id: %{},
+      by_class: %{},
+      by_tag: %{},
+      universal: [],
+      before_rules: [],
+      after_rules: []
+    }
+
+    acc =
+      rules
+      |> Enum.with_index()
+      |> Enum.reduce(initial, &index_single_rule/2)
+
+    has_root_vars? = map_size(acc.root_vars) > 0
+    preresolve? = has_root_vars? and not acc.has_non_root_vars?
+
+    %{
+      __css_index__: true,
+      root_vars: acc.root_vars,
+      has_vars?: acc.has_non_root_vars? or has_root_vars?,
+      has_non_root_vars?: acc.has_non_root_vars?,
+      preresolved?: preresolve?,
+      by_id: finalize_bucket_map(acc.by_id, preresolve?, acc.root_vars),
+      by_class: finalize_bucket_map(acc.by_class, preresolve?, acc.root_vars),
+      by_tag: finalize_bucket_map(acc.by_tag, preresolve?, acc.root_vars),
+      universal: finalize_bucket_list(acc.universal, preresolve?, acc.root_vars),
+      before_rules: finalize_bucket_list(acc.before_rules, preresolve?, acc.root_vars),
+      after_rules: finalize_bucket_list(acc.after_rules, preresolve?, acc.root_vars),
+      rules: rules
+    }
+  end
+
+  defp index_single_rule(
+         {%{kind: :rule, raw: ":root", normal: normal, important: important}, _idx},
+         acc
+       ) do
+    root_vars =
+      acc.root_vars
+      |> merge_custom_props(normal)
+      |> merge_custom_props(important)
+
+    %{acc | root_vars: root_vars}
+  end
+
+  defp index_single_rule(
+         {%{kind: :rule, ast: {:selector, subject, _chain, pseudo}} = rule, idx},
+         acc
+       ) do
+    has_non_root_vars? =
+      acc.has_non_root_vars? or has_custom_properties?(rule.normal) or
+        has_custom_properties?(rule.important)
+
+    acc = %{acc | has_non_root_vars?: has_non_root_vars?}
+
+    case pseudo do
+      :before -> %{acc | before_rules: [{rule, idx} | acc.before_rules]}
+      :after -> %{acc | after_rules: [{rule, idx} | acc.after_rules]}
+      nil -> bucket_selector_rule(acc, subject, {rule, idx})
+    end
+  end
+
+  defp index_single_rule({{selector, decls} = rule, idx}, acc) when is_binary(selector) do
+    trimmed = String.trim(selector)
+
+    if trimmed == ":root" do
+      %{acc | root_vars: merge_custom_props(acc.root_vars, decls)}
+    else
+      index_legacy_selector(trimmed, decls, rule, idx, acc)
+    end
+  end
+
+  defp index_single_rule(_entry, acc), do: acc
+
+  defp index_legacy_selector(trimmed, decls, rule, idx, acc) do
+    case parse_selector(trimmed) do
+      {:selector, subject, _chain, nil} ->
+        has_non_root_vars? = acc.has_non_root_vars? or has_custom_properties?(decls)
+
+        bucket_selector_rule(
+          %{acc | has_non_root_vars?: has_non_root_vars?},
+          subject,
+          {rule, idx}
+        )
+
+      _ ->
+        acc
+    end
+  end
+
+  defp bucket_selector_rule(acc, %{ids: [id | _]}, entry) do
+    %{acc | by_id: Map.update(acc.by_id, id, [entry], &[entry | &1])}
+  end
+
+  defp bucket_selector_rule(acc, %{classes: [cls | _]}, entry) do
+    %{acc | by_class: Map.update(acc.by_class, cls, [entry], &[entry | &1])}
+  end
+
+  defp bucket_selector_rule(acc, %{tag: tag}, entry) when is_binary(tag) do
+    %{acc | by_tag: Map.update(acc.by_tag, tag, [entry], &[entry | &1])}
+  end
+
+  defp bucket_selector_rule(acc, _subject, entry) do
+    %{acc | universal: [entry | acc.universal]}
+  end
+
+  defp finalize_bucket_map(map, _preresolve?, _vars) when map_size(map) == 0, do: map
+
+  defp finalize_bucket_map(map, preresolve?, vars) do
+    Map.new(map, fn {k, list} -> {k, finalize_bucket_list(list, preresolve?, vars)} end)
+  end
+
+  defp finalize_bucket_list([], _preresolve?, _vars), do: []
+  defp finalize_bucket_list(list, false, _vars), do: Enum.reverse(list)
+
+  defp finalize_bucket_list(list, true, vars) do
+    list
+    |> Enum.reverse()
+    |> Enum.map(&attach_preresolved_rule(&1, vars))
+  end
+
+  defp attach_preresolved_rule(
+         {%{kind: :rule, normal: normal, important: important} = rule, idx},
+         vars
+       ) do
+    updated =
+      rule
+      |> Map.put(:resolved_normal, resolve_style_vars(normal, vars))
+      |> Map.put(:resolved_important, resolve_style_vars(important, vars))
+
+    {updated, idx}
+  end
+
+  defp attach_preresolved_rule(entry, _vars), do: entry
+
+  @spec styles_for(map(), list() | map(), map()) :: map()
+  def styles_for(node, rules_or_index, inherited \\ %{})
+
+  def styles_for(node, %{__css_index__: true} = index, inherited) do
+    {inline_normal, inline_important} = parse_inline_layered(node)
+
+    if index.preresolved? and not has_custom_properties?(inherited) and
+         not has_custom_properties?(inline_normal) and
+         not has_custom_properties?(inline_important) do
+      styles_for_preresolved(node, index, inherited, inline_normal, inline_important)
+    else
+      {matched_normal, matched_important} = collect_matched_styles_indexed(node, index, false)
+
+      merge_resolved_styles(
+        index.root_vars,
+        index.has_vars?,
+        inherited,
+        matched_normal,
+        matched_important,
+        inline_normal,
+        inline_important
+      )
+    end
+  end
+
+  def styles_for(node, rules, inherited) when is_list(rules) do
+    root_vars = root_variables(rules)
     {matched_normal, matched_important} = collect_matched_styles(node, rules, nil)
     {inline_normal, inline_important} = parse_inline_layered(node)
-    inherited_props = Map.take(inherited, @inheritable)
+
+    merge_resolved_styles(
+      root_vars,
+      true,
+      inherited,
+      matched_normal,
+      matched_important,
+      inline_normal,
+      inline_important
+    )
+  end
+
+  defp styles_for_preresolved(node, index, inherited, inline_normal, inline_important) do
+    {matched_normal, matched_important} = collect_matched_styles_indexed(node, index, true)
+    inherited_props = take_inheritable(inherited)
+    res_inline_normal = resolve_inline_if_needed(inline_normal, index.root_vars)
+    res_inline_important = resolve_inline_if_needed(inline_important, index.root_vars)
+
+    inherited_props
+    |> fast_merge(matched_normal)
+    |> fast_merge(res_inline_normal)
+    |> fast_merge(matched_important)
+    |> fast_merge(res_inline_important)
+  end
+
+  defp resolve_inline_if_needed(map, _vars) when map_size(map) == 0, do: map
+  defp resolve_inline_if_needed(map, vars), do: resolve_style_vars(map, vars)
+
+  defp merge_resolved_styles(
+         root_vars,
+         rules_have_vars?,
+         inherited,
+         matched_normal,
+         matched_important,
+         inline_normal,
+         inline_important
+       ) do
+    base_vars = fast_merge(root_vars, custom_properties(inherited))
+    inherited_props = take_inheritable(inherited)
 
     merged =
       base_vars
-      |> Map.merge(inherited_props)
-      |> Map.merge(matched_normal)
-      |> Map.merge(inline_normal)
-      |> Map.merge(matched_important)
-      |> Map.merge(inline_important)
+      |> fast_merge(inherited_props)
+      |> fast_merge(matched_normal)
+      |> fast_merge(inline_normal)
+      |> fast_merge(matched_important)
+      |> fast_merge(inline_important)
 
-    resolve_style_vars(merged, custom_properties(merged))
+    vars =
+      collect_layer_vars(
+        base_vars,
+        rules_have_vars?,
+        matched_normal,
+        inline_normal,
+        matched_important,
+        inline_important
+      )
+
+    resolve_style_vars(merged, vars)
+  end
+
+  defp collect_layer_vars(
+         base_vars,
+         true,
+         matched_normal,
+         inline_normal,
+         matched_important,
+         inline_important
+       ) do
+    base_vars
+    |> merge_custom_props(matched_normal)
+    |> merge_custom_props(inline_normal)
+    |> merge_custom_props(matched_important)
+    |> merge_custom_props(inline_important)
+  end
+
+  defp collect_layer_vars(
+         base_vars,
+         false,
+         _matched_normal,
+         inline_normal,
+         _matched_important,
+         inline_important
+       ) do
+    base_vars
+    |> merge_custom_props(inline_normal)
+    |> merge_custom_props(inline_important)
   end
 
   @doc """
@@ -233,40 +481,72 @@ defmodule PaperForge.Import.CSS do
   Returns the resolved styles map (with quotes stripped from `"content"`)
   when at least one matching pseudo-element rule exists, or `nil` otherwise.
   """
-  @spec pseudo_styles_for(map(), :before | :after, list(), map()) :: map() | nil
-  def pseudo_styles_for(node, pseudo, rules, inherited \\ %{})
-      when pseudo in [:before, :after] do
-    matching = matching_rules(node, rules, pseudo)
+  @spec pseudo_styles_for(map(), :before | :after, list() | map(), map()) :: map() | nil
+  def pseudo_styles_for(node, pseudo, rules_or_index, inherited \\ %{})
 
-    if matching == [] do
+  def pseudo_styles_for(node, pseudo, %{__css_index__: true} = index, inherited)
+      when pseudo in [:before, :after] do
+    bucket = if pseudo == :before, do: index.before_rules, else: index.after_rules
+
+    if bucket == [] do
       nil
     else
-      base_vars = Map.merge(root_variables(rules), custom_properties(inherited))
-      {matched_normal, matched_important} = merge_matched_layers(matching)
-      inherited_props = Map.take(inherited, @inheritable)
+      matching =
+        []
+        |> collect_matching_bucket(bucket, node, pseudo)
+        |> sort_matched_rules()
 
-      merged =
-        base_vars
-        |> Map.merge(inherited_props)
-        |> Map.merge(matched_normal)
-        |> Map.merge(matched_important)
-
-      resolved = resolve_style_vars(merged, custom_properties(merged))
-      normalize_pseudo_content(resolved)
+      finalize_pseudo_styles(matching, index.root_vars, inherited)
     end
   end
+
+  def pseudo_styles_for(node, pseudo, rules, inherited)
+      when pseudo in [:before, :after] and is_list(rules) do
+    matching = matching_rules(node, rules, pseudo)
+    finalize_pseudo_styles(matching, root_variables(rules), inherited)
+  end
+
+  defp finalize_pseudo_styles([], _root_vars, _inherited), do: nil
+
+  defp finalize_pseudo_styles(matching, root_vars, inherited) do
+    base_vars = fast_merge(root_vars, custom_properties(inherited))
+    {matched_normal, matched_important} = merge_matched_layers(matching)
+    inherited_props = take_inheritable(inherited)
+
+    merged =
+      base_vars
+      |> fast_merge(inherited_props)
+      |> fast_merge(matched_normal)
+      |> fast_merge(matched_important)
+
+    vars =
+      base_vars
+      |> merge_custom_props(matched_normal)
+      |> merge_custom_props(matched_important)
+
+    merged
+    |> resolve_style_vars(vars)
+    |> normalize_pseudo_content()
+  end
+
+  defp fast_merge(a, b) when map_size(a) == 0, do: b
+  defp fast_merge(a, b) when map_size(b) == 0, do: a
+  defp fast_merge(a, b), do: Map.merge(a, b)
+
+  defp take_inheritable(inherited) when map_size(inherited) == 0, do: %{}
+  defp take_inheritable(inherited), do: Map.take(inherited, @inheritable)
 
   @spec to_options(map()) :: keyword()
   def to_options(styles) do
     bg_value = styles["background-color"] || styles["background"]
-    {margin_top, _mr, margin_bottom, _ml} = parse_margin_sides(styles)
+    {margin_top, margin_bottom} = parse_vertical_margins(styles)
     border = parse_border_shorthand(styles["border"])
     font_size = parse_length(styles["font-size"])
 
     []
     |> put_color(:color, styles["color"])
     |> put_color(:fill_color, bg_value)
-    |> put_length(:size, styles["font-size"])
+    |> maybe_put(:size, font_size)
     |> maybe_put(:space_before, margin_top)
     |> maybe_put(:space_after, margin_bottom)
     |> put_width(styles["width"])
@@ -296,7 +576,7 @@ defmodule PaperForge.Import.CSS do
   @doc "Converts resolved CSS styles into `PaperForge.Flow.box/2` container options."
   @spec to_box_options(map()) :: keyword()
   def to_box_options(styles) do
-    {margin_top, _mr, margin_bottom, _ml} = parse_margin_sides(styles)
+    {margin_top, margin_bottom} = parse_vertical_margins(styles)
     {gap, row_gap} = parse_gaps(styles)
     border = parse_border_shorthand(styles["border"])
     font_size = parse_length(styles["font-size"])
@@ -318,7 +598,7 @@ defmodule PaperForge.Import.CSS do
     |> put_length(:min_height, styles["min-height"])
     |> put_color(:color, styles["color"])
     |> put_font(styles["font-family"])
-    |> put_length(:size, styles["font-size"])
+    |> maybe_put(:size, font_size)
     |> put_line_height(styles["line-height"], font_size)
     |> put_boolean(:keep_together, styles["break-inside"] || styles["page-break-inside"], "avoid")
     |> maybe_put(:gap, gap)
@@ -356,16 +636,7 @@ defmodule PaperForge.Import.CSS do
   @doc "Returns `true` when styles contain visual box properties."
   @spec has_box_styling?(map()) :: boolean()
   def has_box_styling?(styles) do
-    Enum.any?(
-      ~w(
-        background background-color border border-top border-right border-bottom border-left
-        border-color border-width border-radius box-shadow opacity
-        padding padding-top padding-right padding-bottom padding-left
-        height min-height
-        break-inside page-break-inside
-      ),
-      &Map.has_key?(styles, &1)
-    )
+    Enum.any?(@box_styling_keys, &Map.has_key?(styles, &1))
   end
 
   @doc """
@@ -374,6 +645,17 @@ defmodule PaperForge.Import.CSS do
   """
   @spec parse_color(binary() | nil) :: Color.t() | nil
   def parse_color(nil), do: nil
+
+  def parse_color(<<"#", hex::binary-size(6)>>) do
+    case Integer.parse(hex, 16) do
+      {value, ""} -> Color.rgb255(value >>> 16, value >>> 8 &&& 255, value &&& 255)
+      _ -> nil
+    end
+  end
+
+  def parse_color(<<"#", r, g, b>>) do
+    parse_color(<<"#", r, r, g, g, b, b>>)
+  end
 
   def parse_color(value) when is_binary(value) do
     trimmed = value |> String.trim() |> String.downcase()
@@ -387,10 +669,32 @@ defmodule PaperForge.Import.CSS do
   @spec parse_length(binary() | nil, number()) :: float() | nil
   def parse_length(value, base_font_size \\ 10.0)
   def parse_length(nil, _base_font_size), do: nil
+  def parse_length("0", _base_font_size), do: 0.0
+  def parse_length("0px", _base_font_size), do: 0.0
+  def parse_length("0pt", _base_font_size), do: 0.0
+  def parse_length("auto", _base_font_size), do: nil
+  def parse_length("none", _base_font_size), do: nil
 
   def parse_length(value, base_font_size) when is_binary(value) do
-    trimmed = value |> String.trim() |> String.downcase()
-    parse_length_value(trimmed, base_font_size)
+    case Float.parse(value) do
+      {num, unit} -> scale_length_unit(num, unit, base_font_size, value)
+      :error -> parse_length_fallback(value, base_font_size)
+    end
+  end
+
+  defp scale_length_unit(num, "px", _base, _raw), do: num * 1.0
+  defp scale_length_unit(num, "pt", _base, _raw), do: num * 1.0
+  defp scale_length_unit(num, "", _base, _raw), do: num * 1.0
+  defp scale_length_unit(num, "rem", _base, _raw), do: num * 10.0
+  defp scale_length_unit(num, "em", base, _raw), do: num * base * 1.0
+  defp scale_length_unit(num, "in", _base, _raw), do: num * 72.0
+  defp scale_length_unit(num, "cm", _base, _raw), do: num * 28.3464567
+  defp scale_length_unit(num, "mm", _base, _raw), do: num * 2.83464567
+  defp scale_length_unit(_num, "%", _base, _raw), do: nil
+  defp scale_length_unit(_num, _unit, base, raw), do: parse_length_fallback(raw, base)
+
+  defp parse_length_fallback(value, base_font_size) do
+    value |> String.trim() |> String.downcase() |> parse_length_value(base_font_size)
   end
 
   @doc "Parses a CSS border shorthand such as `1px solid #e2e8f0`."
@@ -410,8 +714,16 @@ defmodule PaperForge.Import.CSS do
   end
 
   @doc false
-  @spec selector_styles(list(), [binary()]) :: map()
-  def selector_styles(rules, selectors) do
+  @spec selector_styles(list() | map(), [binary()]) :: map()
+  def selector_styles(%{__css_index__: true, rules: rules, root_vars: vars}, selectors) do
+    rules
+    |> Enum.reduce(%{}, fn rule, styles ->
+      merge_matching_raw_selector(rule, selectors, styles)
+    end)
+    |> resolve_style_vars(vars)
+  end
+
+  def selector_styles(rules, selectors) when is_list(rules) do
     vars = root_variables(rules)
 
     rules
@@ -811,18 +1123,15 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp parse_inline_layered(node) do
-    inline = node |> Map.get(:attrs, %{}) |> Map.get("style", "")
-
-    if inline == "" do
-      {%{}, %{}}
-    else
-      case parse_declarations_layered(inline, false) do
-        {:ok, layers} -> layers
-        _ -> {%{}, %{}}
-      end
+  defp parse_inline_layered(%{attrs: %{"style" => inline}})
+       when is_binary(inline) and inline != "" do
+    case parse_declarations_layered(inline, false) do
+      {:ok, layers} -> layers
+      _ -> {%{}, %{}}
     end
   end
+
+  defp parse_inline_layered(_node), do: {%{}, %{}}
 
   defp split_top_level_semicolons(source) do
     source
@@ -870,17 +1179,56 @@ defmodule PaperForge.Import.CSS do
 
   # -- Custom properties & var() resolution --
 
+  defp custom_properties(map) when map_size(map) == 0, do: %{}
+
   defp custom_properties(map) do
-    Map.filter(map, fn {k, _v} -> String.starts_with?(k, "--") end)
+    :maps.fold(
+      fn
+        "--" <> _ = k, v, acc -> Map.put(acc, k, v)
+        _k, _v, acc -> acc
+      end,
+      %{},
+      map
+    )
+  end
+
+  defp merge_custom_props(acc, map) when map_size(map) == 0, do: acc
+
+  defp merge_custom_props(acc, map) do
+    :maps.fold(
+      fn
+        "--" <> _ = k, v, current -> Map.put(current, k, v)
+        _k, _v, current -> current
+      end,
+      acc,
+      map
+    )
+  end
+
+  defp has_custom_properties?(map) when map_size(map) == 0, do: false
+
+  defp has_custom_properties?(map) do
+    Enum.any?(map, fn {k, _v} -> String.starts_with?(k, "--") end)
   end
 
   defp resolve_style_vars(styles, vars) when map_size(vars) == 0, do: styles
 
   defp resolve_style_vars(styles, vars) do
-    Map.new(styles, fn
-      {"--" <> _ = k, v} -> {k, v}
-      {k, v} -> {k, resolve_var_calls(v, vars, 0)}
-    end)
+    :maps.fold(
+      fn
+        "--" <> _, _v, acc ->
+          acc
+
+        k, v, acc ->
+          if :binary.match(v, "var(") == :nomatch do
+            acc
+          else
+            Map.put(acc, k, resolve_var_calls(v, vars, 0))
+          end
+      end,
+      styles,
+      styles
+    )
   end
 
   defp resolve_var_calls(value, _vars, depth) when depth >= 8, do: value
@@ -1334,6 +1682,43 @@ defmodule PaperForge.Import.CSS do
 
   # -- Selector matching --
 
+  defp collect_matched_styles_indexed(node, index, preresolved?) do
+    attrs = Map.get(node, :attrs, %{})
+    classes = node_classes(node, attrs)
+    tag = Map.get(node, :tag)
+    id = Map.get(attrs, "id")
+
+    []
+    |> collect_matching_bucket(index.universal, node, nil)
+    |> collect_matching_bucket(Map.get(index.by_tag, tag), node, nil)
+    |> collect_matching_class_buckets(classes, index.by_class, node)
+    |> collect_matching_bucket(if(id, do: Map.get(index.by_id, id)), node, nil)
+    |> sort_matched_rules()
+    |> merge_matched_layers(preresolved?)
+  end
+
+  defp collect_matching_bucket(acc, nil, _node, _pseudo), do: acc
+  defp collect_matching_bucket(acc, [], _node, _pseudo), do: acc
+
+  defp collect_matching_bucket(acc, [{rule, _idx} = entry | rest], node, pseudo) do
+    next_acc = if rule_matches?(rule, node, pseudo), do: [entry | acc], else: acc
+    collect_matching_bucket(next_acc, rest, node, pseudo)
+  end
+
+  defp collect_matching_class_buckets(acc, [], _by_class, _node), do: acc
+
+  defp collect_matching_class_buckets(acc, [cls | rest], by_class, node) do
+    next_acc = collect_matching_bucket(acc, Map.get(by_class, cls), node, nil)
+    collect_matching_class_buckets(next_acc, rest, by_class, node)
+  end
+
+  defp sort_matched_rules([]), do: []
+  defp sort_matched_rules([_single] = matched), do: matched
+
+  defp sort_matched_rules(matched) do
+    Enum.sort_by(matched, fn {rule, idx} -> {rule_specificity(rule), idx} end)
+  end
+
   defp collect_matched_styles(node, rules, pseudo) do
     node
     |> matching_rules(rules, pseudo)
@@ -1344,17 +1729,47 @@ defmodule PaperForge.Import.CSS do
     rules
     |> Enum.with_index()
     |> Enum.filter(fn {rule, _idx} -> rule_matches?(rule, node, target_pseudo) end)
-    |> Enum.sort_by(fn {rule, idx} -> {rule_specificity(rule), idx} end)
+    |> sort_matched_rules()
   end
 
-  defp merge_matched_layers(matched) do
+  defp merge_matched_layers(matched, preresolved? \\ false)
+  defp merge_matched_layers([], _preresolved?), do: {%{}, %{}}
+
+  defp merge_matched_layers(
+         [{%{kind: :rule, resolved_normal: normal, resolved_important: important}, _idx}],
+         true
+       ),
+       do: {normal, important}
+
+  defp merge_matched_layers(
+         [{%{kind: :rule, normal: normal, important: important}, _idx}],
+         _preresolved?
+       ),
+       do: {normal, important}
+
+  defp merge_matched_layers(matched, true) do
+    Enum.reduce(matched, {%{}, %{}}, fn {rule, _idx}, {norm_acc, imp_acc} ->
+      case rule do
+        %{kind: :rule, resolved_normal: normal, resolved_important: important} ->
+          {fast_merge(norm_acc, normal), fast_merge(imp_acc, important)}
+
+        %{kind: :rule, normal: normal, important: important} ->
+          {fast_merge(norm_acc, normal), fast_merge(imp_acc, important)}
+
+        {_selector, decls} ->
+          {fast_merge(norm_acc, decls), imp_acc}
+      end
+    end)
+  end
+
+  defp merge_matched_layers(matched, false) do
     Enum.reduce(matched, {%{}, %{}}, fn {rule, _idx}, {norm_acc, imp_acc} ->
       case rule do
         %{kind: :rule, normal: normal, important: important} ->
-          {Map.merge(norm_acc, normal), Map.merge(imp_acc, important)}
+          {fast_merge(norm_acc, normal), fast_merge(imp_acc, important)}
 
         {_selector, decls} ->
-          {Map.merge(norm_acc, decls), imp_acc}
+          {fast_merge(norm_acc, decls), imp_acc}
       end
     end)
   end
@@ -1394,7 +1809,7 @@ defmodule PaperForge.Import.CSS do
 
     tag_matches?(node, compound.tag) and
       ids_match?(attrs, compound.ids) and
-      classes_match?(attrs, compound.classes) and
+      classes_match?(node, attrs, compound.classes) and
       attrs_match?(attrs, compound.attrs) and
       pseudos_match?(node, compound.pseudos)
   end
@@ -1409,11 +1824,36 @@ defmodule PaperForge.Import.CSS do
     Enum.all?(ids, &(&1 == node_id))
   end
 
-  defp classes_match?(_attrs, []), do: true
+  defp classes_match?(_node, _attrs, []), do: true
 
-  defp classes_match?(attrs, classes) do
-    node_classes = String.split(Map.get(attrs, "class", ""), ~r/\s+/, trim: true)
+  defp classes_match?(node, attrs, classes) do
+    node_classes = node_classes(node, attrs)
     Enum.all?(classes, &(&1 in node_classes))
+  end
+
+  defp node_classes(%{classes: classes}, _attrs) when is_list(classes), do: classes
+  defp node_classes(_node, attrs), do: parse_classes(Map.get(attrs, "class"))
+
+  defp parse_classes(nil), do: []
+  defp parse_classes(""), do: []
+
+  defp parse_classes(str) when is_binary(str) do
+    parts = split_ascii_whitespace(str)
+
+    case parts do
+      [] -> []
+      [single] -> [single]
+      many -> Enum.uniq(many)
+    end
+  end
+
+  defp split_ascii_whitespace(str) do
+    if :binary.match(str, "\t") == :nomatch and :binary.match(str, "\n") == :nomatch and
+         :binary.match(str, "\r") == :nomatch do
+      :binary.split(str, " ", [:global, :trim_all])
+    else
+      :binary.split(str, [" ", "\t", "\n", "\r"], [:global, :trim_all])
+    end
   end
 
   defp attrs_match?(_attrs, []), do: true
@@ -1860,19 +2300,31 @@ defmodule PaperForge.Import.CSS do
   defp parse_rgba_alpha(_), do: nil
 
   defp extract_alpha_from_fn(str) do
-    inner = str |> String.replace(~r/^[a-z]+\(/, "") |> String.trim_trailing(")")
+    inner =
+      str
+      |> strip_color_fn_prefix()
+      |> String.trim_trailing(")")
 
     alpha_str =
-      case String.split(inner, "/", parts: 2) do
+      case :binary.split(inner, "/") do
         [_, after_slash] ->
           String.trim(after_slash)
 
         [_] ->
-          inner |> String.split(",", trim: true) |> Enum.at(3) |> to_string() |> String.trim()
+          case :binary.split(inner, ",", [:global]) do
+            [_, _, _, fourth | _] -> String.trim(fourth)
+            _ -> ""
+          end
       end
 
     parse_alpha_value(alpha_str)
   end
+
+  defp strip_color_fn_prefix("rgba(" <> rest), do: rest
+  defp strip_color_fn_prefix("hsla(" <> rest), do: rest
+  defp strip_color_fn_prefix("rgb(" <> rest), do: rest
+  defp strip_color_fn_prefix("hsl(" <> rest), do: rest
+  defp strip_color_fn_prefix(str), do: String.replace(str, ~r/^[a-z]+\(/, "")
 
   defp parse_alpha_value(""), do: nil
 
@@ -1889,10 +2341,13 @@ defmodule PaperForge.Import.CSS do
 
   defp clamp_byte(n), do: n |> round() |> max(0) |> min(255)
 
+  defp put_box_background(options, nil, nil), do: options
+
   defp put_box_background(options, background, bg_color) do
     value = background || bg_color
 
-    if is_binary(value) and String.contains?(String.downcase(value), "linear-gradient(") do
+    if is_binary(value) and :binary.match(value, "(") != :nomatch and
+         String.contains?(String.downcase(value), "linear-gradient(") do
       maybe_put(options, :background_gradient, parse_linear_gradient(value))
     else
       put_color(options, :background_color, bg_color || background)
@@ -2184,6 +2639,17 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
+  defp parse_vertical_margins(styles) do
+    case styles["margin"] do
+      nil ->
+        {parse_length(styles["margin-top"]), parse_length(styles["margin-bottom"])}
+
+      shorthand ->
+        {st, _sr, sb, _sl} = parse_four_sides(shorthand)
+        {parse_length(styles["margin-top"]) || st, parse_length(styles["margin-bottom"]) || sb}
+    end
+  end
+
   defp parse_margin_sides(styles) do
     {st, sr, sb, sl} = parse_four_sides(styles["margin"])
 
@@ -2239,43 +2705,67 @@ defmodule PaperForge.Import.CSS do
   # -- Borders & shadows --
 
   defp apply_border_token(token, acc) do
-    down = String.downcase(token)
+    case Map.fetch(@border_style_values, token) do
+      {:ok, style} ->
+        acc |> Map.put(:style, style) |> Map.put(:style_raw, token)
 
-    cond do
-      Map.has_key?(@border_style_values, down) ->
-        acc
-        |> Map.put(:style, @border_style_values[down])
-        |> Map.put(:style_raw, down)
-
-      match?({:ok, _}, parse_nonneg_length(down)) ->
-        {:ok, w} = parse_nonneg_length(down)
-        Map.put(acc, :width, w)
-
-      not is_nil(parse_color(token)) ->
-        Map.put(acc, :color, parse_color(token))
-
-      true ->
-        acc
+      :error ->
+        apply_border_non_exact_token(token, acc)
     end
   end
 
-  defp parse_nonneg_length(str) do
-    case parse_length_value(str, 10.0) do
-      n when is_number(n) and n >= 0 -> {:ok, n}
-      _ -> :error
+  defp apply_border_non_exact_token(token, acc) do
+    case parse_length(token) do
+      w when is_number(w) and w >= 0 ->
+        Map.put(acc, :width, w)
+
+      _ ->
+        apply_border_color_or_style(token, acc)
+    end
+  end
+
+  defp apply_border_color_or_style(token, acc) do
+    case parse_color(token) do
+      nil ->
+        down = String.downcase(token)
+
+        case Map.fetch(@border_style_values, down) do
+          {:ok, style} -> acc |> Map.put(:style, style) |> Map.put(:style_raw, down)
+          :error -> acc
+        end
+
+      color ->
+        Map.put(acc, :color, color)
     end
   end
 
   defp put_box_border(options, border, styles) do
     style_val = styles["border-style"] || border[:style_raw]
-    border_style = Map.get(@border_style_values, String.downcase(to_string(style_val || "")))
+    width_val = styles["border-width"]
+    color_val = styles["border-color"]
+
+    if map_size(border) == 0 and is_nil(style_val) and is_nil(width_val) and is_nil(color_val) do
+      options
+    else
+      apply_box_border(options, border, style_val, width_val, color_val)
+    end
+  end
+
+  defp apply_box_border(options, border, style_val, width_val, color_val) do
+    border_style =
+      if is_binary(style_val) do
+        Map.get(@border_style_values, style_val) ||
+          Map.get(@border_style_values, String.downcase(style_val))
+      else
+        nil
+      end
 
     options =
       options
       |> maybe_put(:border_width, border[:width])
       |> maybe_put(:border_color, border[:color])
-      |> put_length(:border_width, styles["border-width"])
-      |> put_color(:border_color, styles["border-color"])
+      |> put_length(:border_width, width_val)
+      |> put_color(:border_color, color_val)
 
     case border_style do
       :none -> Keyword.put(options, :border_width, 0)
@@ -2285,21 +2775,17 @@ defmodule PaperForge.Import.CSS do
   end
 
   defp put_side_borders(options, styles) do
-    Enum.reduce(
-      [
-        {"border-top", :border_top},
-        {"border-right", :border_right},
-        {"border-bottom", :border_bottom},
-        {"border-left", :border_left}
-      ],
-      options,
-      fn {css_key, opt_key}, acc ->
-        case styles[css_key] do
-          nil -> acc
-          val -> maybe_put(acc, opt_key, build_side_border(val))
-        end
-      end
-    )
+    options
+    |> maybe_put_side_border(:border_top, styles["border-top"])
+    |> maybe_put_side_border(:border_right, styles["border-right"])
+    |> maybe_put_side_border(:border_bottom, styles["border-bottom"])
+    |> maybe_put_side_border(:border_left, styles["border-left"])
+  end
+
+  defp maybe_put_side_border(options, _opt_key, nil), do: options
+
+  defp maybe_put_side_border(options, opt_key, val) do
+    maybe_put(options, opt_key, build_side_border(val))
   end
 
   defp build_side_border(val) do
@@ -2332,15 +2818,15 @@ defmodule PaperForge.Import.CSS do
   defp parse_box_shadow(value) do
     tokens = tokenize_css_value(value)
 
-    {lengths, color_token} =
+    {lengths_rev, color_token} =
       Enum.reduce(tokens, {[], nil}, fn tok, {lens, col} ->
         case parse_length(tok) do
-          n when is_number(n) -> {lens ++ [n], col}
+          n when is_number(n) -> {[n | lens], col}
           nil -> {lens, col || tok}
         end
       end)
 
-    case lengths do
+    case Enum.reverse(lengths_rev) do
       [dx, dy | _] ->
         color = parse_color(color_token) || Color.black()
         opacity = parse_rgba_alpha(String.downcase(to_string(color_token || ""))) || 0.14
@@ -2465,11 +2951,15 @@ defmodule PaperForge.Import.CSS do
   # -- Tokenization & quoting helpers --
 
   defp tokenize_css_value(value) do
-    value
-    |> String.trim()
-    |> do_tokenize(0, [], [])
-    |> Enum.reverse()
-    |> Enum.reject(&(&1 == ""))
+    if :binary.match(value, "(") == :nomatch do
+      split_ascii_whitespace(value)
+    else
+      value
+      |> String.trim()
+      |> do_tokenize(0, [], [])
+      |> Enum.reverse()
+      |> Enum.reject(&(&1 == ""))
+    end
   end
 
   defp do_tokenize("", _depth, current, acc),
@@ -2658,8 +3148,15 @@ defmodule PaperForge.Import.CSS do
 
   defp put_enum(options, _key, nil, _values), do: options
 
-  defp put_enum(options, key, value, values),
-    do: maybe_put(options, key, values[String.downcase(String.trim(value))])
+  defp put_enum(options, key, value, values) do
+    resolved =
+      case Map.fetch(values, value) do
+        {:ok, v} -> v
+        :error -> Map.get(values, value |> String.trim() |> String.downcase())
+      end
+
+    maybe_put(options, key, resolved)
+  end
 
   defp maybe_put(options, _key, nil), do: options
   defp maybe_put(options, key, value), do: Keyword.put(options, key, value)
@@ -2689,26 +3186,48 @@ defmodule PaperForge.Import.CSS do
 
   defp put_font(options, nil), do: options
 
+  defp put_font(options, value)
+       when value in [
+              "Helvetica, sans-serif",
+              "Helvetica, Arial, sans-serif",
+              "helvetica, sans-serif",
+              "sans-serif",
+              "Arial, sans-serif"
+            ],
+       do: Keyword.put(options, :font, :helvetica)
+
+  defp put_font(options, value)
+       when value in ["Courier, monospace", "monospace", "courier, monospace"],
+       do: Keyword.put(options, :font, :courier)
+
   defp put_font(options, value) do
-    family = value |> String.trim(~s("')) |> String.downcase()
-
-    font =
-      cond do
-        Enum.any?(~w(courier monospace), &String.contains?(family, &1)) ->
-          :courier
-
-        Enum.any?(~w(helvetica sans-serif arial inter system-ui), &String.contains?(family, &1)) ->
-          :helvetica
-
-        Enum.any?(~w(times serif), &String.contains?(family, &1)) ->
-          :times_roman
-
-        true ->
-          nil
-      end
-
-    maybe_put(options, :font, font)
+    maybe_put(options, :font, match_font_family(String.downcase(value)))
   end
+
+  defp match_font_family(family) do
+    cond do
+      courier_family?(family) -> :courier
+      sans_family?(family) -> :helvetica
+      serif_family?(family) -> :times_roman
+      true -> nil
+    end
+  end
+
+  defp courier_family?(family) do
+    contains_substr?(family, "courier") or contains_substr?(family, "monospace")
+  end
+
+  defp sans_family?(family) do
+    contains_substr?(family, "helvetica") or contains_substr?(family, "sans-serif") or
+      contains_substr?(family, "arial") or contains_substr?(family, "inter") or
+      contains_substr?(family, "system-ui")
+  end
+
+  defp serif_family?(family) do
+    contains_substr?(family, "times") or contains_substr?(family, "serif")
+  end
+
+  defp contains_substr?(bin, sub), do: :binary.match(bin, sub) != :nomatch
 
   defp put_fit(options, "contain"), do: Keyword.put(options, :fit, :contain)
   defp put_fit(options, "cover"), do: Keyword.put(options, :fit, :cover)

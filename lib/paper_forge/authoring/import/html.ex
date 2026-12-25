@@ -15,6 +15,37 @@ defmodule PaperForge.Import.HTML do
   @container_tags ~w(div section article header footer main aside nav figure dl details)
   @inline_tags ~w(strong b em i u s del sup sub mark a span code small q cite abbr time)
   @ignored_tags ~w(style script head title meta link)
+  @visual_wrapper_keys ~w(border-top border-right border-bottom border-left border-radius box-shadow)
+
+  @html_entities %{
+    "&nbsp;" => " ",
+    "&middot;" => "·",
+    "&ndash;" => "–",
+    "&mdash;" => "—",
+    "&ldquo;" => "“",
+    "&rdquo;" => "”",
+    "&lsquo;" => "‘",
+    "&rsquo;" => "’",
+    "&laquo;" => "«",
+    "&raquo;" => "»",
+    "&copy;" => "©",
+    "&reg;" => "®",
+    "&trade;" => "™",
+    "&bull;" => "•",
+    "&hellip;" => "...",
+    "&euro;" => "€",
+    "&pound;" => "£",
+    "&yen;" => "¥",
+    "&times;" => "×",
+    "&deg;" => "°",
+    "&plusmn;" => "±",
+    "&sect;" => "§",
+    "&para;" => "¶",
+    "&rarr;" => "->",
+    "&larr;" => "<-",
+    "&uarr;" => "^",
+    "&darr;" => "v"
+  }
 
   @doc """
   Imports HTML and CSS into a `%PaperForge.Flow{}`.
@@ -51,11 +82,13 @@ defmodule PaperForge.Import.HTML do
       Enum.reduce(nodes, {[], 0, []}, fn node, {acc, idx, prev_siblings} ->
         if element_node?(node) do
           next_idx = idx + 1
-          summary = node_summary(node, next_idx, sibling_count)
+          classes = parse_classes(node.attrs["class"])
+          summary = node_summary(node, classes, next_idx, sibling_count)
           children = enrich_nodes(node.children, [summary | ancestors])
 
           enriched =
             node
+            |> Map.put(:classes, classes)
             |> Map.put(:children, children)
             |> Map.put(:index, next_idx)
             |> Map.put(:sibling_count, sibling_count)
@@ -74,14 +107,34 @@ defmodule PaperForge.Import.HTML do
   defp element_node?(%{tag: "#text"}), do: false
   defp element_node?(%{tag: tag}), do: tag not in @ignored_tags
 
-  defp node_summary(node, index, sibling_count) do
+  defp node_summary(node, classes, index, sibling_count) do
     %{
       tag: node.tag,
       attrs: node.attrs,
+      classes: classes,
       index: index,
       sibling_count: sibling_count,
       children_empty?: node_empty?(node)
     }
+  end
+
+  defp parse_classes(nil), do: []
+  defp parse_classes(""), do: []
+
+  defp parse_classes(str) when is_binary(str) do
+    parts =
+      if :binary.match(str, "\t") == :nomatch and :binary.match(str, "\n") == :nomatch and
+           :binary.match(str, "\r") == :nomatch do
+        :binary.split(str, " ", [:global, :trim_all])
+      else
+        :binary.split(str, [" ", "\t", "\n", "\r"], [:global, :trim_all])
+      end
+
+    case parts do
+      [] -> []
+      [single] -> [single]
+      many -> Enum.uniq(many)
+    end
   end
 
   defp node_empty?(%{children: children}) do
@@ -197,34 +250,11 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp replace_html_entities(source) do
-    source
-    |> String.replace("&nbsp;", " ")
-    |> String.replace("&middot;", "·")
-    |> String.replace("&ndash;", "–")
-    |> String.replace("&mdash;", "—")
-    |> String.replace("&ldquo;", "“")
-    |> String.replace("&rdquo;", "”")
-    |> String.replace("&lsquo;", "‘")
-    |> String.replace("&rsquo;", "’")
-    |> String.replace("&laquo;", "«")
-    |> String.replace("&raquo;", "»")
-    |> String.replace("&copy;", "©")
-    |> String.replace("&reg;", "®")
-    |> String.replace("&trade;", "™")
-    |> String.replace("&bull;", "•")
-    |> String.replace("&hellip;", "...")
-    |> String.replace("&euro;", "€")
-    |> String.replace("&pound;", "£")
-    |> String.replace("&yen;", "¥")
-    |> String.replace("&times;", "×")
-    |> String.replace("&deg;", "°")
-    |> String.replace("&plusmn;", "±")
-    |> String.replace("&sect;", "§")
-    |> String.replace("&para;", "¶")
-    |> String.replace("&rarr;", "->")
-    |> String.replace("&larr;", "<-")
-    |> String.replace("&uarr;", "^")
-    |> String.replace("&darr;", "v")
+    if :binary.match(source, "&") == :nomatch do
+      source
+    else
+      Regex.replace(~r/&[a-z]+;/, source, &Map.get(@html_entities, &1, &1))
+    end
   end
 
   defp scan(source) do
@@ -299,7 +329,8 @@ defmodule PaperForge.Import.HTML do
   # -- Flow compilation --
 
   defp compile_flow(nodes, rules, page_options) do
-    flow = render_nodes(Flow.new(), nodes, rules, %{})
+    indexed = CSS.index_rules(rules)
+    flow = render_nodes(Flow.new(), nodes, indexed, %{})
     {:ok, flow, page_options}
   rescue
     exception in [ArgumentError] -> {:error, Exception.message(exception)}
@@ -554,10 +585,8 @@ defmodule PaperForge.Import.HTML do
 
   defp needs_visual_wrapper?(styles) do
     position_absolute?(styles) or
-      Enum.any?(
-        ~w(border-top border-right border-bottom border-left border-radius box-shadow),
-        &Map.has_key?(styles, &1)
-      ) or String.contains?(styles["background"] || "", "linear-gradient")
+      Enum.any?(@visual_wrapper_keys, &Map.has_key?(styles, &1)) or
+      String.contains?(styles["background"] || "", "linear-gradient")
   end
 
   defp position_absolute?(%{"position" => pos}) when is_binary(pos),
@@ -1043,14 +1072,9 @@ defmodule PaperForge.Import.HTML do
     fill = cell_options[:fill_color] || CSS.parse_color(row_bg)
 
     cell_color =
-      if cell.tag == "th" do
+      if cell.tag == "th" and is_nil(fill) do
         explicit = CSS.styles_for(cell, rules, %{})
-
-        if Map.has_key?(explicit, "color") or not is_nil(fill) do
-          cell_options[:color]
-        else
-          nil
-        end
+        if Map.has_key?(explicit, "color"), do: cell_options[:color], else: nil
       else
         cell_options[:color]
       end
