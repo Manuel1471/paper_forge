@@ -3,6 +3,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
   alias PaperForge.{Color, Flow}
   alias PaperForge.Import.{CSS, HTML}
+  alias PaperForge.Layout.Visual
 
   describe "CSS Engine: selectors, specificity, variables, and @page" do
     test "enforces CSS specificity order (tag < class < id < inline) and comma lists" do
@@ -553,6 +554,187 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert p2 =~ "HEADER-LEFT"
       assert p2 =~ "Page 2 of 2"
       assert p2 =~ "Second Page Body"
+    end
+  end
+
+  describe "v1.8 HTML/CSS Engine Upgrades: @font-face, css_px_ratio, and grid-column span" do
+    test "resolves custom @font-face families in CSS.to_options/2 and CSS.to_box_options/2" do
+      styles = %{"font-family" => ~s("MyBrand", Helvetica, sans-serif), "font-size" => "14pt"}
+      custom = %{"mybrand" => "MyBrand"}
+
+      assert CSS.to_options(styles)[:font] == :helvetica
+      assert CSS.to_options(styles, custom_fonts: custom)[:font] == "MyBrand"
+      assert CSS.to_box_options(styles, custom_fonts: custom)[:font] == "MyBrand"
+      assert CSS.inline_options(styles, custom_fonts: custom)[:font] == "MyBrand"
+    end
+
+    test "loads and embeds real @font-face TTF via HTML.to_document/2 and PaperForge.render_html/2" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          @font-face {
+            font-family: "BrandMono";
+            src: url("SFNSMono.ttf");
+          }
+          @font-face {
+            font-family: "BlockedTraversal";
+            src: url("../fonts/SFNSMono.ttf");
+          }
+          body { font-family: "BrandMono", Helvetica, sans-serif; font-size: 12pt; }
+          .blocked { font-family: "BlockedTraversal", Helvetica, sans-serif; }
+        </style>
+      </head>
+      <body>
+        <p>Custom Embedded Font Heading</p>
+        <p class="blocked">Fallback Text</p>
+      </body>
+      </html>
+      """
+
+      base_dir = Path.expand("../fixtures/fonts", __DIR__)
+
+      assert {:ok, %PaperForge.Document{} = doc} =
+               HTML.to_document(html, font_base_dir: base_dir, compress: false)
+
+      assert {:ok, %PaperForge.Document{} = doc2} =
+               PaperForge.render_html(html, font_base_dir: base_dir, compress: false)
+
+      pdf = PaperForge.to_binary(doc)
+      assert pdf == PaperForge.to_binary(doc2)
+      assert String.starts_with?(pdf, "%PDF-")
+
+      assert {:ok, audit} = PaperForge.audit(pdf)
+      assert Enum.any?(audit.fonts, &(&1.embedded and String.contains?(&1.base_font, "SFNSMono")))
+
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Custom Embedded Font Heading"
+      assert extracted =~ "Fallback Text"
+
+      # Ensure path traversal font was NOT registered
+      assert {:ok, _flow, _page_opts, registered} =
+               HTML.parse_document_with_fonts(html, font_base_dir: base_dir)
+
+      assert length(registered) == 1
+    end
+
+    test "supports css_px_ratio: 0.75 for exact W3C px -> pt while preserving 1.0 default" do
+      assert CSS.parse_length("16px") == 16.0
+      assert CSS.parse_length("16px", css_px_ratio: 0.75) == 12.0
+      assert CSS.parse_length("calc(16px + 4pt)", css_px_ratio: 0.75) == 16.0
+
+      styles = %{"font-size" => "16px", "padding" => "16px 24px", "gap" => "8px"}
+      assert CSS.to_options(styles)[:size] == 16.0
+      assert CSS.to_options(styles, css_px_ratio: 0.75)[:size] == 12.0
+
+      box_default = CSS.to_box_options(styles)
+      assert box_default[:size] == 16.0
+      assert box_default[:padding] == {16.0, 24.0}
+      assert box_default[:gap] == 8.0
+
+      box_w3c = CSS.to_box_options(styles, css_px_ratio: 0.75)
+      assert box_w3c[:size] == 12.0
+      assert box_w3c[:padding] == {12.0, 18.0}
+      assert box_w3c[:gap] == 6.0
+
+      html = """
+      <style>
+        p { font-size: 16px; margin-bottom: 12px; }
+      </style>
+      <p>Scaled paragraph</p>
+      """
+
+      assert {:ok, flow_default, _} = PaperForge.from_html(html)
+      assert {:ok, flow_w3c, _} = PaperForge.from_html(html, css_px_ratio: 0.75)
+      assert {:ok, flow_parse} = HTML.parse(html, css_px_ratio: 0.75)
+
+      [p_default] = Enum.reverse(flow_default.blocks)
+      [p_w3c] = Enum.reverse(flow_w3c.blocks)
+      [p_parse] = Enum.reverse(flow_parse.blocks)
+
+      assert p_default.options[:size] == 16.0
+      assert p_default.options[:space_after] == 12.0
+      assert p_w3c.options[:size] == 12.0
+      assert p_w3c.options[:space_after] == 9.0
+      assert p_parse.options[:size] == 12.0
+    end
+
+    test "supports grid-column: span N in CSS and block_grid layout with wrapping" do
+      assert CSS.to_box_options(%{"grid-column" => "span 2"})[:grid_col_span] == 2
+      assert CSS.to_box_options(%{"grid-column" => "1 / span 3"})[:grid_col_span] == 3
+      assert CSS.to_box_options(%{"grid-column" => "1 / 3"})[:grid_col_span] == 2
+
+      html = """
+      <style>
+        .grid-3 {
+          display: grid;
+          grid-template-columns: repeat(3, 1fr);
+          gap: 10px;
+        }
+        .cell {
+          padding: 6px;
+          border: 1px solid #cbd5e1;
+        }
+        .wide {
+          grid-column: span 2;
+        }
+      </style>
+      <div class="grid-3">
+        <div class="cell wide">Wide Header Span 2</div>
+        <div class="cell">Side 1</div>
+        <div class="cell">Row 2 Col 1</div>
+        <div class="cell wide">Row 2 Wide Span 2</div>
+        <div class="cell">Row 3 Col 1</div>
+        <div class="cell">Row 3 Col 2</div>
+        <div class="cell wide">Row 4 Wrapped Span 2</div>
+      </div>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [grid_block] = Enum.reverse(flow.blocks)
+      assert grid_block.type == :visual and grid_block.content == :block_grid
+      assert grid_block.options[:columns] == 3
+
+      [c1, c2, _c3, c4, _c5, _c6, c7] = grid_block.children
+      assert c1.options[:grid_col_span] == 2
+      assert is_nil(c2.options[:grid_col_span])
+      assert c4.options[:grid_col_span] == 2
+      assert c7.options[:grid_col_span] == 2
+
+      # Measure in a 320pt wide container -> 3 columns of 100pt + two 10pt gaps
+      doc = PaperForge.new()
+      plan = Visual.measure(grid_block, 320.0, doc)
+      [i1, i2, i3, i4, i5, i6, i7] = plan.items
+
+      # Row 1: [span 2 = 210pt @ x=0] [span 1 = 100pt @ x=220]
+      assert_in_delta i1.x, 0.0, 0.01
+      assert_in_delta i1.width, 210.0, 0.01
+      assert_in_delta i2.x, 220.0, 0.01
+      assert_in_delta i2.width, 100.0, 0.01
+      assert_in_delta i1.y, i2.y, 0.01
+
+      # Row 2: [span 1 = 100pt @ x=0] [span 2 = 210pt @ x=110]
+      assert_in_delta i3.x, 0.0, 0.01
+      assert_in_delta i3.width, 100.0, 0.01
+      assert_in_delta i4.x, 110.0, 0.01
+      assert_in_delta i4.width, 210.0, 0.01
+      assert i3.y > i1.y
+
+      # Row 3 has 2 single cells (cols 0 and 1); c7 (span 2) doesn't fit in col 2 -> wraps to Row 4!
+      assert_in_delta i5.x, 0.0, 0.01
+      assert_in_delta i6.x, 110.0, 0.01
+      assert_in_delta i5.y, i6.y, 0.01
+      assert_in_delta i7.x, 0.0, 0.01
+      assert_in_delta i7.width, 210.0, 0.01
+      assert i7.y > i5.y
+
+      # End-to-end PDF render succeeds and extracts all text
+      assert {:ok, rendered_doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(rendered_doc)
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Wide Header Span 2"
+      assert extracted =~ "Row 4 Wrapped Span 2"
     end
   end
 end

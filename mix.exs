@@ -23,6 +23,7 @@ defmodule PaperForge.MixProject do
 
   def application do
     [
+      mod: {PaperForge.Application, []},
       extra_applications: [:logger, :crypto, :public_key, :xmerl]
     ]
   end
@@ -189,6 +190,7 @@ defmodule PaperForge.MixProject do
         ],
         "Runtime & Observability": [
           PaperForge.Cache,
+          PaperForge.Runtime.CSSCache,
           PaperForge.Concurrent,
           PaperForge.Runtime.CircuitBreaker,
           PaperForge.Runtime.LiveDashboard,

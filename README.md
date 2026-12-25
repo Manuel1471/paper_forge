@@ -176,6 +176,15 @@ For declarative `.paperforge` templates, hot-reload preview (`mix paper_forge.pr
 
 ---
 
+## Module Stability
+
+| Tier | Scope | Modules |
+| --- | --- | --- |
+| **Core Stable** | Production-ready `1.x` SemVer contract | `PaperForge`, `PaperForge.Flow`, `PaperForge.Page`, `PaperForge.Theme`, `PaperForge.Declarative`, `PaperForge.Cache`, `PaperForge.PDF.Analyzer`, `PaperForge.PDF.Composer`, `PaperForge.PDF.Editor`, `PaperForge.PDF.StreamWriter`, `PaperForge.Signature` (standard PAdES signing & verification), `PaperForge.Compliance` |
+| **Experimental / Evolving** | Functional pure-Elixir implementations whose heuristics or edge-case behavior may evolve | `PaperForge.Images.WebP` (`VP8 ` lossy decoding), `PaperForge.Fonts.Bidi`, `PaperForge.Layout.KnuthPlass`, `PaperForge.Signature.Providers.OTP` (signing already-encrypted PDFs) |
+
+---
+
 ## Development & Verification
 
 ```bash

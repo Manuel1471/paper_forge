@@ -803,6 +803,14 @@ defmodule PaperForge do
     as: :parse_document
 
   @doc """
+  Parses modern HTML + CSS, automatically registers valid local `@font-face`
+  TrueType/OpenType fonts, and lays out the document into `{:ok, %PaperForge.Document{}}`.
+  """
+  defdelegate render_html(html, options \\ []),
+    to: PaperForge.Import.HTML,
+    as: :to_document
+
+  @doc """
   Writes a document to a file and raises when writing fails.
   """
   @spec write!(Document.t(), Path.t(), keyword()) :: :ok

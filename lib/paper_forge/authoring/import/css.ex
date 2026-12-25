@@ -168,34 +168,35 @@ defmodule PaperForge.Import.CSS do
           {:ok, map(), keyword()} | {:error, term()}
   def parse_and_index_cached(css, options \\ []) when is_binary(css) do
     strict? = Keyword.get(options, :strict, true)
+    px_ratio = extract_px_ratio(options)
     table = ensure_css_cache_table()
-    key = {:erlang.phash2({css, strict?}), byte_size(css)}
+    key = {:erlang.phash2({css, strict?, px_ratio}), byte_size(css)}
     css_hash = :crypto.hash(:sha256, css)
 
-    case lookup_css_cache(table, key, css_hash, strict?) do
+    case lookup_css_cache(table, key, css_hash, strict?, px_ratio) do
       {:hit, indexed, page_opts} ->
         {:ok, indexed, page_opts}
 
       :miss ->
-        parse_and_cache(table, key, css_hash, css, strict?, options)
+        parse_and_cache(table, key, css_hash, css, strict?, px_ratio, options)
     end
   end
 
-  defp lookup_css_cache(table, key, css_hash, strict?) do
+  defp lookup_css_cache(table, key, css_hash, strict?, px_ratio) do
     case :ets.lookup(table, key) do
-      [{^key, ^css_hash, ^strict?, indexed, page_opts}] -> {:hit, indexed, page_opts}
+      [{^key, ^css_hash, ^strict?, ^px_ratio, indexed, page_opts}] -> {:hit, indexed, page_opts}
       _ -> :miss
     end
   rescue
     ArgumentError -> :miss
   end
 
-  defp parse_and_cache(table, key, css_hash, css, strict?, options) do
+  defp parse_and_cache(table, key, css_hash, css, strict?, px_ratio, options) do
     case parse(css, options) do
       {:ok, rules} ->
         indexed = index_rules(rules)
-        page_opts = page_options(rules)
-        maybe_insert_css_cache(table, {key, css_hash, strict?, indexed, page_opts})
+        page_opts = page_options(rules, css_px_ratio: px_ratio)
+        maybe_insert_css_cache(table, {key, css_hash, strict?, px_ratio, indexed, page_opts})
         {:ok, indexed, page_opts}
 
       error ->
@@ -265,8 +266,9 @@ defmodule PaperForge.Import.CSS do
   optional `:page_margins_boxes`, and optional `:font_faces`) from `@page`
   and `@font-face` rules.
   """
-  @spec page_options(list()) :: keyword()
-  def page_options(rules) do
+  @spec page_options(list(), keyword()) :: keyword()
+  def page_options(rules, options \\ []) do
+    px_ratio = extract_px_ratio(options)
     vars = root_variables(rules)
 
     {page_decls, margin_boxes, font_faces} =
@@ -275,8 +277,8 @@ defmodule PaperForge.Import.CSS do
     page_styles = resolve_style_vars(page_decls, vars)
 
     []
-    |> put_page_size(page_styles["size"])
-    |> put_page_margins(page_styles)
+    |> put_page_size(page_styles["size"], px_ratio)
+    |> put_page_margins(page_styles, px_ratio)
     |> put_page_margin_boxes(margin_boxes)
     |> put_font_faces(Enum.reverse(font_faces))
   end
@@ -638,13 +640,16 @@ defmodule PaperForge.Import.CSS do
   defp take_inheritable(inherited) when map_size(inherited) == 0, do: %{}
   defp take_inheritable(inherited), do: Map.take(inherited, @inheritable)
 
-  @spec to_options(map()) :: keyword()
-  def to_options(styles) when map_size(styles) == 0, do: []
+  @spec to_options(map(), keyword()) :: keyword()
+  def to_options(styles, options \\ [])
+  def to_options(styles, _options) when map_size(styles) == 0, do: []
 
-  def to_options(styles) do
+  def to_options(styles, options) do
+    px_ratio = extract_px_ratio(options)
+    custom_fonts = Keyword.get(options, :custom_fonts, %{})
     bg_value = styles["background-color"] || styles["background"]
-    {margin_top, margin_bottom} = parse_vertical_margins(styles)
-    font_size = parse_length(styles["font-size"])
+    {margin_top, margin_bottom} = parse_vertical_margins(styles, px_ratio)
+    font_size = do_parse_length(styles["font-size"], 10.0, px_ratio)
 
     []
     |> cons_color(:color, styles["color"])
@@ -652,12 +657,12 @@ defmodule PaperForge.Import.CSS do
     |> maybe_cons(:size, font_size)
     |> maybe_cons(:space_before, margin_top)
     |> maybe_cons(:space_after, margin_bottom)
-    |> cons_width(styles["width"], styles["max-width"])
-    |> cons_length(:height, styles["height"])
-    |> cons_first_length(:padding, styles["padding"])
-    |> cons_line_height(styles["line-height"], font_size)
-    |> cons_options_border(styles)
-    |> cons_font(styles["font-family"])
+    |> cons_width(styles["width"], styles["max-width"], px_ratio)
+    |> cons_length(:height, styles["height"], px_ratio)
+    |> cons_first_length(:padding, styles["padding"], px_ratio)
+    |> cons_line_height(styles["line-height"], font_size, px_ratio)
+    |> cons_options_border(styles, px_ratio)
+    |> cons_font(styles["font-family"], custom_fonts)
     |> cons_fit(styles["object-fit"])
     |> put_object_position(styles["object-position"])
     |> cons_boolean(:hyphenate, styles["hyphens"], "auto")
@@ -672,17 +677,22 @@ defmodule PaperForge.Import.CSS do
     |> cons_enum(:style, styles["font-style"], @font_style_values)
     |> put_align_valign(styles)
     |> cons_text_decoration(styles["text-decoration"])
+    |> cons_grid_col_span(styles["grid-column"])
   end
 
   @doc false
-  @spec inline_options(map()) :: keyword()
-  def inline_options(styles) when map_size(styles) == 0, do: []
+  @spec inline_options(map(), keyword()) :: keyword()
+  def inline_options(styles, options \\ [])
+  def inline_options(styles, _options) when map_size(styles) == 0, do: []
 
-  def inline_options(styles) do
+  def inline_options(styles, options) do
+    px_ratio = extract_px_ratio(options)
+    custom_fonts = Keyword.get(options, :custom_fonts, %{})
+
     []
     |> cons_color(:color, styles["color"])
-    |> cons_length(:size, styles["font-size"])
-    |> cons_font(styles["font-family"])
+    |> cons_length(:size, styles["font-size"], px_ratio)
+    |> cons_font(styles["font-family"], custom_fonts)
     |> cons_enum(:weight, styles["font-weight"], @font_weight_values)
     |> cons_enum(:style, styles["font-style"], @font_style_values)
     |> cons_text_decoration(styles["text-decoration"])
@@ -690,37 +700,43 @@ defmodule PaperForge.Import.CSS do
   end
 
   @doc false
-  @spec vertical_margins(map()) :: {float() | nil, float() | nil}
-  def vertical_margins(styles) when map_size(styles) == 0, do: {nil, nil}
-  def vertical_margins(styles), do: parse_vertical_margins(styles)
+  @spec vertical_margins(map(), keyword()) :: {float() | nil, float() | nil}
+  def vertical_margins(styles, options \\ [])
+  def vertical_margins(styles, _options) when map_size(styles) == 0, do: {nil, nil}
+
+  def vertical_margins(styles, options),
+    do: parse_vertical_margins(styles, extract_px_ratio(options))
 
   @doc "Converts resolved CSS styles into `PaperForge.Flow.box/2` container options."
-  @spec to_box_options(map()) :: keyword()
-  def to_box_options(styles) when map_size(styles) == 0, do: [space_after: 0]
+  @spec to_box_options(map(), keyword()) :: keyword()
+  def to_box_options(styles, options \\ [])
+  def to_box_options(styles, _options) when map_size(styles) == 0, do: [space_after: 0]
 
-  def to_box_options(styles) do
-    {margin_top, margin_bottom} = parse_vertical_margins(styles)
-    {gap, row_gap} = parse_gaps(styles)
-    font_size = parse_length(styles["font-size"])
+  def to_box_options(styles, options) do
+    px_ratio = extract_px_ratio(options)
+    custom_fonts = Keyword.get(options, :custom_fonts, %{})
+    {margin_top, margin_bottom} = parse_vertical_margins(styles, px_ratio)
+    {gap, row_gap} = parse_gaps(styles, px_ratio)
+    font_size = do_parse_length(styles["font-size"], 10.0, px_ratio)
 
     [space_after: 0]
     |> cons_box_background(styles["background"], styles["background-color"])
-    |> cons_box_padding(styles)
+    |> cons_box_padding(styles, px_ratio)
     |> maybe_cons(:margin_top, margin_top)
     |> maybe_cons(:margin_bottom, margin_bottom)
-    |> cons_box_border(styles)
-    |> cons_side_borders(styles)
-    |> cons_first_length(:border_radius, styles["border-radius"])
-    |> cons_box_shadow(styles["box-shadow"])
+    |> cons_box_border(styles, px_ratio)
+    |> cons_side_borders(styles, px_ratio)
+    |> cons_first_length(:border_radius, styles["border-radius"], px_ratio)
+    |> cons_box_shadow(styles["box-shadow"], px_ratio)
     |> cons_opacity(styles["opacity"])
-    |> cons_box_width(styles["width"], styles["display"])
-    |> cons_position_options(styles)
-    |> cons_length(:height, styles["height"])
-    |> cons_length(:min_height, styles["min-height"])
+    |> cons_box_width(styles["width"], styles["display"], px_ratio)
+    |> cons_position_options(styles, px_ratio)
+    |> cons_length(:height, styles["height"], px_ratio)
+    |> cons_length(:min_height, styles["min-height"], px_ratio)
     |> cons_color(:color, styles["color"])
-    |> cons_font(styles["font-family"])
+    |> cons_font(styles["font-family"], custom_fonts)
     |> maybe_cons(:size, font_size)
-    |> cons_line_height(styles["line-height"], font_size)
+    |> cons_line_height(styles["line-height"], font_size, px_ratio)
     |> cons_boolean(
       :keep_together,
       styles["break-inside"] || styles["page-break-inside"],
@@ -731,29 +747,34 @@ defmodule PaperForge.Import.CSS do
     |> cons_flex_wrap(styles["flex-wrap"])
     |> cons_enum(:justify, styles["justify-content"], @justify_values)
     |> cons_enum(:valign, styles["align-items"], @align_items_values)
+    |> cons_grid_col_span(styles["grid-column"])
   end
 
   @doc "Parses `grid-template-columns` into `{column_count, column_widths | nil}`."
-  @spec parse_grid_columns(binary() | nil) :: {pos_integer(), list() | nil}
-  def parse_grid_columns(nil), do: {2, nil}
+  @spec parse_grid_columns(binary() | nil, keyword()) :: {pos_integer(), list() | nil}
+  def parse_grid_columns(value, options \\ [])
+  def parse_grid_columns(nil, _options), do: {2, nil}
 
-  def parse_grid_columns(value) when is_binary(value) do
+  def parse_grid_columns(value, options) when is_binary(value) do
+    px_ratio = extract_px_ratio(options)
     expanded = expand_grid_repeat(String.trim(value))
     tokens = tokenize_css_value(expanded)
 
     case tokens do
       [] -> {2, nil}
-      tracks -> build_grid_tracks(tracks)
+      tracks -> build_grid_tracks(tracks, px_ratio)
     end
   end
 
   @doc "Parses a child's width or flex specification for parent row `column_widths`."
-  @spec child_column_width(map()) :: term()
-  def child_column_width(styles) do
+  @spec child_column_width(map(), keyword()) :: term()
+  def child_column_width(styles, options \\ []) do
+    px_ratio = extract_px_ratio(options)
+
     cond do
-      is_binary(styles["width"]) -> parse_column_width_token(styles["width"])
-      is_binary(styles["flex-basis"]) -> parse_column_width_token(styles["flex-basis"])
-      is_binary(styles["flex"]) -> parse_flex_column_width(styles["flex"])
+      is_binary(styles["width"]) -> parse_column_width_token(styles["width"], px_ratio)
+      is_binary(styles["flex-basis"]) -> parse_column_width_token(styles["flex-basis"], px_ratio)
+      is_binary(styles["flex"]) -> parse_flex_column_width(styles["flex"], px_ratio)
       true -> nil
     end
   end
@@ -811,43 +832,76 @@ defmodule PaperForge.Import.CSS do
   @doc """
   Parses a CSS length string (`px`, `pt`, `in`, `cm`, `mm`, `em`, `rem`,
   `calc(...)`, or `0`).
-  """
-  @spec parse_length(binary() | nil, number()) :: float() | nil
-  def parse_length(value, base_font_size \\ 10.0)
-  def parse_length(nil, _base_font_size), do: nil
-  def parse_length("0", _base_font_size), do: 0.0
-  def parse_length("0px", _base_font_size), do: 0.0
-  def parse_length("0pt", _base_font_size), do: 0.0
-  def parse_length("auto", _base_font_size), do: nil
-  def parse_length("none", _base_font_size), do: nil
 
-  def parse_length(value, base_font_size) when is_binary(value) do
+  The optional second argument may be a numeric `base_font_size` (default `10.0`)
+  or a keyword list with `:base_font_size` and `:css_px_ratio` (default `1.0`;
+  pass `0.75` for exact W3C 96 DPI `px -> pt` conversion).
+  """
+  @spec parse_length(binary() | nil, number() | keyword()) :: float() | nil
+  def parse_length(value, opts_or_base \\ 10.0)
+  def parse_length(nil, _opts_or_base), do: nil
+  def parse_length("0", _opts_or_base), do: 0.0
+  def parse_length("0px", _opts_or_base), do: 0.0
+  def parse_length("0pt", _opts_or_base), do: 0.0
+  def parse_length("auto", _opts_or_base), do: nil
+  def parse_length("none", _opts_or_base), do: nil
+
+  def parse_length(value, base_font_size)
+      when is_binary(value) and is_number(base_font_size) do
+    do_parse_length(value, base_font_size, 1.0)
+  end
+
+  def parse_length(value, options) when is_binary(value) and is_list(options) do
+    base = Keyword.get(options, :base_font_size, 10.0)
+    px_ratio = extract_px_ratio(options)
+    do_parse_length(value, base, px_ratio)
+  end
+
+  defp do_parse_length(nil, _base, _px_ratio), do: nil
+  defp do_parse_length("0", _base, _px_ratio), do: 0.0
+  defp do_parse_length("0px", _base, _px_ratio), do: 0.0
+  defp do_parse_length("0pt", _base, _px_ratio), do: 0.0
+  defp do_parse_length("auto", _base, _px_ratio), do: nil
+  defp do_parse_length("none", _base, _px_ratio), do: nil
+
+  defp do_parse_length(value, base_font_size, px_ratio) when is_binary(value) do
     case Float.parse(value) do
-      {num, unit} -> scale_length_unit(num, unit, base_font_size, value)
-      :error -> parse_length_fallback(value, base_font_size)
+      {num, unit} -> scale_length_unit(num, unit, base_font_size, px_ratio, value)
+      :error -> parse_length_fallback(value, base_font_size, px_ratio)
     end
   end
 
-  defp scale_length_unit(num, "px", _base, _raw), do: num * 1.0
-  defp scale_length_unit(num, "pt", _base, _raw), do: num * 1.0
-  defp scale_length_unit(num, "", _base, _raw), do: num * 1.0
-  defp scale_length_unit(num, "rem", _base, _raw), do: num * 10.0
-  defp scale_length_unit(num, "em", base, _raw), do: num * base * 1.0
-  defp scale_length_unit(num, "in", _base, _raw), do: num * 72.0
-  defp scale_length_unit(num, "cm", _base, _raw), do: num * 28.3464567
-  defp scale_length_unit(num, "mm", _base, _raw), do: num * 2.83464567
-  defp scale_length_unit(_num, "%", _base, _raw), do: nil
-  defp scale_length_unit(_num, _unit, base, raw), do: parse_length_fallback(raw, base)
+  defp scale_length_unit(num, "px", _base, px_ratio, _raw), do: num * px_ratio * 1.0
+  defp scale_length_unit(num, "pt", _base, _px_ratio, _raw), do: num * 1.0
+  defp scale_length_unit(num, "", _base, _px_ratio, _raw), do: num * 1.0
+  defp scale_length_unit(num, "rem", _base, _px_ratio, _raw), do: num * 10.0
+  defp scale_length_unit(num, "em", base, _px_ratio, _raw), do: num * base * 1.0
+  defp scale_length_unit(num, "in", _base, _px_ratio, _raw), do: num * 72.0
+  defp scale_length_unit(num, "cm", _base, _px_ratio, _raw), do: num * 28.3464567
+  defp scale_length_unit(num, "mm", _base, _px_ratio, _raw), do: num * 2.83464567
+  defp scale_length_unit(_num, "%", _base, _px_ratio, _raw), do: nil
 
-  defp parse_length_fallback(value, base_font_size) do
-    value |> String.trim() |> String.downcase() |> parse_length_value(base_font_size)
+  defp scale_length_unit(_num, _unit, base, px_ratio, raw),
+    do: parse_length_fallback(raw, base, px_ratio)
+
+  defp parse_length_fallback(value, base_font_size, px_ratio) do
+    value |> String.trim() |> String.downcase() |> parse_length_value(base_font_size, px_ratio)
+  end
+
+  defp extract_px_ratio(options) do
+    case Keyword.get(options, :css_px_ratio, 1.0) do
+      ratio when is_number(ratio) and ratio > 0 -> ratio * 1.0
+      _ -> 1.0
+    end
   end
 
   @doc "Parses a CSS border shorthand such as `1px solid #e2e8f0`."
-  @spec parse_border_shorthand(binary() | nil) :: map()
-  def parse_border_shorthand(nil), do: %{}
+  @spec parse_border_shorthand(binary() | nil, keyword()) :: map()
+  def parse_border_shorthand(value, options \\ [])
+  def parse_border_shorthand(nil, _options), do: %{}
 
-  def parse_border_shorthand(value) when is_binary(value) do
+  def parse_border_shorthand(value, options) when is_binary(value) do
+    px_ratio = extract_px_ratio(options)
     trimmed = String.trim(value)
 
     if String.downcase(trimmed) == "none" do
@@ -855,7 +909,7 @@ defmodule PaperForge.Import.CSS do
     else
       trimmed
       |> tokenize_css_value()
-      |> Enum.reduce(%{}, &apply_border_token/2)
+      |> Enum.reduce(%{}, &apply_border_token(&1, &2, px_ratio))
     end
   end
 
@@ -883,21 +937,24 @@ defmodule PaperForge.Import.CSS do
   end
 
   @doc false
-  @spec table_options(map(), map(), map(), map()) :: keyword()
-  def table_options(table, header, cell, stripe) do
-    to_options(table)
+  @spec table_options(map(), map(), map(), map(), keyword()) :: keyword()
+  def table_options(table, header, cell, stripe, options \\ []) do
+    px_ratio = extract_px_ratio(options)
+
+    to_options(table, options)
     |> rename_option(:fill_color, :body_fill_color)
     |> put_color(:stroke_color, table["border-color"])
-    |> put_length(:line_width, table["border-width"])
+    |> put_length(:line_width, table["border-width"], px_ratio)
     |> put_border_style(table["border-style"])
     |> put_color(:header_fill_color, background_value(header))
     |> put_color(:header_color, header["color"])
     |> put_color(:body_fill_color, background_value(cell))
     |> put_color(:stripe_fill_color, background_value(stripe))
-    |> put_first_length(:padding, first_style([cell, header, table], "padding"))
+    |> put_first_length(:padding, first_style([cell, header, table], "padding"), px_ratio)
     |> put_line_height(
       first_style([cell, header, table], "line-height"),
-      parse_length(first_style([cell, table], "font-size"))
+      do_parse_length(first_style([cell, table], "font-size"), 10.0, px_ratio),
+      px_ratio
     )
     |> put_enum(:cell_align, first_style([cell, header], "text-align"), @text_align_values)
     |> put_enum(:cell_valign, first_style([cell, header], "vertical-align"), @valign_values)
@@ -2312,15 +2369,15 @@ defmodule PaperForge.Import.CSS do
     read_quoted_string(rest, quote_ch, [<<ch::utf8>> | acc])
   end
 
-  defp put_page_size(options, nil), do: options
+  defp put_page_size(options, nil, _px_ratio), do: options
 
-  defp put_page_size(options, value) do
+  defp put_page_size(options, value, px_ratio) do
     tokens = value |> String.downcase() |> String.split(~r/\s+/, trim: true)
-    apply_page_size_tokens(options, tokens)
+    apply_page_size_tokens(options, tokens, px_ratio)
   end
 
-  defp apply_page_size_tokens(options, [w_str, h_str]) do
-    case {parse_length(w_str), parse_length(h_str)} do
+  defp apply_page_size_tokens(options, [w_str, h_str], px_ratio) do
+    case {do_parse_length(w_str, 10.0, px_ratio), do_parse_length(h_str, 10.0, px_ratio)} do
       {w, h} when is_number(w) and is_number(h) and w > 0 and h > 0 ->
         Keyword.put(options, :size, {w, h})
 
@@ -2329,7 +2386,8 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp apply_page_size_tokens(options, tokens), do: apply_named_page_tokens(options, tokens)
+  defp apply_page_size_tokens(options, tokens, _px_ratio),
+    do: apply_named_page_tokens(options, tokens)
 
   defp apply_named_page_tokens(options, tokens) do
     Enum.reduce(tokens, options, fn token, acc ->
@@ -2342,8 +2400,8 @@ defmodule PaperForge.Import.CSS do
     end)
   end
 
-  defp put_page_margins(options, styles) do
-    {t, r, b, l} = parse_margin_sides(styles)
+  defp put_page_margins(options, styles, px_ratio) do
+    {t, r, b, l} = parse_margin_sides(styles, px_ratio)
 
     if Enum.any?([t, r, b, l], &(not is_nil(&1))) do
       Keyword.put(options, :margins,
@@ -2611,20 +2669,20 @@ defmodule PaperForge.Import.CSS do
 
   # -- Padding, margin, gaps, lengths & calc() --
 
-  defp parse_length_value("0", _base_font_size), do: 0.0
+  defp parse_length_value("0", _base_font_size, _px_ratio), do: 0.0
 
-  defp parse_length_value("calc(" <> _ = expr, base_font_size) do
-    case evaluate_calc(expr, base_font_size) do
+  defp parse_length_value("calc(" <> _ = expr, base_font_size, px_ratio) do
+    case evaluate_calc(expr, {base_font_size, px_ratio}) do
       {:ok, {:dim, pct, pt}} when abs(pct) < 1.0e-9 -> pt
       {:ok, {:scalar, val}} -> val
       _ -> nil
     end
   end
 
-  defp parse_length_value(trimmed, base_font_size) do
+  defp parse_length_value(trimmed, base_font_size, px_ratio) do
     cond do
       String.ends_with?(trimmed, "pt") -> parse_unit(trimmed, "pt", 1.0)
-      String.ends_with?(trimmed, "px") -> parse_unit(trimmed, "px", 1.0)
+      String.ends_with?(trimmed, "px") -> parse_unit(trimmed, "px", px_ratio * 1.0)
       String.ends_with?(trimmed, "in") -> parse_unit(trimmed, "in", 72.0)
       String.ends_with?(trimmed, "cm") -> parse_unit(trimmed, "cm", 28.3464567)
       String.ends_with?(trimmed, "mm") -> parse_unit(trimmed, "mm", 2.83464567)
@@ -2634,12 +2692,12 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp evaluate_calc("calc(" <> rest, base_font_size) do
+  defp evaluate_calc("calc(" <> rest, calc_ctx) do
     case extract_balanced_parens(rest, 1, []) do
       {:ok, inner, ""} ->
         inner
         |> tokenize_calc()
-        |> parse_calc_add_sub(base_font_size)
+        |> parse_calc_add_sub(calc_ctx)
         |> finish_calc()
 
       _ ->
@@ -2767,8 +2825,8 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp parse_calc_length(down, base) do
-    case parse_length_value(down, base) do
+  defp parse_calc_length(down, {base, px_ratio}) do
+    case parse_length_value(down, base, px_ratio) do
       n when is_number(n) -> {:ok, {:dim, 0.0, n}}
       _ -> :error
     end
@@ -2796,8 +2854,8 @@ defmodule PaperForge.Import.CSS do
   defp calc_apply(:div, {:scalar, a}, {:scalar, b}) when b != 0, do: {:ok, {:scalar, a / b}}
   defp calc_apply(_, _, _), do: :error
 
-  defp parse_calc_width(trimmed) do
-    case evaluate_calc(String.downcase(trimmed), 10.0) do
+  defp parse_calc_width(trimmed, px_ratio) do
+    case evaluate_calc(String.downcase(trimmed), {10.0, px_ratio}) do
       {:ok, {:dim, pct, pt}} when abs(pct) < 1.0e-9 -> pt
       {:ok, {:dim, pct, pt}} when abs(pt) < 1.0e-9 -> {:percent, pct}
       {:ok, {:dim, pct, pt}} -> {:calc, pct, pt}
@@ -2820,24 +2878,24 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp parse_four_sides(nil), do: {nil, nil, nil, nil}
+  defp parse_four_sides(nil, _px_ratio), do: {nil, nil, nil, nil}
 
-  defp parse_four_sides(value) when is_binary(value) do
+  defp parse_four_sides(value, px_ratio) when is_binary(value) do
     if :binary.match(value, " ") == :nomatch and :binary.match(value, "\t") == :nomatch do
-      case parse_length(value) do
+      case do_parse_length(value, 10.0, px_ratio) do
         nil -> {nil, nil, nil, nil}
         all -> {all, all, all, all}
       end
     else
-      parse_four_sides_multi(value)
+      parse_four_sides_multi(value, px_ratio)
     end
   end
 
-  defp parse_four_sides_multi(value) do
+  defp parse_four_sides_multi(value, px_ratio) do
     nums =
       value
       |> tokenize_css_value()
-      |> Enum.map(&parse_length/1)
+      |> Enum.map(&do_parse_length(&1, 10.0, px_ratio))
       |> Enum.reject(&is_nil/1)
 
     case nums do
@@ -2849,44 +2907,47 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp parse_vertical_margins(styles) do
+  defp parse_vertical_margins(styles, px_ratio) do
     case styles["margin"] do
       nil ->
-        {parse_length(styles["margin-top"]), parse_length(styles["margin-bottom"])}
+        {do_parse_length(styles["margin-top"], 10.0, px_ratio),
+         do_parse_length(styles["margin-bottom"], 10.0, px_ratio)}
 
       shorthand ->
-        {st, _sr, sb, _sl} = parse_four_sides(shorthand)
-        {parse_length(styles["margin-top"]) || st, parse_length(styles["margin-bottom"]) || sb}
+        {st, _sr, sb, _sl} = parse_four_sides(shorthand, px_ratio)
+
+        {do_parse_length(styles["margin-top"], 10.0, px_ratio) || st,
+         do_parse_length(styles["margin-bottom"], 10.0, px_ratio) || sb}
     end
   end
 
-  defp parse_margin_sides(styles) do
-    {st, sr, sb, sl} = parse_four_sides(styles["margin"])
+  defp parse_margin_sides(styles, px_ratio) do
+    {st, sr, sb, sl} = parse_four_sides(styles["margin"], px_ratio)
 
     {
-      parse_length(styles["margin-top"]) || st,
-      parse_length(styles["margin-right"]) || sr,
-      parse_length(styles["margin-bottom"]) || sb,
-      parse_length(styles["margin-left"]) || sl
+      do_parse_length(styles["margin-top"], 10.0, px_ratio) || st,
+      do_parse_length(styles["margin-right"], 10.0, px_ratio) || sr,
+      do_parse_length(styles["margin-bottom"], 10.0, px_ratio) || sb,
+      do_parse_length(styles["margin-left"], 10.0, px_ratio) || sl
     }
   end
 
-  defp cons_box_padding(options, styles) do
+  defp cons_box_padding(options, styles, px_ratio) do
     options =
       case styles["padding"] do
         nil -> options
-        pad -> cons_padding_shorthand(options, pad)
+        pad -> cons_padding_shorthand(options, pad, px_ratio)
       end
 
     options
-    |> cons_length(:padding_top, styles["padding-top"])
-    |> cons_length(:padding_right, styles["padding-right"])
-    |> cons_length(:padding_bottom, styles["padding-bottom"])
-    |> cons_length(:padding_left, styles["padding-left"])
+    |> cons_length(:padding_top, styles["padding-top"], px_ratio)
+    |> cons_length(:padding_right, styles["padding-right"], px_ratio)
+    |> cons_length(:padding_bottom, styles["padding-bottom"], px_ratio)
+    |> cons_length(:padding_left, styles["padding-left"], px_ratio)
   end
 
-  defp cons_padding_shorthand(options, pad) do
-    case parse_four_sides(pad) do
+  defp cons_padding_shorthand(options, pad, px_ratio) do
+    case parse_four_sides(pad, px_ratio) do
       {nil, nil, nil, nil} -> options
       {v, v, v, v} -> [{:padding, v} | options]
       {v, h, v, h} -> [{:padding, {v, h}} | options]
@@ -2894,18 +2955,18 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp parse_gaps(styles) do
-    {shorthand_row, shorthand_col} = parse_gap_shorthand(styles["gap"])
-    col_gap = parse_length(styles["column-gap"]) || shorthand_col
-    row_gap = parse_length(styles["row-gap"]) || shorthand_row
+  defp parse_gaps(styles, px_ratio) do
+    {shorthand_row, shorthand_col} = parse_gap_shorthand(styles["gap"], px_ratio)
+    col_gap = do_parse_length(styles["column-gap"], 10.0, px_ratio) || shorthand_col
+    row_gap = do_parse_length(styles["row-gap"], 10.0, px_ratio) || shorthand_row
     {col_gap, row_gap}
   end
 
-  defp parse_gap_shorthand(nil), do: {nil, nil}
+  defp parse_gap_shorthand(nil, _px_ratio), do: {nil, nil}
 
-  defp parse_gap_shorthand(val) do
+  defp parse_gap_shorthand(val, px_ratio) do
     if :binary.match(val, " ") == :nomatch and :binary.match(val, "\t") == :nomatch do
-      case parse_length(val) do
+      case do_parse_length(val, 10.0, px_ratio) do
         nil -> {nil, nil}
         g -> {g, g}
       end
@@ -2913,7 +2974,7 @@ defmodule PaperForge.Import.CSS do
       nums =
         val
         |> tokenize_css_value()
-        |> Enum.map(&parse_length/1)
+        |> Enum.map(&do_parse_length(&1, 10.0, px_ratio))
         |> Enum.reject(&is_nil/1)
 
       case nums do
@@ -2926,18 +2987,18 @@ defmodule PaperForge.Import.CSS do
 
   # -- Borders & shadows --
 
-  defp apply_border_token(token, acc) do
+  defp apply_border_token(token, acc, px_ratio) do
     case Map.fetch(@border_style_values, token) do
       {:ok, style} ->
         acc |> Map.put(:style, style) |> Map.put(:style_raw, token)
 
       :error ->
-        apply_border_non_exact_token(token, acc)
+        apply_border_non_exact_token(token, acc, px_ratio)
     end
   end
 
-  defp apply_border_non_exact_token(token, acc) do
-    case parse_length(token) do
+  defp apply_border_non_exact_token(token, acc, px_ratio) do
+    case do_parse_length(token, 10.0, px_ratio) do
       w when is_number(w) and w >= 0 ->
         Map.put(acc, :width, w)
 
@@ -2961,7 +3022,7 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp cons_options_border(options, styles) do
+  defp cons_options_border(options, styles, px_ratio) do
     raw_border = styles["border"]
     border_color = styles["border-color"]
     border_width = styles["border-width"]
@@ -2971,14 +3032,14 @@ defmodule PaperForge.Import.CSS do
          is_nil(border_style) do
       options
     else
-      border = parse_border_shorthand(raw_border)
+      border = parse_border_shorthand(raw_border, css_px_ratio: px_ratio)
       stroke = parse_color(border_color) || border[:color]
       style_raw = border_style || border[:style_raw]
 
       line_width =
         if style_raw == "none",
           do: 0,
-          else: parse_length(border_width) || border[:width]
+          else: do_parse_length(border_width, 10.0, px_ratio) || border[:width]
 
       options
       |> maybe_cons(:stroke_color, stroke)
@@ -2986,7 +3047,7 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp cons_box_border(options, styles) do
+  defp cons_box_border(options, styles, px_ratio) do
     raw_border = styles["border"]
     style_val = styles["border-style"]
     width_val = styles["border-width"]
@@ -2995,12 +3056,20 @@ defmodule PaperForge.Import.CSS do
     if is_nil(raw_border) and is_nil(style_val) and is_nil(width_val) and is_nil(color_val) do
       options
     else
-      border = parse_border_shorthand(raw_border)
-      apply_box_border(options, border, style_val || border[:style_raw], width_val, color_val)
+      border = parse_border_shorthand(raw_border, css_px_ratio: px_ratio)
+
+      apply_box_border(
+        options,
+        border,
+        style_val || border[:style_raw],
+        width_val,
+        color_val,
+        px_ratio
+      )
     end
   end
 
-  defp apply_box_border(options, border, style_val, width_val, color_val) do
+  defp apply_box_border(options, border, style_val, width_val, color_val, px_ratio) do
     border_style =
       if is_binary(style_val) do
         Map.get(@border_style_values, style_val) ||
@@ -3012,7 +3081,7 @@ defmodule PaperForge.Import.CSS do
     width =
       if border_style == :none,
         do: 0,
-        else: parse_length(width_val) || border[:width]
+        else: do_parse_length(width_val, 10.0, px_ratio) || border[:width]
 
     color = parse_color(color_val) || border[:color]
 
@@ -3028,22 +3097,22 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp cons_side_borders(options, styles) do
+  defp cons_side_borders(options, styles, px_ratio) do
     options
-    |> maybe_cons_side_border(:border_top, styles["border-top"])
-    |> maybe_cons_side_border(:border_right, styles["border-right"])
-    |> maybe_cons_side_border(:border_bottom, styles["border-bottom"])
-    |> maybe_cons_side_border(:border_left, styles["border-left"])
+    |> maybe_cons_side_border(:border_top, styles["border-top"], px_ratio)
+    |> maybe_cons_side_border(:border_right, styles["border-right"], px_ratio)
+    |> maybe_cons_side_border(:border_bottom, styles["border-bottom"], px_ratio)
+    |> maybe_cons_side_border(:border_left, styles["border-left"], px_ratio)
   end
 
-  defp maybe_cons_side_border(options, _opt_key, nil), do: options
+  defp maybe_cons_side_border(options, _opt_key, nil, _px_ratio), do: options
 
-  defp maybe_cons_side_border(options, opt_key, val) do
-    maybe_cons(options, opt_key, build_side_border(val))
+  defp maybe_cons_side_border(options, opt_key, val, px_ratio) do
+    maybe_cons(options, opt_key, build_side_border(val, px_ratio))
   end
 
-  defp build_side_border(val) do
-    parsed = parse_border_shorthand(val)
+  defp build_side_border(val, px_ratio) do
+    parsed = parse_border_shorthand(val, css_px_ratio: px_ratio)
 
     case parsed[:style] do
       :none ->
@@ -3057,24 +3126,24 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp cons_box_shadow(options, nil), do: options
+  defp cons_box_shadow(options, nil, _px_ratio), do: options
 
-  defp cons_box_shadow(options, value) do
+  defp cons_box_shadow(options, value, px_ratio) do
     trimmed = String.trim(value)
 
     if String.downcase(trimmed) == "none" do
       options
     else
-      maybe_cons(options, :shadow, parse_box_shadow(trimmed))
+      maybe_cons(options, :shadow, parse_box_shadow(trimmed, px_ratio))
     end
   end
 
-  defp parse_box_shadow(value) do
+  defp parse_box_shadow(value, px_ratio) do
     tokens = tokenize_css_value(value)
 
     {lengths_rev, color_token} =
       Enum.reduce(tokens, {[], nil}, fn tok, {lens, col} ->
-        case parse_length(tok) do
+        case do_parse_length(tok, 10.0, px_ratio) do
           n when is_number(n) -> {[n | lens], col}
           nil -> {lens, col || tok}
         end
@@ -3109,9 +3178,9 @@ defmodule PaperForge.Import.CSS do
     end)
   end
 
-  defp build_grid_tracks(tracks) do
+  defp build_grid_tracks(tracks, px_ratio) do
     count = length(tracks)
-    parsed = Enum.map(tracks, &parse_grid_track/1)
+    parsed = Enum.map(tracks, &parse_grid_track(&1, px_ratio))
 
     cond do
       Enum.all?(parsed, &match?({:fr, _}, &1)) ->
@@ -3143,7 +3212,7 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp parse_grid_track(token) do
+  defp parse_grid_track(token, px_ratio) do
     down = String.downcase(String.trim(token))
 
     cond do
@@ -3154,13 +3223,13 @@ defmodule PaperForge.Import.CSS do
         end
 
       String.starts_with?(down, "calc(") ->
-        parse_calc_width(down)
+        parse_calc_width(down, px_ratio)
 
       String.ends_with?(down, "%") ->
         parse_percent_track(down)
 
       true ->
-        parse_length(down)
+        do_parse_length(down, 10.0, px_ratio)
     end
   end
 
@@ -3171,18 +3240,18 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp parse_column_width_token(val) do
+  defp parse_column_width_token(val, px_ratio) do
     down = String.downcase(String.trim(val))
 
     cond do
       down in ["auto", "100%", "100.0%"] -> :fill
-      String.starts_with?(down, "calc(") -> parse_calc_width(down)
+      String.starts_with?(down, "calc(") -> parse_calc_width(down, px_ratio)
       String.ends_with?(down, "%") -> parse_percent_track(down)
-      true -> parse_length(down)
+      true -> do_parse_length(down, 10.0, px_ratio)
     end
   end
 
-  defp parse_flex_column_width(val) do
+  defp parse_flex_column_width(val, px_ratio) do
     case tokenize_css_value(val) do
       [grow] ->
         case Float.parse(grow) do
@@ -3191,7 +3260,7 @@ defmodule PaperForge.Import.CSS do
         end
 
       [_grow, _shrink, basis | _] ->
-        parse_column_width_token(basis)
+        parse_column_width_token(basis, px_ratio)
 
       _ ->
         :fill
@@ -3308,12 +3377,14 @@ defmodule PaperForge.Import.CSS do
   defp cons_color(options, _key, nil), do: options
   defp cons_color(options, key, value), do: maybe_cons(options, key, parse_color(value))
 
-  defp cons_length(options, _key, nil), do: options
-  defp cons_length(options, key, value), do: maybe_cons(options, key, parse_length(value))
+  defp cons_length(options, _key, nil, _px_ratio), do: options
 
-  defp cons_first_length(options, _key, nil), do: options
+  defp cons_length(options, key, value, px_ratio),
+    do: maybe_cons(options, key, do_parse_length(value, 10.0, px_ratio))
 
-  defp cons_first_length(options, key, value) do
+  defp cons_first_length(options, _key, nil, _px_ratio), do: options
+
+  defp cons_first_length(options, key, value, px_ratio) do
     first =
       if :binary.match(value, " ") == :nomatch and :binary.match(value, "\t") == :nomatch do
         value
@@ -3321,39 +3392,39 @@ defmodule PaperForge.Import.CSS do
         value |> tokenize_css_value() |> List.first()
       end
 
-    maybe_cons(options, key, parse_length(first))
+    maybe_cons(options, key, do_parse_length(first, 10.0, px_ratio))
   end
 
-  defp cons_line_height(options, nil, _font_size), do: options
+  defp cons_line_height(options, nil, _font_size, _px_ratio), do: options
 
-  defp cons_line_height(options, value, font_size) do
-    case parse_line_height_value(value, font_size) do
+  defp cons_line_height(options, value, font_size, px_ratio) do
+    case parse_line_height_value(value, font_size, px_ratio) do
       nil -> options
       lh -> [{:line_height, lh} | options]
     end
   end
 
-  defp parse_line_height_value(value, font_size) do
+  defp parse_line_height_value(value, font_size, px_ratio) do
     case Float.parse(value) do
       {multiplier, ""} when multiplier > 0 and multiplier <= 4.0 ->
         multiplier * (font_size || 10.0)
 
       _ ->
-        parse_line_height_trimmed(String.trim(value), font_size)
+        parse_line_height_trimmed(String.trim(value), font_size, px_ratio)
     end
   end
 
-  defp parse_line_height_trimmed(trimmed, font_size) do
+  defp parse_line_height_trimmed(trimmed, font_size, px_ratio) do
     case parse_bare_float(trimmed) do
       multiplier when is_number(multiplier) and multiplier > 0 and multiplier <= 4.0 ->
         multiplier * (font_size || 10.0)
 
       _ ->
-        parse_length(trimmed)
+        do_parse_length(trimmed, 10.0, px_ratio)
     end
   end
 
-  defp cons_box_width(options, nil, display) when is_binary(display) do
+  defp cons_box_width(options, nil, display, _px_ratio) when is_binary(display) do
     if display == "inline-block" or String.downcase(String.trim(display)) == "inline-block" do
       [{:width, :intrinsic} | options]
     else
@@ -3361,18 +3432,18 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp cons_box_width(options, nil, _display), do: options
+  defp cons_box_width(options, nil, _display, _px_ratio), do: options
 
-  defp cons_box_width(options, value, _display) when value in ["100%", "100.0%"],
+  defp cons_box_width(options, value, _display, _px_ratio) when value in ["100%", "100.0%"],
     do: [{:width, :content} | options]
 
-  defp cons_box_width(options, value, _display) do
+  defp cons_box_width(options, value, _display, px_ratio) do
     trimmed = String.trim(value)
     down = String.downcase(trimmed)
 
     cond do
       String.starts_with?(down, "calc(") ->
-        maybe_cons(options, :width, parse_calc_width(down))
+        maybe_cons(options, :width, parse_calc_width(down, px_ratio))
 
       String.ends_with?(trimmed, "%") ->
         case parse_bare_float(String.trim_trailing(trimmed, "%")) do
@@ -3381,37 +3452,42 @@ defmodule PaperForge.Import.CSS do
         end
 
       true ->
-        cons_length(options, :width, trimmed)
+        cons_length(options, :width, trimmed, px_ratio)
     end
   end
 
-  defp cons_position_options(options, %{"position" => pos} = styles) when is_binary(pos) do
+  defp cons_position_options(options, %{"position" => pos} = styles, px_ratio)
+       when is_binary(pos) do
     if pos == "absolute" or String.downcase(String.trim(pos)) == "absolute" do
       [{:position, :absolute} | options]
-      |> cons_length(:top, styles["top"])
-      |> cons_length(:right, styles["right"])
-      |> cons_length(:bottom, styles["bottom"])
-      |> cons_length(:left, styles["left"])
+      |> cons_length(:top, styles["top"], px_ratio)
+      |> cons_length(:right, styles["right"], px_ratio)
+      |> cons_length(:bottom, styles["bottom"], px_ratio)
+      |> cons_length(:left, styles["left"], px_ratio)
     else
       options
     end
   end
 
-  defp cons_position_options(options, _styles), do: options
+  defp cons_position_options(options, _styles, _px_ratio), do: options
 
-  defp cons_width(options, nil, nil), do: options
-  defp cons_width(options, nil, max_width), do: cons_single_width(options, max_width)
-  defp cons_width(options, width, _max_width), do: cons_single_width(options, width)
+  defp cons_width(options, nil, nil, _px_ratio), do: options
 
-  defp cons_single_width(options, value) when value in ["100%", "100.0%"],
+  defp cons_width(options, nil, max_width, px_ratio),
+    do: cons_single_width(options, max_width, px_ratio)
+
+  defp cons_width(options, width, _max_width, px_ratio),
+    do: cons_single_width(options, width, px_ratio)
+
+  defp cons_single_width(options, value, _px_ratio) when value in ["100%", "100.0%"],
     do: [{:width, :content} | options]
 
-  defp cons_single_width(options, "%" <> _value), do: options
+  defp cons_single_width(options, "%" <> _value, _px_ratio), do: options
 
-  defp cons_single_width(options, value) do
+  defp cons_single_width(options, value, px_ratio) do
     if String.ends_with?(String.trim(value), "%"),
       do: options,
-      else: cons_length(options, :width, value)
+      else: cons_length(options, :width, value, px_ratio)
   end
 
   defp put_align_valign(options, styles) do
@@ -3448,9 +3524,29 @@ defmodule PaperForge.Import.CSS do
     |> maybe_cons(:strikethrough, if(String.contains?(down, "line-through"), do: true, else: nil))
   end
 
-  defp cons_font(options, nil), do: options
+  defp cons_font(options, nil, _custom_fonts), do: options
 
-  defp cons_font(options, value)
+  defp cons_font(options, value, custom_fonts) when map_size(custom_fonts) == 0 do
+    cons_builtin_font(options, value)
+  end
+
+  defp cons_font(options, value, custom_fonts) do
+    case match_custom_font(value, custom_fonts) do
+      nil -> cons_builtin_font(options, value)
+      font_name -> [{:font, font_name} | options]
+    end
+  end
+
+  defp match_custom_font(value, custom_fonts) do
+    value
+    |> String.split(",")
+    |> Enum.find_value(fn part ->
+      candidate = part |> String.trim() |> strip_quotes() |> String.downcase()
+      Map.get(custom_fonts, candidate)
+    end)
+  end
+
+  defp cons_builtin_font(options, value)
        when value in [
               "Helvetica, sans-serif",
               "Helvetica,sans-serif",
@@ -3461,12 +3557,49 @@ defmodule PaperForge.Import.CSS do
             ],
        do: [{:font, :helvetica} | options]
 
-  defp cons_font(options, value)
+  defp cons_builtin_font(options, value)
        when value in ["Courier, monospace", "monospace", "courier, monospace"],
        do: [{:font, :courier} | options]
 
-  defp cons_font(options, value) do
+  defp cons_builtin_font(options, value) do
     maybe_cons(options, :font, match_font_family(String.downcase(value)))
+  end
+
+  defp cons_grid_col_span(options, nil), do: options
+
+  defp cons_grid_col_span(options, value) when is_binary(value) do
+    maybe_cons(options, :grid_col_span, parse_grid_col_span(value))
+  end
+
+  defp parse_grid_col_span(value) do
+    down = String.downcase(String.trim(value))
+
+    case Regex.run(~r/\bspan\s+(\d+)\b/, down, capture: :all_but_first) do
+      [digits] -> parse_positive_int(digits)
+      _ -> parse_grid_line_span(down)
+    end
+  end
+
+  defp parse_grid_line_span(down) do
+    case String.split(down, "/", parts: 2) do
+      [start_s, end_s] ->
+        with {s, ""} when s > 0 <- Integer.parse(String.trim(start_s)),
+             {e, ""} when e > s <- Integer.parse(String.trim(end_s)) do
+          e - s
+        else
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp parse_positive_int(str) do
+    case Integer.parse(str) do
+      {n, ""} when n > 0 -> n
+      _ -> nil
+    end
   end
 
   defp cons_fit(options, "contain"), do: [{:fit, :contain} | options]
@@ -3492,15 +3625,15 @@ defmodule PaperForge.Import.CSS do
     maybe_put(options, key, parse_color(value))
   end
 
-  defp put_length(options, _key, nil), do: options
+  defp put_length(options, _key, nil, _px_ratio), do: options
 
-  defp put_length(options, key, value) do
-    maybe_put(options, key, parse_length(value))
+  defp put_length(options, key, value, px_ratio) do
+    maybe_put(options, key, do_parse_length(value, 10.0, px_ratio))
   end
 
-  defp put_first_length(options, _key, nil), do: options
+  defp put_first_length(options, _key, nil, _px_ratio), do: options
 
-  defp put_first_length(options, key, value) do
+  defp put_first_length(options, key, value, px_ratio) do
     first =
       if :binary.match(value, " ") == :nomatch and :binary.match(value, "\t") == :nomatch do
         value
@@ -3508,13 +3641,13 @@ defmodule PaperForge.Import.CSS do
         value |> tokenize_css_value() |> List.first()
       end
 
-    maybe_put(options, key, parse_length(first))
+    maybe_put(options, key, do_parse_length(first, 10.0, px_ratio))
   end
 
-  defp put_line_height(options, nil, _font_size), do: options
+  defp put_line_height(options, nil, _font_size, _px_ratio), do: options
 
-  defp put_line_height(options, value, font_size) do
-    maybe_put(options, :line_height, parse_line_height_value(value, font_size))
+  defp put_line_height(options, value, font_size, px_ratio) do
+    maybe_put(options, :line_height, parse_line_height_value(value, font_size, px_ratio))
   end
 
   defp put_enum(options, _key, nil, _values), do: options

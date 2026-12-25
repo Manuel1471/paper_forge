@@ -44,6 +44,19 @@ defmodule PaperForge.PDF.TextExtractor do
 
   defdelegate extract_text(document, options \\ []), to: __MODULE__, as: :extract
 
+  @doc """
+  Extracts text (and optional positioned spans) from a parsed PDF `document`.
+
+  ## Options
+
+    * `:pages` — `:all` (default), a `Range`, or a list of 1-based page numbers
+    * `:format` — `:pages` (default, returns list of page maps) or `:text` (joined binary)
+    * `:layout` — `false` (default) or `true` to include positioned `:spans`
+    * `:concurrency` — maximum parallel page-chunk workers; defaults to `1` (sequential,
+      safe inside Oban or Phoenix LiveView workers without saturating BEAM schedulers).
+      Pass `concurrency: :auto` to scale across `System.schedulers_online()` or a positive
+      integer `N > 1` for explicit parallel extraction on documents with 16+ pages.
+  """
   def extract(document, options \\ []) do
     pages = Graph.pages!(document)
     selected = select_pages(pages, Keyword.get(options, :pages, :all))
@@ -64,6 +77,19 @@ defmodule PaperForge.PDF.TextExtractor do
     end
   end
 
+  @doc """
+  Extracts reconstructed tables from a parsed PDF `document`.
+
+  ## Options
+
+    * `:pages` — `:all` (default), a `Range`, or a list of 1-based page numbers
+    * `:row_tolerance` — vertical clustering tolerance in points (default `3.0`)
+    * `:min_rows` — minimum rows to qualify as a table (default `2`)
+    * `:min_columns` — minimum columns per row (default `2`)
+    * `:column_gap` — minimum horizontal gap between columns in points (default `8.0`)
+    * `:concurrency` — defaults to `1` (sequential); pass `concurrency: :auto` or a positive
+      integer `N > 1` to opt into parallel page-chunk extraction on documents with 16+ pages.
+  """
   def extract_tables(document, options \\ []) when is_list(options) do
     row_tolerance = validate_non_neg_number!(options, :row_tolerance, 3.0)
     min_rows = validate_pos_integer!(options, :min_rows, 2)
@@ -86,7 +112,7 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp validate_concurrency!(options) do
-    case Keyword.get(options, :concurrency, :auto) do
+    case Keyword.get(options, :concurrency, 1) do
       :auto -> System.schedulers_online()
       n when is_integer(n) and n > 0 -> n
       other -> raise ArgumentError, "invalid concurrency option: #{inspect(other)}"

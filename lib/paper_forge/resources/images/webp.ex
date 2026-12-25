@@ -8,6 +8,12 @@ defmodule PaperForge.Images.WebP do
   - `VP8 ` lossy keyframe bitstreams (RFC 6386 via `PaperForge.Images.VP8`)
   - Extended `VP8X` containers including `"ALPH"` alpha chunks (uncompressed and
     VP8L-compressed with none, horizontal, vertical, and gradient filtering)
+
+  > #### Experimental {: .warning}
+  >
+  > Pure-Elixir `VP8 ` lossy decoding (`PaperForge.Images.VP8`) is experimental
+  > and evolving. Lossless `VP8L` decoding is stable; for mission-critical lossy
+  > photographic assets, prefer JPEG or PNG inputs.
   """
 
   import Bitwise

@@ -78,9 +78,9 @@ defmodule PaperForge.Layout.Block do
   end
 
   defp hash_identity(type, identity) do
-    h1 = :erlang.phash2(identity, 0x1000000)
-    h2 = :erlang.phash2({:pf_block_id, identity}, 0x1000000)
-    hash = Base.encode16(<<h1::24, h2::24>>, case: :lower)
+    h1 = :erlang.phash2(identity, 4_294_967_295)
+    h2 = :erlang.phash2({:pf_block_v2, identity}, 4_294_967_295)
+    hash = Base.encode16(<<h1::32, h2::32>>, case: :lower)
     "#{type}-#{hash}"
   end
 end

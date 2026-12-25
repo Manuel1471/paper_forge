@@ -7,6 +7,13 @@ defmodule PaperForge.Signature.Providers.OTP do
   `:RS384`, `:RS512`, `:PS256`, `:PS384`, `:PS512`, `:ES256`, `:ES384`,
   `:ES512`) and produces RFC 5652 CMS `SignedData` detached signatures with
   `/SubFilter /ETSI.CAdES.detached`.
+
+  > #### Experimental {: .warning}
+  >
+  > Standard PAdES signing and verification of unencrypted PDFs is
+  > production-ready. Signing already-encrypted PDFs (AES-128/AES-256
+  > incremental updates) is experimental and evolving; validate signed encrypted
+  > outputs against your target PDF viewers before production rollout.
   """
 
   @behaviour PaperForge.Signature.Provider

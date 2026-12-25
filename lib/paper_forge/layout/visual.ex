@@ -224,31 +224,97 @@ defmodule PaperForge.Layout.Visual do
     widths = resolve_column_widths!(opts, width, gap, count)
     justify = if kind == :row, do: Keyword.get(opts, :justify, :start), else: :start
     {start_x, step_gap} = row_x_and_gap(justify, width, widths, gap, count)
+    alignment = Keyword.get(opts, :valign, :top)
+
+    grid_rows =
+      if kind == :block_grid and Enum.any?(children, &has_grid_col_span?/1) do
+        pack_spanned_grid_rows(children, count, widths, start_x, step_gap)
+      else
+        pack_uniform_grid_rows(children, count, widths, start_x, step_gap)
+      end
 
     {rows, height} =
-      children
-      |> Enum.chunk_every(count)
-      |> Enum.map_reduce(0, fn row, y ->
-        {cells, _x} =
-          Enum.zip(row, widths)
-          |> Enum.map_reduce(start_x, fn {child, w}, x ->
+      Enum.map_reduce(grid_rows, 0, fn row, y ->
+        cells =
+          Enum.map(row, fn {child, x, w} ->
             {placements, h} = Engine.measure_fragment([child], w, doc)
-            {%{x: x, y: y, width: w, height: h, placements: placements}, x + w + step_gap}
+            %{x: x, y: y, width: w, height: h, placements: placements}
           end)
 
         row_height = cells |> Enum.map(& &1.height) |> Enum.max(fn -> 0 end)
-        alignment = Keyword.get(opts, :valign, :top)
-
-        cells =
-          Enum.map(cells, fn cell ->
-            align_cell(cell, alignment, y, row_height)
-          end)
-
-        {cells, y + row_height + gap}
+        aligned = Enum.map(cells, &align_cell(&1, alignment, y, row_height))
+        {aligned, y + row_height + gap}
       end)
 
     {List.flatten(rows), max(height - gap, 0)}
   end
+
+  defp has_grid_col_span?(child) do
+    case Keyword.get(child.options, :grid_col_span, 1) do
+      span when is_integer(span) and span > 1 -> true
+      _ -> false
+    end
+  end
+
+  defp pack_uniform_grid_rows(children, count, widths, start_x, step_gap) do
+    children
+    |> Enum.chunk_every(count)
+    |> Enum.map(fn row ->
+      {items, _x} =
+        Enum.zip(row, widths)
+        |> Enum.map_reduce(start_x, fn {child, w}, x ->
+          {{child, x, w}, x + w + step_gap}
+        end)
+
+      items
+    end)
+  end
+
+  defp pack_spanned_grid_rows(children, count, widths, start_x, step_gap) do
+    {col_xs, _} = Enum.map_reduce(widths, start_x, fn w, x -> {x, x + w + step_gap} end)
+    grid = %{count: count, widths: widths, col_x: List.to_tuple(col_xs), step_gap: step_gap}
+
+    {rows_rev, current_rev, _col} =
+      Enum.reduce(children, {[], [], 0}, &place_spanned_child(&1, &2, grid))
+
+    rows_rev
+    |> finalize_spanned_rows(current_rev)
+    |> Enum.reverse()
+  end
+
+  defp place_spanned_child(child, {rows, current, col}, grid) do
+    span = normalize_grid_col_span(Keyword.get(child.options, :grid_col_span, 1), grid.count)
+
+    if col > 0 and col + span > grid.count do
+      item = build_spanned_item(child, 0, span, grid)
+      append_spanned_item([Enum.reverse(current) | rows], [], item, span, grid.count)
+    else
+      item = build_spanned_item(child, col, span, grid)
+      append_spanned_item(rows, current, item, col + span, grid.count)
+    end
+  end
+
+  defp append_spanned_item(rows, current, item, next_col, count) when next_col >= count do
+    {[Enum.reverse([item | current]) | rows], [], 0}
+  end
+
+  defp append_spanned_item(rows, current, item, next_col, _count) do
+    {rows, [item | current], next_col}
+  end
+
+  defp finalize_spanned_rows(rows_rev, []), do: rows_rev
+  defp finalize_spanned_rows(rows_rev, pending), do: [Enum.reverse(pending) | rows_rev]
+
+  defp build_spanned_item(child, col_start, span, grid) do
+    x = elem(grid.col_x, col_start)
+    w = (grid.widths |> Enum.slice(col_start, span) |> Enum.sum()) + (span - 1) * grid.step_gap
+    {child, x, w}
+  end
+
+  defp normalize_grid_col_span(span, count) when is_integer(span) and span > 0,
+    do: min(span, count)
+
+  defp normalize_grid_col_span(_span, _count), do: 1
 
   defp icon_width(opts) do
     if Keyword.has_key?(opts, :icon),
