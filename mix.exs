@@ -8,7 +8,7 @@ defmodule PaperForge.MixProject do
     [
       app: :paper_forge,
       version: @version,
-      elixir: "~> 1.18",
+      elixir: "~> 1.15",
       test_ignore_filters: [~r/test\/support\//],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -39,7 +39,7 @@ defmodule PaperForge.MixProject do
 
   defp deps do
     [
-      {:qiroex, "~> 1.0"},
+      {:qiroex, "~> 1.0", optional: true},
       {:jason, "~> 1.4"},
       {:earmark_parser, "~> 1.4"},
       {:telemetry, "~> 1.3"},

@@ -17,7 +17,7 @@
 | Signal | Status |
 | --- | --- |
 | Current Release | **`v1.8.0`** (stable `1.x` SemVer contract) |
-| Runtime | **100% Pure Elixir / OTP** (`elixir ~> 1.18`) — no Chrome, no `wkhtmltopdf`, no Ghostscript, no NIFs |
+| Runtime | **100% Pure Elixir / OTP** (`elixir ~> 1.15`) — no Chrome, no `wkhtmltopdf`, no Ghostscript, no NIFs |
 | Verification | Unit + StreamData properties + SHA-256 deterministic golden digests · **0** compiler/ExDoc warnings · **0** `mix credo --strict` issues |
 | Package & Docs | [Hex.pm](https://hex.pm/packages/paper_forge) · [HexDocs](https://hexdocs.pm/paper_forge) · [Changelog](CHANGELOG.md) |
 
@@ -53,7 +53,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for methodology, p95 values, and reproducti
 
 ## Installation
 
-Add `paper_forge` to `mix.exs` (requires Elixir `~> 1.18`; zero external binaries or native compilers):
+Add `paper_forge` to `mix.exs` (requires Elixir `~> 1.15`; zero external binaries or native compilers):
 
 ```elixir
 def deps do
@@ -63,7 +63,7 @@ def deps do
 end
 ```
 
-*PAdES PKCS#8 signing and cryptographic verification work out of the box with pure Erlang/OTP (`:crypto` / `:public_key`). For PKCS#12/PFX or SignCore workflows on Elixir `1.19+`, optionally add `{:sign_core, "~> 0.1.4"}` and `{:soft_signer, "~> 0.1.0"}`.*
+*QR codes (`PaperForge.QRCode.Native`) and PAdES PKCS#8 signing/verification (`PaperForge.Signature.Providers.OTP`) work out of the box in pure Elixir/OTP on Elixir `1.15+`. Optionally add `{:qiroex, "~> 1.0"}` (Elixir `1.18+`) or `{:sign_core, "~> 0.1.4"}` + `{:soft_signer, "~> 0.1.0"}` (Elixir `1.19+`) for PKCS#12/PFX or SignCore workflows.*
 
 ---
 

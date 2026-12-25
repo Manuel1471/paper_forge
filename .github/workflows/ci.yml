@@ -89,3 +89,52 @@ jobs:
 
       - name: Build docs with warnings as errors
         run: mix docs --warnings-as-errors
+
+  compat:
+    name: Downstream Compat — Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - elixir: "1.15.8"
+            otp: "26.2"
+          - elixir: "1.16.3"
+            otp: "26.2"
+          - elixir: "1.17.5"
+            otp: "27.2"
+          - elixir: "1.18.4"
+            otp: "27.3"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Erlang and Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
+
+      - name: Install Hex and Rebar
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+
+      - name: Verify downstream installation, zero-warning compile & all-features smoke suite
+        run: |
+          mkdir -p /tmp/pf_compat_app
+          cat <<'EOF' > /tmp/pf_compat_app/mix.exs
+          defmodule PfCompatApp.MixProject do
+            use Mix.Project
+            def project do
+              [app: :pf_compat_app, version: "0.1.0", elixir: "~> 1.15", deps: [{:paper_forge, path: "${GITHUB_WORKSPACE}"}]]
+            end
+          end
+          EOF
+          sed -i "s|\${GITHUB_WORKSPACE}|${GITHUB_WORKSPACE}|g" /tmp/pf_compat_app/mix.exs
+          cd /tmp/pf_compat_app
+          mix deps.get
+          mix compile --warnings-as-errors
+          mix run "${GITHUB_WORKSPACE}/test/support/compat_smoke.exs"
