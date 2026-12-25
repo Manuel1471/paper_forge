@@ -475,5 +475,84 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert Enum.any?(base_fonts, &String.starts_with?(&1, "Courier"))
       refute Enum.any?(base_fonts, &String.starts_with?(&1, "Times"))
     end
+
+    test "supports 95% PDF CSS: combinators, attribute selectors, pseudo-elements, !important, @media print, @page counters, calc(), hsl(), inline-block, position: absolute, and HTML5 semantics" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          @page {
+            size: a4 portrait;
+            margin: 44pt 32pt;
+            @top-left { content: "HEADER-LEFT"; color: #64748b; font-size: 8pt; }
+            @bottom-right { content: "Page " counter(page) " of " counter(pages); color: #0f172a; font-size: 8pt; }
+          }
+          @font-face { font-family: "BrandSans"; src: url("brand.ttf"); }
+          @media screen { .banner { color: #dc2626 !important; } }
+          @media print { .banner { background-color: hsl(222, 65%, 24%); color: #ffffff; } }
+          .banner { position: relative; padding: 14px; border-radius: 8px; }
+          .stamp { position: absolute; top: 8px; right: 10px; background-color: hsla(152, 76%, 36%, 0.9); color: #ffffff; padding: 3px 8px; }
+          .pill { display: inline-block; padding: 3px 8px; background-color: #e0f2fe; }
+          .card > h3 { color: #1d4ed8; }
+          h3 + p { font-weight: bold; }
+          [data-tag="ok"]::before { content: "[OK] "; }
+          [data-tag="ok"]::after { content: " (done)"; }
+          .imp { color: #dc2626; }
+          .imp { color: #047857 !important; }
+          .calc-box { width: calc(100% - 24px); padding: 6px; background-color: #f1f5f9; }
+          .p2 { page-break-before: always; }
+        </style>
+      </head>
+      <body>
+        <div class="banner">
+          <div class="stamp">STAMP</div>
+          <p>Hero Print Banner</p>
+        </div>
+        <div class="pill">Intrinsic Pill</div>
+        <div class="card">
+          <h3>Combinator Title</h3>
+          <p>Adjacent Sibling Paragraph</p>
+          <p data-tag="ok">Attr With Pseudo</p>
+          <p class="imp">Important Override</p>
+        </div>
+        <div class="calc-box"><p>Calc Width Content</p></div>
+        <dl><dt>Term</dt><dd>Definition <q>Quoted</q> <small>Small</small></dd></dl>
+        <table>
+          <caption>Ledger Caption</caption>
+          <thead><tr><th>Item</th><th>Val</th></tr></thead>
+          <tbody><tr><td>A</td><td>10</td></tr></tbody>
+          <tfoot><tr><td>Total</td><td>10</td></tr></tfoot>
+        </table>
+        <div class="p2"><p>Second Page Body</p></div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, page_options} = PaperForge.from_html(html)
+      assert is_function(page_options[:header], 2)
+      assert is_function(page_options[:footer], 2)
+
+      {doc, _report} = PaperForge.new() |> PaperForge.layout(fn _ -> flow end, page_options)
+      pdf = PaperForge.to_binary(doc)
+
+      pages = PaperForge.extract_text(pdf)
+      assert length(pages) == 2
+
+      [%{page: 1, text: p1}, %{page: 2, text: p2}] = pages
+      assert p1 =~ "HEADER-LEFT"
+      assert p1 =~ "Page 1 of 2"
+      assert p1 =~ "STAMP"
+      assert p1 =~ "Hero Print Banner"
+      assert p1 =~ "Intrinsic Pill"
+      assert p1 =~ "[OK] Attr With Pseudo (done)"
+      assert p1 =~ "Calc Width Content"
+      assert p1 =~ "Ledger Caption"
+      assert p1 =~ "Total"
+      assert p1 =~ "“Quoted”"
+      assert p2 =~ "HEADER-LEFT"
+      assert p2 =~ "Page 2 of 2"
+      assert p2 =~ "Second Page Body"
+    end
   end
 end

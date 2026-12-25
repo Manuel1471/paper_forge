@@ -9,11 +9,11 @@ defmodule PaperForge.Import.HTML do
   and CSS custom properties (`var(--name)`).
   """
 
-  alias PaperForge.{Color, Flow}
+  alias PaperForge.{Color, Flow, Page}
   alias PaperForge.Import.{CSS, XML}
 
-  @container_tags ~w(div section article header footer main aside nav)
-  @inline_tags ~w(strong b em i u s del sup sub mark a span code)
+  @container_tags ~w(div section article header footer main aside nav figure dl details)
+  @inline_tags ~w(strong b em i u s del sup sub mark a span code small q cite abbr time)
   @ignored_tags ~w(style script head title meta link)
 
   @doc """
@@ -36,10 +36,155 @@ defmodule PaperForge.Import.HTML do
 
     with {:ok, root} <- scan(wrapped),
          {:ok, rules} <- css_rules(root, options) do
-      nodes = root |> element_content() |> Enum.map(&normalize/1)
-      page_options = CSS.page_options(rules)
+      nodes = root |> element_content() |> Enum.map(&normalize/1) |> enrich_nodes([])
+      page_options = rules |> CSS.page_options() |> finalize_page_options()
       compile_flow(nodes, rules, page_options)
     end
+  end
+
+  # -- DOM context enrichment (ancestors & element siblings) --
+
+  defp enrich_nodes(nodes, ancestors) do
+    sibling_count = Enum.count(nodes, &element_node?/1)
+
+    {enriched_rev, _idx, _prev} =
+      Enum.reduce(nodes, {[], 0, []}, fn node, {acc, idx, prev_siblings} ->
+        if element_node?(node) do
+          next_idx = idx + 1
+          summary = node_summary(node, next_idx, sibling_count)
+          children = enrich_nodes(node.children, [summary | ancestors])
+
+          enriched =
+            node
+            |> Map.put(:children, children)
+            |> Map.put(:index, next_idx)
+            |> Map.put(:sibling_count, sibling_count)
+            |> Map.put(:prev_siblings, prev_siblings)
+            |> Map.put(:ancestors, ancestors)
+
+          {[enriched | acc], next_idx, [summary | prev_siblings]}
+        else
+          {[node | acc], idx, prev_siblings}
+        end
+      end)
+
+    Enum.reverse(enriched_rev)
+  end
+
+  defp element_node?(%{tag: "#text"}), do: false
+  defp element_node?(%{tag: tag}), do: tag not in @ignored_tags
+
+  defp node_summary(node, index, sibling_count) do
+    %{
+      tag: node.tag,
+      attrs: node.attrs,
+      index: index,
+      sibling_count: sibling_count,
+      children_empty?: node_empty?(node)
+    }
+  end
+
+  defp node_empty?(%{children: children}) do
+    Enum.all?(children, fn
+      %{tag: "#text", text: text} -> (text || "") == ""
+      _ -> false
+    end)
+  end
+
+  # -- @page margin boxes -> native header/footer callbacks --
+
+  defp finalize_page_options(page_options) do
+    {margin_boxes, cleaned} = Keyword.pop(page_options, :page_margins_boxes)
+    cleaned = Keyword.delete(cleaned, :font_faces)
+
+    case margin_boxes do
+      boxes when is_map(boxes) and map_size(boxes) > 0 ->
+        cleaned
+        |> maybe_put_margin_band(:header, boxes, [
+          {:top_left, :left},
+          {:top_center, :center},
+          {:top_right, :right}
+        ])
+        |> maybe_put_margin_band(:footer, boxes, [
+          {:bottom_left, :left},
+          {:bottom_center, :center},
+          {:bottom_right, :right}
+        ])
+
+      _ ->
+        cleaned
+    end
+  end
+
+  defp maybe_put_margin_band(options, kind, boxes, slots) do
+    case extract_margin_entries(boxes, slots) do
+      [] -> options
+      entries -> Keyword.put(options, kind, margin_band_renderer(kind, entries))
+    end
+  end
+
+  defp extract_margin_entries(boxes, slots) do
+    Enum.flat_map(slots, fn {box_key, align} ->
+      case Map.get(boxes, box_key) do
+        %{content: tokens} = entry when is_list(tokens) and tokens != [] ->
+          [{align, entry}]
+
+        _ ->
+          []
+      end
+    end)
+  end
+
+  defp margin_band_renderer(kind, entries) do
+    fn page, ctx ->
+      Enum.reduce(entries, page, fn {align, entry}, acc ->
+        render_margin_box_entry(acc, kind, align, entry, ctx)
+      end)
+    end
+  end
+
+  defp render_margin_box_entry(page, kind, align, entry, ctx) do
+    text =
+      entry.content
+      |> resolve_page_content(ctx)
+      |> apply_text_transform(entry.styles["text-transform"])
+
+    if text == "" do
+      page
+    else
+      opts =
+        entry.styles
+        |> CSS.to_options()
+        |> Keyword.take([:color, :size, :font, :weight, :style])
+
+      size = Keyword.get(opts, :size, 9)
+      margin = if kind == :header, do: page.margins.top, else: page.margins.bottom
+      top = if kind == :header, do: 0, else: Page.content_bottom(page)
+      y = top + max(0.0, (margin - size * 1.2) / 2) + size
+
+      text_opts =
+        Keyword.merge(
+          [
+            x: ctx.content_left,
+            y: y,
+            width: ctx.content_width,
+            align: align,
+            size: size
+          ],
+          opts
+        )
+
+      Page.text(page, text, text_opts)
+    end
+  end
+
+  defp resolve_page_content(tokens, ctx) do
+    Enum.map_join(tokens, "", fn
+      {:counter, :page} -> Integer.to_string(ctx.page_number)
+      {:counter, :pages} -> Integer.to_string(ctx.total_pages)
+      binary when is_binary(binary) -> binary
+      _ -> ""
+    end)
   end
 
   # -- HTML scanning & normalization --
@@ -205,14 +350,16 @@ defmodule PaperForge.Import.HTML do
   defp maybe_page_break(flow, true), do: Flow.page_break(flow)
   defp maybe_page_break(flow, false), do: flow
 
-  defp render_visible_node(flow, %{tag: "h" <> level} = node, _rules, styles, _item_mode?)
+  defp render_visible_node(flow, %{tag: "h" <> level} = node, rules, styles, _item_mode?)
        when level in ~w(1 2 3 4 5 6) do
-    options = CSS.to_options(styles) |> Keyword.put(:level, String.to_integer(level))
+    level_int = String.to_integer(level)
+    options = CSS.to_options(styles) |> Keyword.put(:level, level_int)
 
     if needs_visual_wrapper?(styles) do
       box_opts =
         styles
         |> CSS.to_box_options()
+        |> maybe_put_absolute_intrinsic(styles)
         |> Keyword.put_new(:padding, 0)
         |> Keyword.put_new(:gap, 0)
 
@@ -220,32 +367,35 @@ defmodule PaperForge.Import.HTML do
         Keyword.drop(options, [:space_before, :space_after]) |> Keyword.put(:space_after, 0)
 
       Flow.box(flow, box_opts, fn inner ->
-        Flow.heading(inner, styled_text(node, styles), inner_opts)
+        render_heading_body(inner, node, level_int, rules, styles, inner_opts)
       end)
     else
-      Flow.heading(flow, styled_text(node, styles), options)
+      render_heading_body(flow, node, level_int, rules, styles, options)
     end
   end
 
   defp render_visible_node(flow, %{tag: "p"} = node, rules, styles, _item_mode?) do
-    options = CSS.to_options(styles)
+    render_paragraph_node(flow, node, rules, styles, [])
+  end
 
-    if needs_visual_wrapper?(styles) do
-      box_opts =
-        styles
-        |> CSS.to_box_options()
-        |> Keyword.put_new(:padding, 0)
-        |> Keyword.put_new(:gap, 0)
+  defp render_visible_node(flow, %{tag: "figcaption"} = node, rules, styles, _item_mode?) do
+    render_paragraph_node(flow, node, rules, styles, size: 9, color: Color.gray(0.35))
+  end
 
-      inner_opts =
-        Keyword.drop(options, [:space_before, :space_after]) |> Keyword.put(:space_after, 0)
+  defp render_visible_node(flow, %{tag: "dt"} = node, rules, styles, _item_mode?) do
+    render_paragraph_node(flow, node, rules, styles, weight: :bold, space_after: 2)
+  end
 
-      Flow.box(flow, box_opts, fn inner ->
-        render_paragraph_body(inner, node, rules, styles, inner_opts)
-      end)
-    else
-      render_paragraph_body(flow, node, rules, styles, options)
-    end
+  defp render_visible_node(flow, %{tag: "dd"} = node, rules, styles, _item_mode?) do
+    render_paragraph_node(flow, node, rules, styles, indent: 18)
+  end
+
+  defp render_visible_node(flow, %{tag: "summary"} = node, rules, styles, _item_mode?) do
+    render_paragraph_node(flow, node, rules, styles, weight: :bold, space_after: 4)
+  end
+
+  defp render_visible_node(flow, %{tag: "address"} = node, rules, styles, item_mode?) do
+    render_container(flow, node, rules, Map.put_new(styles, "font-style", "italic"), item_mode?)
   end
 
   defp render_visible_node(flow, %{tag: "blockquote"} = node, _rules, styles, _item_mode?) do
@@ -269,7 +419,10 @@ defmodule PaperForge.Import.HTML do
     items =
       node.children
       |> Enum.filter(&(&1.tag == "li"))
-      |> Enum.map(fn item -> styled_text(item, CSS.styles_for(item, rules, styles)) end)
+      |> Enum.map(fn item ->
+        item_styles = CSS.styles_for(item, rules, styles)
+        list_item_text(item, rules, item_styles)
+      end)
 
     options =
       styles
@@ -280,6 +433,7 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp render_visible_node(flow, %{tag: "table"} = node, rules, styles, _item_mode?) do
+    flow = maybe_render_table_caption(flow, node, rules, styles)
     {columns, rows, css_options} = compile_table(node, rules, styles)
 
     Flow.table(
@@ -311,16 +465,87 @@ defmodule PaperForge.Import.HTML do
 
   defp render_visible_node(flow, %{tag: tag} = node, rules, styles, _item_mode?)
        when tag in @inline_tags do
-    render_inline_group(flow, [node], rules, styles)
+    if position_absolute?(styles) do
+      box_opts =
+        styles
+        |> CSS.to_box_options()
+        |> maybe_put_absolute_intrinsic(styles)
+        |> Keyword.put_new(:padding, 0)
+        |> Keyword.put_new(:gap, 0)
+
+      Flow.box(flow, box_opts, fn inner ->
+        render_inline_group(inner, [node], rules, styles, {nil, nil})
+      end)
+    else
+      render_inline_group(flow, [node], rules, styles, {nil, nil})
+    end
   end
 
   defp render_visible_node(flow, node, rules, styles, _item_mode?) do
     render_nodes(flow, node.children, rules, styles)
   end
 
+  defp render_paragraph_node(flow, node, rules, styles, defaults) do
+    options = Keyword.merge(defaults, CSS.to_options(styles))
+
+    if needs_visual_wrapper?(styles) do
+      box_opts =
+        styles
+        |> CSS.to_box_options()
+        |> maybe_put_absolute_intrinsic(styles)
+        |> Keyword.put_new(:padding, 0)
+        |> Keyword.put_new(:gap, 0)
+
+      inner_opts =
+        Keyword.drop(options, [:space_before, :space_after]) |> Keyword.put(:space_after, 0)
+
+      Flow.box(flow, box_opts, fn inner ->
+        render_paragraph_body(inner, node, rules, styles, inner_opts)
+      end)
+    else
+      render_paragraph_body(flow, node, rules, styles, options)
+    end
+  end
+
+  defp render_heading_body(flow, node, level_int, rules, styles, options) do
+    before_p = pseudo_content(node, :before, rules, styles)
+    after_p = pseudo_content(node, :after, rules, styles)
+
+    if before_p || after_p do
+      runs =
+        pseudo_runs(before_p) ++
+          [styled_text(node, styles)] ++
+          pseudo_runs(after_p)
+
+      rich_opts =
+        options
+        |> Keyword.delete(:level)
+        |> Keyword.put_new(:weight, :bold)
+        |> Keyword.put_new(:size, default_heading_size(level_int))
+
+      Flow.rich_text(flow, runs, rich_opts)
+    else
+      Flow.heading(flow, styled_text(node, styles), options)
+    end
+  end
+
+  defp default_heading_size(1), do: 20
+  defp default_heading_size(2), do: 16
+  defp default_heading_size(3), do: 14
+  defp default_heading_size(4), do: 12
+  defp default_heading_size(5), do: 11
+  defp default_heading_size(_), do: 10
+
   defp render_paragraph_body(flow, node, rules, styles, options) do
-    if contains_inline_element?(node.children) do
-      runs = build_rich_runs(node.children, rules, styles)
+    before_p = pseudo_content(node, :before, rules, styles)
+    after_p = pseudo_content(node, :after, rules, styles)
+
+    if before_p || after_p || contains_inline_element?(node.children) do
+      runs =
+        pseudo_runs(before_p) ++
+          build_rich_runs(node.children, rules, styles) ++
+          pseudo_runs(after_p)
+
       Flow.rich_text(flow, runs, options)
     else
       Flow.paragraph(flow, styled_text(node, styles), options)
@@ -328,10 +553,22 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp needs_visual_wrapper?(styles) do
-    Enum.any?(
-      ~w(border-top border-right border-bottom border-left border-radius box-shadow),
-      &Map.has_key?(styles, &1)
-    ) or String.contains?(styles["background"] || "", "linear-gradient")
+    position_absolute?(styles) or
+      Enum.any?(
+        ~w(border-top border-right border-bottom border-left border-radius box-shadow),
+        &Map.has_key?(styles, &1)
+      ) or String.contains?(styles["background"] || "", "linear-gradient")
+  end
+
+  defp position_absolute?(%{"position" => pos}) when is_binary(pos),
+    do: String.downcase(String.trim(pos)) == "absolute"
+
+  defp position_absolute?(_), do: false
+
+  defp maybe_put_absolute_intrinsic(opts, styles) do
+    if position_absolute?(styles),
+      do: Keyword.put_new(opts, :width, :intrinsic),
+      else: opts
   end
 
   # -- Native Box Model containers (flex, grid, box) --
@@ -354,7 +591,7 @@ defmodule PaperForge.Import.HTML do
 
     if styles["flex-direction"] == "column" do
       Flow.column(flow, box_opts, fn inner ->
-        render_container_children(inner, node.children, rules, styles)
+        render_container_children(inner, node, rules, styles)
       end)
     else
       wrap? = Keyword.get(box_opts, :flex_wrap, false)
@@ -389,16 +626,18 @@ defmodule PaperForge.Import.HTML do
 
   defp render_block_container(flow, node, rules, styles, {item_mode?, strip_width?}) do
     cond do
-      CSS.has_box_styling?(styles) ->
+      CSS.has_box_styling?(styles) or position_absolute?(styles) or
+          inline_block?(styles) ->
         box_opts =
           styles
           |> CSS.to_box_options()
+          |> maybe_put_absolute_intrinsic(styles)
           |> maybe_strip_width(strip_width?)
           |> Keyword.put_new(:padding, 0)
           |> Keyword.put_new(:gap, 0)
 
         Flow.box(flow, box_opts, fn inner ->
-          render_container_children(inner, node.children, rules, styles)
+          render_container_children(inner, node, rules, styles)
         end)
 
       item_mode? ->
@@ -410,7 +649,7 @@ defmodule PaperForge.Import.HTML do
           |> Keyword.put_new(:gap, 2)
 
         Flow.column(flow, col_opts, fn inner ->
-          render_container_children(inner, node.children, rules, styles)
+          render_container_children(inner, node, rules, styles)
         end)
 
       true ->
@@ -420,40 +659,56 @@ defmodule PaperForge.Import.HTML do
 
         flow
         |> maybe_spacer(margin_top)
-        |> render_container_children(node.children, rules, styles)
+        |> render_container_children(node, rules, styles)
         |> maybe_spacer(margin_bottom)
     end
   end
+
+  defp inline_block?(%{"display" => display}) when is_binary(display),
+    do: String.downcase(String.trim(display)) == "inline-block"
+
+  defp inline_block?(_), do: false
 
   defp maybe_spacer(flow, margin) when is_number(margin) and margin > 0,
     do: Flow.spacer(flow, margin)
 
   defp maybe_spacer(flow, _), do: flow
 
-  defp render_container_children(flow, children, rules, styles) do
+  defp render_container_children(flow, node, rules, styles) do
+    children = node.children
     non_empty = Enum.reject(children, &whitespace_text?/1)
+    before_p = pseudo_content(node, :before, rules, styles)
+    after_p = pseudo_content(node, :after, rules, styles)
 
     cond do
-      non_empty == [] ->
+      non_empty == [] and is_nil(before_p) and is_nil(after_p) ->
         flow
 
-      Enum.all?(non_empty, &inline_or_text?/1) ->
-        render_inline_group(flow, children, rules, styles)
+      non_empty != [] and Enum.all?(non_empty, &inline_or_text?/1) ->
+        render_inline_group(flow, children, rules, styles, {before_p, after_p})
 
       true ->
-        render_nodes(flow, children, rules, styles)
+        flow
+        |> maybe_render_pseudo_block(before_p)
+        |> render_nodes(children, rules, styles)
+        |> maybe_render_pseudo_block(after_p)
     end
   end
 
-  defp render_inline_group(flow, children, rules, styles) do
+  defp render_inline_group(flow, children, rules, styles, {before_p, after_p}) do
     opts =
       styles
       |> CSS.to_options()
       |> Keyword.drop([:padding, :fill_color, :stroke_color, :line_width, :width, :height])
       |> Keyword.put_new(:space_after, 0)
 
-    if contains_inline_element?(children) do
-      Flow.rich_text(flow, build_rich_runs(children, rules, styles), opts)
+    if before_p || after_p || contains_inline_element?(children) do
+      runs =
+        pseudo_runs(before_p) ++
+          build_rich_runs(children, rules, styles) ++
+          pseudo_runs(after_p)
+
+      Flow.rich_text(flow, runs, opts)
     else
       text =
         children
@@ -465,6 +720,61 @@ defmodule PaperForge.Import.HTML do
       if text == "", do: flow, else: Flow.paragraph(flow, text, opts)
     end
   end
+
+  # -- Pseudo-element helpers (::before / ::after) --
+
+  defp pseudo_content(node, pseudo, rules, styles) do
+    case CSS.pseudo_styles_for(node, pseudo, rules, styles) do
+      %{"content" => content} = p_styles when is_binary(content) and content != "" ->
+        if p_styles["display"] == "none" or p_styles["visibility"] == "hidden",
+          do: nil,
+          else: p_styles
+
+      _ ->
+        nil
+    end
+  end
+
+  defp pseudo_runs(nil), do: []
+
+  defp pseudo_runs(%{"content" => content} = p_styles) do
+    text = apply_text_transform(content, p_styles["text-transform"])
+    opts = inline_css_options(p_styles)
+    if opts == [], do: [text], else: [{text, opts}]
+  end
+
+  defp maybe_render_pseudo_block(flow, nil), do: flow
+
+  defp maybe_render_pseudo_block(flow, %{"content" => content} = p_styles) do
+    text = apply_text_transform(content, p_styles["text-transform"])
+    p_opts = p_styles |> CSS.to_options() |> Keyword.put_new(:space_after, 0)
+
+    if CSS.has_box_styling?(p_styles) or position_absolute?(p_styles) do
+      box_opts =
+        p_styles
+        |> CSS.to_box_options()
+        |> maybe_put_absolute_intrinsic(p_styles)
+        |> Keyword.put_new(:padding, 0)
+        |> Keyword.put_new(:gap, 0)
+
+      Flow.box(flow, box_opts, fn inner ->
+        Flow.paragraph(inner, text, Keyword.drop(p_opts, [:space_before, :space_after]))
+      end)
+    else
+      Flow.paragraph(flow, text, p_opts)
+    end
+  end
+
+  defp list_item_text(item, rules, item_styles) do
+    before_text = pseudo_plain_text(pseudo_content(item, :before, rules, item_styles))
+    after_text = pseudo_plain_text(pseudo_content(item, :after, rules, item_styles))
+    before_text <> styled_text(item, item_styles) <> after_text
+  end
+
+  defp pseudo_plain_text(nil), do: ""
+
+  defp pseudo_plain_text(%{"content" => content} = p_styles),
+    do: apply_text_transform(content, p_styles["text-transform"])
 
   defp resolve_flex_column_widths(children, rules, parent_styles) do
     items = Enum.reject(children, &whitespace_text?/1)
@@ -546,19 +856,32 @@ defmodule PaperForge.Import.HTML do
       |> Keyword.merge(tag_opts)
       |> Keyword.merge(explicit_css_opts)
 
-    Enum.flat_map(node.children, &collect_runs(&1, rules, node_styles, merged_opts, base_size))
+    child_runs =
+      Enum.flat_map(node.children, &collect_runs(&1, rules, node_styles, merged_opts, base_size))
+
+    if node.tag == "q" do
+      wrap_quote_runs(child_runs, merged_opts)
+    else
+      child_runs
+    end
   end
+
+  defp wrap_quote_runs(runs, []), do: ["“"] ++ runs ++ ["”"]
+  defp wrap_quote_runs(runs, opts), do: [{"“", opts}] ++ runs ++ [{"”", opts}]
 
   defp inline_tag_options(%{tag: tag}, _base_size) when tag in ["strong", "b"],
     do: [weight: :bold]
 
-  defp inline_tag_options(%{tag: tag}, _base_size) when tag in ["em", "i"],
+  defp inline_tag_options(%{tag: tag}, _base_size) when tag in ["em", "i", "cite"],
     do: [style: :italic]
 
   defp inline_tag_options(%{tag: "u"}, _base_size), do: [underline: true]
 
   defp inline_tag_options(%{tag: tag}, _base_size) when tag in ["s", "del"],
     do: [strikethrough: true]
+
+  defp inline_tag_options(%{tag: "small"}, base_size),
+    do: [size: max(base_size * 0.82, 5.0)]
 
   defp inline_tag_options(%{tag: "sup"}, base_size),
     do: [superscript: true, size: max(base_size * 0.72, 6.0)]
@@ -643,17 +966,32 @@ defmodule PaperForge.Import.HTML do
 
   # -- Tables --
 
+  defp maybe_render_table_caption(flow, table_node, rules, table_styles) do
+    case Enum.find(table_node.children, &(&1.tag == "caption")) do
+      nil ->
+        flow
+
+      caption ->
+        caption_styles = CSS.styles_for(caption, rules, table_styles)
+
+        opts =
+          Keyword.merge([weight: :bold, size: 10, space_after: 4], CSS.to_options(caption_styles))
+
+        render_paragraph_body(flow, caption, rules, caption_styles, opts)
+    end
+  end
+
   defp compile_table(node, rules, inherited) do
-    rows = descendants(node, "tr")
+    rows = table_rows_in_order(node)
 
     parsed =
-      Enum.map(rows, fn row ->
+      Enum.map(rows, fn {row, footer?} ->
         row_styles = CSS.styles_for(row, rules, inherited)
         row_bg = row_styles["background-color"] || row_styles["background"]
 
         row.children
         |> Enum.filter(&(&1.tag in ["th", "td"]))
-        |> Enum.map(&compile_table_cell(&1, rules, row_styles, row_bg))
+        |> Enum.map(&compile_table_cell(&1, rules, row_styles, row_bg, footer?))
       end)
 
     header_node = descendants(node, "th") |> List.first()
@@ -677,7 +1015,29 @@ defmodule PaperForge.Import.HTML do
     end
   end
 
-  defp compile_table_cell(cell, rules, row_styles, row_bg) do
+  defp table_rows_in_order(table_node) do
+    thead_rows = table_section_rows(table_node, "thead", false)
+    tbody_rows = table_body_rows(table_node)
+    tfoot_rows = table_section_rows(table_node, "tfoot", true)
+    thead_rows ++ tbody_rows ++ tfoot_rows
+  end
+
+  defp table_section_rows(table_node, section_tag, footer?) do
+    table_node.children
+    |> Enum.filter(&(&1.tag == section_tag))
+    |> Enum.flat_map(&descendants(&1, "tr"))
+    |> Enum.map(&{&1, footer?})
+  end
+
+  defp table_body_rows(table_node) do
+    Enum.flat_map(table_node.children, fn
+      %{tag: "tr"} = tr -> [{tr, false}]
+      %{tag: "tbody"} = tbody -> tbody |> descendants("tr") |> Enum.map(&{&1, false})
+      _ -> []
+    end)
+  end
+
+  defp compile_table_cell(cell, rules, row_styles, row_bg, footer?) do
     cell_styles = CSS.styles_for(cell, rules, row_styles)
     cell_options = CSS.to_options(cell_styles)
     fill = cell_options[:fill_color] || CSS.parse_color(row_bg)
@@ -695,14 +1055,21 @@ defmodule PaperForge.Import.HTML do
         cell_options[:color]
       end
 
-    Flow.cell(styled_text(cell, cell_styles),
-      colspan: parse_span(cell.attrs["colspan"]),
-      rowspan: parse_span(cell.attrs["rowspan"]),
-      align: cell_options[:align],
-      valign: cell_options[:valign],
-      fill_color: fill,
-      color: cell_color
-    )
+    built =
+      Flow.cell(styled_text(cell, cell_styles),
+        colspan: parse_span(cell.attrs["colspan"]),
+        rowspan: parse_span(cell.attrs["rowspan"]),
+        align: cell_options[:align],
+        valign: cell_options[:valign],
+        fill_color: fill,
+        color: cell_color
+      )
+
+    if footer? or cell_options[:weight] == :bold do
+      Map.put(built, :weight, :bold)
+    else
+      built
+    end
   end
 
   defp parse_span(nil), do: 1
@@ -766,6 +1133,16 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp plain_text(%{tag: "#text", text: value}), do: value
+
+  defp plain_text(%{tag: "q"} = node) do
+    inner =
+      node.children
+      |> Enum.map_join("", &plain_text/1)
+      |> String.replace(~r/\s+/, " ")
+      |> String.trim()
+
+    "“" <> inner <> "”"
+  end
 
   defp plain_text(node) do
     node.children

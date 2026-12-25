@@ -152,9 +152,14 @@ defmodule PaperForge.Layout.Engine do
   end
 
   defp validate_local_width!(:content, _width), do: :ok
+  defp validate_local_width!(:intrinsic, _width), do: :ok
 
   defp validate_local_width!({:percent, pct}, _width)
        when is_number(pct) and pct > 0 and pct <= 100,
+       do: :ok
+
+  defp validate_local_width!({:calc, pct, offset}, _width)
+       when is_number(pct) and is_number(offset),
        do: :ok
 
   defp validate_local_width!(value, width)
@@ -1511,6 +1516,7 @@ defmodule PaperForge.Layout.Engine do
       border_color: Map.get(cell, :border_color),
       fill_color: Map.get(cell, :fill_color),
       color: Map.get(cell, :color),
+      weight: Map.get(cell, :weight),
       lines: [],
       column: 0
     }
@@ -1527,6 +1533,7 @@ defmodule PaperForge.Layout.Engine do
       border_color: nil,
       fill_color: nil,
       color: nil,
+      weight: nil,
       lines: [],
       column: 0
     }
@@ -2837,6 +2844,7 @@ defmodule PaperForge.Layout.Engine do
     ]
 
     options = if row_style.font, do: [{:font, row_style.font} | options], else: options
+    options = if cell.weight, do: [{:weight, cell.weight} | options], else: options
     {cell_text, options}
   end
 

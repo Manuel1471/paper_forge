@@ -2,13 +2,17 @@ defmodule PaperForge.Import.CSS do
   @moduledoc """
   Validated CSS engine used by the HTML importer.
 
-  Supports element, `.class`, `#id`, compound (`tag.class#id`), `:root`,
-  `@page`, and comma-separated selectors with CSS specificity ordering
-  (tag < class < id < inline style). Also supports CSS custom properties
-  (`--var`) with `var(--name)` / `var(--name, fallback)` resolution, modern
-  Flexbox and Grid declarations, gradients, shadows, per-side padding and
-  borders, colors (`#RGB`, `#RRGGBB`, `rgb()`, `rgba()`, and named colors),
-  and page-break controls without dynamic atom creation.
+  Supports full CSS selectors (element, `.class`, `#id`, compound, attribute
+  selectors, combinators ` `, `>`, `+`, `~`, pseudo-classes `:first-child`,
+  `:last-child`, `:only-child`, `:nth-child()`, `:empty`, `:not()`,
+  pseudo-elements `::before` / `::after`, `:root`, comma-separated lists),
+  `!important` cascade layers, CSS specificity ordering, `@media` print/all
+  unwrapping, `@page` rules with margin boxes (`@top-left`, etc.), `@font-face`,
+  CSS custom properties (`--var`) with `var(--name, fallback)` resolution,
+  `calc()`, modern Flexbox and Grid declarations, gradients, shadows, per-side
+  padding and borders, colors (`#RGB`, `#RRGGBB`, `rgb()`, `rgba()`, `hsl()`,
+  `hsla()`, and named colors), and page-break controls without dynamic atom
+  creation.
   """
 
   import Bitwise
@@ -16,22 +20,42 @@ defmodule PaperForge.Import.CSS do
   alias PaperForge.Color
 
   @properties MapSet.new(~w(
-    color background background-color font-family font-size font-weight font-style
-    text-align text-transform text-decoration vertical-align line-height letter-spacing
+    color background background-color background-size background-position background-repeat
+    font-family font-size font-weight font-style
+    text-align text-transform text-decoration text-indent vertical-align
+    line-height letter-spacing word-spacing
     padding padding-top padding-right padding-bottom padding-left
     margin margin-top margin-right margin-bottom margin-left
     border border-top border-right border-bottom border-left
-    border-color border-width border-style border-radius border-collapse border-spacing
+    border-color border-width border-style border-radius
+    border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius
+    border-collapse border-spacing
     box-shadow box-sizing opacity width min-width max-width height min-height max-height
     display visibility overflow white-space word-break overflow-wrap cursor table-layout
-    flex flex-direction flex-wrap flex-grow flex-basis
-    justify-content align-items gap row-gap column-gap grid-template-columns
+    position top right bottom left z-index float clear outline transform
+    flex flex-direction flex-wrap flex-grow flex-shrink flex-basis
+    justify-content align-items align-self justify-self
+    gap row-gap column-gap grid-template-columns grid-template-rows grid-column grid-row
     list-style list-style-type object-fit object-position hyphens widows orphans
     break-before break-after break-inside page-break-before page-break-after page-break-inside
-    size
+    content counter-reset counter-increment size src
   ))
 
   @inheritable ~w(color font-family font-size font-weight font-style text-align line-height)
+
+  @page_margin_boxes %{
+    "@top-left" => :top_left,
+    "@top-center" => :top_center,
+    "@top-right" => :top_right,
+    "@bottom-left" => :bottom_left,
+    "@bottom-center" => :bottom_center,
+    "@bottom-right" => :bottom_right
+  }
+
+  @allowed_counters %{
+    "page" => :page,
+    "pages" => :pages
+  }
 
   @named_colors %{
     "black" => {0, 0, 0},
@@ -133,73 +157,103 @@ defmodule PaperForge.Import.CSS do
 
     source
     |> String.replace(~r{/\*.*?\*/}s, "")
-    |> then(&Regex.scan(~r/([^{}]+)\{([^{}]*)\}/, &1, capture: :all_but_first))
-    |> Enum.reduce_while({:ok, []}, &parse_rule(&1, &2, strict?))
+    |> parse_stylesheet_blocks(strict?)
   end
 
   @spec declarations(binary(), boolean()) :: {:ok, map()} | {:error, term()}
   def declarations(source, strict? \\ true) when is_binary(source) do
-    source
-    |> String.split(";")
-    |> Enum.map(&String.trim/1)
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.reduce_while({:ok, %{}}, &apply_declaration(&1, &2, strict?))
+    case parse_declarations_layered(source, strict?) do
+      {:ok, {normal, important}} -> {:ok, Map.merge(normal, important)}
+      error -> error
+    end
   end
 
   @doc "Extracts custom properties (`--*`) defined on `:root` rules."
   @spec root_variables(list()) :: map()
   def root_variables(rules) do
-    Enum.reduce(rules, %{}, fn {selector, decls}, acc ->
-      if String.trim(selector) == ":root" do
-        Map.merge(acc, custom_properties(decls))
-      else
-        acc
-      end
-    end)
+    Enum.reduce(rules, %{}, &merge_root_rule/2)
   end
 
-  @doc "Extracts `PaperForge` page options (`:size`, `:orientation`, `:margins`) from `@page` rules."
+  defp merge_root_rule(%{kind: :rule, raw: ":root", normal: normal, important: important}, acc) do
+    acc
+    |> Map.merge(custom_properties(normal))
+    |> Map.merge(custom_properties(important))
+  end
+
+  defp merge_root_rule({selector, decls}, acc) when is_binary(selector) do
+    if String.trim(selector) == ":root",
+      do: Map.merge(acc, custom_properties(decls)),
+      else: acc
+  end
+
+  defp merge_root_rule(_rule, acc), do: acc
+
+  @doc """
+  Extracts `PaperForge` page options (`:size`, `:orientation`, `:margins`,
+  optional `:page_margins_boxes`, and optional `:font_faces`) from `@page`
+  and `@font-face` rules.
+  """
   @spec page_options(list()) :: keyword()
   def page_options(rules) do
     vars = root_variables(rules)
 
-    page_styles =
-      rules
-      |> Enum.reduce(%{}, fn {selector, decls}, acc ->
-        if String.trim(selector) == "@page", do: Map.merge(acc, decls), else: acc
-      end)
-      |> resolve_style_vars(vars)
+    {page_decls, margin_boxes, font_faces} =
+      Enum.reduce(rules, {%{}, %{}, []}, &collect_page_rule(&1, &2, vars))
+
+    page_styles = resolve_style_vars(page_decls, vars)
 
     []
     |> put_page_size(page_styles["size"])
     |> put_page_margins(page_styles)
+    |> put_page_margin_boxes(margin_boxes)
+    |> put_font_faces(Enum.reverse(font_faces))
   end
 
   @spec styles_for(map(), list(), map()) :: map()
   def styles_for(node, rules, inherited \\ %{}) do
     base_vars = Map.merge(root_variables(rules), custom_properties(inherited))
-
-    matched =
-      rules
-      |> Enum.with_index()
-      |> Enum.filter(fn {{selector, _decls}, _idx} -> matches?(node, selector) end)
-      |> Enum.sort_by(fn {{selector, _decls}, idx} -> {specificity(selector), idx} end)
-      |> Enum.reduce(%{}, fn {{_selector, decls}, _idx}, acc -> Map.merge(acc, decls) end)
-
-    inline_styles =
-      node.attrs
-      |> Map.get("style", "")
-      |> parse_inline_declarations()
-
+    {matched_normal, matched_important} = collect_matched_styles(node, rules, nil)
+    {inline_normal, inline_important} = parse_inline_layered(node)
     inherited_props = Map.take(inherited, @inheritable)
 
     merged =
       base_vars
       |> Map.merge(inherited_props)
-      |> Map.merge(matched)
-      |> Map.merge(inline_styles)
+      |> Map.merge(matched_normal)
+      |> Map.merge(inline_normal)
+      |> Map.merge(matched_important)
+      |> Map.merge(inline_important)
 
     resolve_style_vars(merged, custom_properties(merged))
+  end
+
+  @doc """
+  Resolves styles for a `::before` or `::after` pseudo-element on `node`.
+
+  Returns the resolved styles map (with quotes stripped from `"content"`)
+  when at least one matching pseudo-element rule exists, or `nil` otherwise.
+  """
+  @spec pseudo_styles_for(map(), :before | :after, list(), map()) :: map() | nil
+  def pseudo_styles_for(node, pseudo, rules, inherited \\ %{})
+      when pseudo in [:before, :after] do
+    matching = matching_rules(node, rules, pseudo)
+
+    if matching == [] do
+      nil
+    else
+      base_vars = Map.merge(root_variables(rules), custom_properties(inherited))
+      {matched_normal, matched_important} = merge_matched_layers(matching)
+      inherited_props = Map.take(inherited, @inheritable)
+
+      merged =
+        base_vars
+        |> Map.merge(inherited_props)
+        |> Map.merge(matched_normal)
+        |> Map.merge(matched_important)
+
+      resolved = resolve_style_vars(merged, custom_properties(merged))
+      normalize_pseudo_content(resolved)
+    end
   end
 
   @spec to_options(map()) :: keyword()
@@ -258,6 +312,8 @@ defmodule PaperForge.Import.CSS do
     |> put_box_shadow(styles["box-shadow"])
     |> put_opacity(styles["opacity"])
     |> put_box_width(styles["width"])
+    |> put_inline_block_width(styles["display"], styles["width"])
+    |> put_position_options(styles)
     |> put_length(:height, styles["height"])
     |> put_length(:min_height, styles["min-height"])
     |> put_color(:color, styles["color"])
@@ -278,7 +334,7 @@ defmodule PaperForge.Import.CSS do
 
   def parse_grid_columns(value) when is_binary(value) do
     expanded = expand_grid_repeat(String.trim(value))
-    tokens = String.split(expanded, ~r/\s+/, trim: true)
+    tokens = tokenize_css_value(expanded)
 
     case tokens do
       [] -> {2, nil}
@@ -312,7 +368,10 @@ defmodule PaperForge.Import.CSS do
     )
   end
 
-  @doc "Parses a CSS color string (`#RGB`, `#RRGGBB`, `rgb()`, `rgba()`, or named color)."
+  @doc """
+  Parses a CSS color string (`#RGB`, `#RRGGBB`, `rgb()`, `rgba()`, `hsl()`,
+  `hsla()`, or named color).
+  """
   @spec parse_color(binary() | nil) :: Color.t() | nil
   def parse_color(nil), do: nil
 
@@ -321,13 +380,17 @@ defmodule PaperForge.Import.CSS do
     parse_color_value(trimmed)
   end
 
-  @doc "Parses a CSS length string (`px`, `pt`, `in`, `cm`, `mm`, `em`, `rem`, or `0`)."
-  @spec parse_length(binary() | nil) :: float() | nil
-  def parse_length(nil), do: nil
+  @doc """
+  Parses a CSS length string (`px`, `pt`, `in`, `cm`, `mm`, `em`, `rem`,
+  `calc(...)`, or `0`).
+  """
+  @spec parse_length(binary() | nil, number()) :: float() | nil
+  def parse_length(value, base_font_size \\ 10.0)
+  def parse_length(nil, _base_font_size), do: nil
 
-  def parse_length(value) when is_binary(value) do
+  def parse_length(value, base_font_size) when is_binary(value) do
     trimmed = value |> String.trim() |> String.downcase()
-    parse_length_value(trimmed)
+    parse_length_value(trimmed, base_font_size)
   end
 
   @doc "Parses a CSS border shorthand such as `1px solid #e2e8f0`."
@@ -352,10 +415,8 @@ defmodule PaperForge.Import.CSS do
     vars = root_variables(rules)
 
     rules
-    |> Enum.reduce(%{}, fn {selector, decls}, styles ->
-      if String.trim(selector) in selectors,
-        do: Map.merge(styles, decls),
-        else: styles
+    |> Enum.reduce(%{}, fn rule, styles ->
+      merge_matching_raw_selector(rule, selectors, styles)
     end)
     |> resolve_style_vars(vars)
   end
@@ -387,49 +448,343 @@ defmodule PaperForge.Import.CSS do
     Enum.find_value(style_maps, &Map.get(&1, key))
   end
 
-  # -- Rule & declaration parsing --
-
-  defp parse_rule([selectors, body], {:ok, rules}, strict?) do
-    case declarations(body, strict?) do
-      {:ok, decls} ->
-        {:cont, {:ok, rules ++ selectors_with_declarations(selectors, decls)}}
-
-      error ->
-        {:halt, error}
+  defp merge_matching_raw_selector(
+         %{kind: :rule, raw: raw, normal: normal, important: important},
+         selectors,
+         styles
+       ) do
+    if raw in selectors do
+      styles |> Map.merge(normal) |> Map.merge(important)
+    else
+      styles
     end
   end
 
-  defp selectors_with_declarations(selectors, decls) do
-    selectors
+  defp merge_matching_raw_selector({selector, decls}, selectors, styles)
+       when is_binary(selector) do
+    if String.trim(selector) in selectors, do: Map.merge(styles, decls), else: styles
+  end
+
+  defp merge_matching_raw_selector(_rule, _selectors, styles), do: styles
+
+  # -- Stylesheet block parser (supports nested @media and @page blocks) --
+
+  defp parse_stylesheet_blocks(source, strict?) do
+    source
+    |> extract_top_level_blocks()
+    |> Enum.reduce_while({:ok, []}, &process_block(&1, &2, strict?))
+  end
+
+  defp extract_top_level_blocks(source) do
+    source
+    |> scan_blocks([], nil, [])
+    |> Enum.reverse()
+  end
+
+  defp scan_blocks("", _prelude, _quote, acc), do: acc
+
+  defp scan_blocks(<<?\\, ch::utf8, rest::binary>>, prelude, quote_ch, acc)
+       when not is_nil(quote_ch) do
+    scan_blocks(rest, [<<ch::utf8>>, "\\" | prelude], quote_ch, acc)
+  end
+
+  defp scan_blocks(<<ch::utf8, rest::binary>>, prelude, quote_ch, acc)
+       when ch == quote_ch do
+    scan_blocks(rest, [<<ch::utf8>> | prelude], nil, acc)
+  end
+
+  defp scan_blocks(<<ch::utf8, rest::binary>>, prelude, quote_ch, acc)
+       when not is_nil(quote_ch) do
+    scan_blocks(rest, [<<ch::utf8>> | prelude], quote_ch, acc)
+  end
+
+  defp scan_blocks(<<ch, rest::binary>>, prelude, nil, acc) when ch in [?", ?'] do
+    scan_blocks(rest, [<<ch>> | prelude], ch, acc)
+  end
+
+  defp scan_blocks(<<?;, rest::binary>>, prelude, nil, acc) do
+    trimmed = prelude |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()
+
+    if String.starts_with?(trimmed, "@") do
+      scan_blocks(rest, [], nil, acc)
+    else
+      scan_blocks(rest, [";" | prelude], nil, acc)
+    end
+  end
+
+  defp scan_blocks(<<?{, rest::binary>>, prelude, nil, acc) do
+    header = prelude |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()
+
+    case extract_balanced_braces(rest, 1, nil, []) do
+      {:ok, body, remaining} ->
+        scan_blocks(remaining, [], nil, [{header, body} | acc])
+
+      :error ->
+        acc
+    end
+  end
+
+  defp scan_blocks(<<ch::utf8, rest::binary>>, prelude, nil, acc) do
+    scan_blocks(rest, [<<ch::utf8>> | prelude], nil, acc)
+  end
+
+  defp extract_balanced_braces("", _depth, _quote, _acc), do: :error
+
+  defp extract_balanced_braces(<<?\\, ch::utf8, rest::binary>>, depth, quote_ch, acc)
+       when not is_nil(quote_ch) do
+    extract_balanced_braces(rest, depth, quote_ch, [<<ch::utf8>>, "\\" | acc])
+  end
+
+  defp extract_balanced_braces(<<ch::utf8, rest::binary>>, depth, quote_ch, acc)
+       when ch == quote_ch do
+    extract_balanced_braces(rest, depth, nil, [<<ch::utf8>> | acc])
+  end
+
+  defp extract_balanced_braces(<<ch::utf8, rest::binary>>, depth, quote_ch, acc)
+       when not is_nil(quote_ch) do
+    extract_balanced_braces(rest, depth, quote_ch, [<<ch::utf8>> | acc])
+  end
+
+  defp extract_balanced_braces(<<ch, rest::binary>>, depth, nil, acc) when ch in [?", ?'] do
+    extract_balanced_braces(rest, depth, ch, [<<ch>> | acc])
+  end
+
+  defp extract_balanced_braces(<<?}, rest::binary>>, 1, nil, acc) do
+    {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+  end
+
+  defp extract_balanced_braces(<<?}, rest::binary>>, depth, nil, acc) do
+    extract_balanced_braces(rest, depth - 1, nil, ["}" | acc])
+  end
+
+  defp extract_balanced_braces(<<?{, rest::binary>>, depth, nil, acc) do
+    extract_balanced_braces(rest, depth + 1, nil, ["{" | acc])
+  end
+
+  defp extract_balanced_braces(<<ch::utf8, rest::binary>>, depth, nil, acc) do
+    extract_balanced_braces(rest, depth, nil, [<<ch::utf8>> | acc])
+  end
+
+  defp process_block({"", _body}, acc, _strict?), do: {:cont, acc}
+
+  defp process_block({prelude, body}, {:ok, rules}, strict?) do
+    down = String.downcase(prelude)
+
+    cond do
+      String.starts_with?(down, "@media") ->
+        process_media_block(down, body, rules, strict?)
+
+      down == "@page" or String.starts_with?(down, "@page ") ->
+        process_page_block(body, rules, strict?)
+
+      down == "@font-face" ->
+        process_font_face_block(body, rules, strict?)
+
+      String.starts_with?(down, "@") ->
+        {:cont, {:ok, rules}}
+
+      true ->
+        process_style_rule(prelude, body, rules, strict?)
+    end
+  end
+
+  defp process_media_block(down, body, rules, strict?) do
+    query = down |> String.trim_leading("@media") |> String.trim()
+
+    if print_media_query?(query) do
+      case parse_stylesheet_blocks(body, strict?) do
+        {:ok, inner_rules} -> {:cont, {:ok, rules ++ inner_rules}}
+        error -> {:halt, error}
+      end
+    else
+      {:cont, {:ok, rules}}
+    end
+  end
+
+  defp print_media_query?(query) do
+    query
     |> String.split(",", trim: true)
-    |> Enum.map(&{String.trim(&1), decls})
+    |> Enum.any?(fn part ->
+      trimmed = String.trim(part)
+      trimmed in ["print", "all", "only print", "only all"]
+    end)
   end
 
-  defp apply_declaration(declaration, {:ok, styles}, strict?) do
-    case parse_declaration(declaration) do
-      {:ok, "--" <> _ = name, value} ->
-        {:cont, {:ok, Map.put(styles, name, value)}}
+  defp process_page_block(body, rules, strict?) do
+    {direct_str, nested_blocks} = split_page_body(body)
 
-      {:ok, name, value} ->
-        apply_standard_declaration(name, value, styles, strict?)
+    with {:ok, {normal, important}} <- parse_declarations_layered(direct_str, strict?),
+         {:ok, margin_boxes} <- parse_page_margin_boxes(nested_blocks, strict?) do
+      page_rule = %{
+        kind: :page,
+        decls: Map.merge(normal, important),
+        margin_boxes: margin_boxes
+      }
+
+      {:cont, {:ok, rules ++ [page_rule]}}
+    else
+      error -> {:halt, error}
+    end
+  end
+
+  defp split_page_body(body) do
+    {direct_rev, nested_rev} = scan_page_body(body, [], nil, [], [])
+
+    direct =
+      direct_rev
+      |> Enum.reverse()
+      |> IO.iodata_to_binary()
+      |> String.trim()
+
+    {direct, Enum.reverse(nested_rev)}
+  end
+
+  defp scan_page_body("", buf, _quote, direct, nested) do
+    {[buf |> Enum.reverse() |> IO.iodata_to_binary() | direct], nested}
+  end
+
+  defp scan_page_body(<<?\\, ch::utf8, rest::binary>>, buf, quote_ch, direct, nested)
+       when not is_nil(quote_ch) do
+    scan_page_body(rest, [<<ch::utf8>>, "\\" | buf], quote_ch, direct, nested)
+  end
+
+  defp scan_page_body(<<ch::utf8, rest::binary>>, buf, quote_ch, direct, nested)
+       when ch == quote_ch do
+    scan_page_body(rest, [<<ch::utf8>> | buf], nil, direct, nested)
+  end
+
+  defp scan_page_body(<<ch::utf8, rest::binary>>, buf, quote_ch, direct, nested)
+       when not is_nil(quote_ch) do
+    scan_page_body(rest, [<<ch::utf8>> | buf], quote_ch, direct, nested)
+  end
+
+  defp scan_page_body(<<ch, rest::binary>>, buf, nil, direct, nested) when ch in [?", ?'] do
+    scan_page_body(rest, [<<ch>> | buf], ch, direct, nested)
+  end
+
+  defp scan_page_body(<<?;, rest::binary>>, buf, nil, direct, nested) do
+    stmt = buf |> Enum.reverse() |> IO.iodata_to_binary()
+    scan_page_body(rest, [], nil, [stmt <> ";" | direct], nested)
+  end
+
+  defp scan_page_body(<<?{, rest::binary>>, buf, nil, direct, nested) do
+    header = buf |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()
+
+    case extract_balanced_braces(rest, 1, nil, []) do
+      {:ok, inner, remaining} ->
+        scan_page_body(remaining, [], nil, direct, [{header, inner} | nested])
+
+      :error ->
+        {direct, nested}
+    end
+  end
+
+  defp scan_page_body(<<ch::utf8, rest::binary>>, buf, nil, direct, nested) do
+    scan_page_body(rest, [<<ch::utf8>> | buf], nil, direct, nested)
+  end
+
+  defp parse_page_margin_boxes(blocks, strict?) do
+    Enum.reduce_while(blocks, {:ok, %{}}, fn {header, inner}, {:ok, acc} ->
+      case Map.fetch(@page_margin_boxes, String.downcase(header)) do
+        {:ok, box_key} ->
+          parse_single_margin_box(box_key, inner, acc, strict?)
+
+        :error ->
+          {:cont, {:ok, acc}}
+      end
+    end)
+  end
+
+  defp parse_single_margin_box(box_key, inner, acc, strict?) do
+    case parse_declarations_layered(inner, strict?) do
+      {:ok, {normal, important}} ->
+        decls = Map.merge(normal, important)
+        {:cont, {:ok, Map.put(acc, box_key, decls)}}
 
       error ->
         {:halt, error}
     end
   end
 
-  defp apply_standard_declaration(name, value, styles, strict?) do
+  defp process_font_face_block(body, rules, strict?) do
+    case parse_declarations_layered(body, strict?) do
+      {:ok, {normal, important}} ->
+        face = %{kind: :font_face, decls: Map.merge(normal, important)}
+        {:cont, {:ok, rules ++ [face]}}
+
+      error ->
+        {:halt, error}
+    end
+  end
+
+  defp process_style_rule(prelude, body, rules, strict?) do
+    case parse_declarations_layered(body, strict?) do
+      {:ok, {normal, important}} ->
+        new_rules = build_selector_rules(prelude, normal, important)
+        {:cont, {:ok, rules ++ new_rules}}
+
+      error ->
+        {:halt, error}
+    end
+  end
+
+  defp build_selector_rules(prelude, normal, important) do
+    prelude
+    |> split_top_level_commas()
+    |> Enum.map(fn raw ->
+      parsed = parse_selector(raw)
+
+      %{
+        kind: :rule,
+        raw: raw,
+        ast: parsed,
+        pseudo: selector_pseudo(parsed),
+        specificity: selector_specificity(parsed),
+        normal: normal,
+        important: important
+      }
+    end)
+  end
+
+  # -- Declaration parsing with !important support --
+
+  defp parse_declarations_layered(source, strict?) do
+    source
+    |> split_top_level_semicolons()
+    |> Enum.reduce_while({:ok, {%{}, %{}}}, &apply_layered_declaration(&1, &2, strict?))
+  end
+
+  defp apply_layered_declaration(declaration, {:ok, {normal, important}}, strict?) do
+    case parse_declaration(declaration) do
+      {:ok, "--" <> _ = name, value, is_important?} ->
+        {:cont, {:ok, put_layered(normal, important, name, value, is_important?)}}
+
+      {:ok, name, value, is_important?} ->
+        apply_standard_layered(name, value, is_important?, normal, important, strict?)
+
+      error ->
+        {:halt, error}
+    end
+  end
+
+  defp apply_standard_layered(name, value, is_important?, normal, important, strict?) do
     cond do
       MapSet.member?(@properties, name) ->
-        {:cont, {:ok, Map.put(styles, name, value)}}
+        {:cont, {:ok, put_layered(normal, important, name, value, is_important?)}}
 
       strict? ->
         {:halt, {:error, {:unsupported_css_property, name}}}
 
       true ->
-        {:cont, {:ok, styles}}
+        {:cont, {:ok, {normal, important}}}
     end
   end
+
+  defp put_layered(normal, important, name, value, true),
+    do: {normal, Map.put(important, name, value)}
+
+  defp put_layered(normal, important, name, value, false),
+    do: {Map.put(normal, name, value), important}
 
   defp parse_declaration(declaration) do
     case String.split(declaration, ":", parts: 2) do
@@ -441,21 +796,77 @@ defmodule PaperForge.Import.CSS do
             do: trimmed_name,
             else: String.downcase(trimmed_name)
 
-        {:ok, normalized, String.trim(value)}
+        {clean_value, is_important?} = split_important(String.trim(value))
+        {:ok, normalized, clean_value, is_important?}
 
       _ ->
         {:error, {:invalid_css_declaration, String.trim(declaration)}}
     end
   end
 
-  defp parse_inline_declarations(""), do: %{}
-
-  defp parse_inline_declarations(inline) do
-    case declarations(inline, false) do
-      {:ok, styles} -> styles
-      _ -> %{}
+  defp split_important(value) do
+    case Regex.run(~r/^(.*?)\s*!\s*important$/is, value, capture: :all_but_first) do
+      [clean] -> {String.trim(clean), true}
+      _ -> {value, false}
     end
   end
+
+  defp parse_inline_layered(node) do
+    inline = node |> Map.get(:attrs, %{}) |> Map.get("style", "")
+
+    if inline == "" do
+      {%{}, %{}}
+    else
+      case parse_declarations_layered(inline, false) do
+        {:ok, layers} -> layers
+        _ -> {%{}, %{}}
+      end
+    end
+  end
+
+  defp split_top_level_semicolons(source) do
+    source
+    |> do_split_semicolons(0, nil, [], [])
+    |> Enum.reverse()
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+  end
+
+  defp do_split_semicolons("", _depth, _quote, current, acc),
+    do: [current |> Enum.reverse() |> IO.iodata_to_binary() | acc]
+
+  defp do_split_semicolons(<<?\\, ch::utf8, rest::binary>>, depth, quote_ch, current, acc)
+       when not is_nil(quote_ch) do
+    do_split_semicolons(rest, depth, quote_ch, [<<ch::utf8>>, "\\" | current], acc)
+  end
+
+  defp do_split_semicolons(<<ch::utf8, rest::binary>>, depth, quote_ch, current, acc)
+       when ch == quote_ch do
+    do_split_semicolons(rest, depth, nil, [<<ch::utf8>> | current], acc)
+  end
+
+  defp do_split_semicolons(<<ch::utf8, rest::binary>>, depth, quote_ch, current, acc)
+       when not is_nil(quote_ch) do
+    do_split_semicolons(rest, depth, quote_ch, [<<ch::utf8>> | current], acc)
+  end
+
+  defp do_split_semicolons(<<ch, rest::binary>>, depth, nil, current, acc) when ch in [?", ?'] do
+    do_split_semicolons(rest, depth, ch, [<<ch>> | current], acc)
+  end
+
+  defp do_split_semicolons("(" <> rest, depth, nil, current, acc),
+    do: do_split_semicolons(rest, depth + 1, nil, ["(" | current], acc)
+
+  defp do_split_semicolons(")" <> rest, depth, nil, current, acc),
+    do: do_split_semicolons(rest, max(depth - 1, 0), nil, [")" | current], acc)
+
+  defp do_split_semicolons(";" <> rest, 0, nil, current, acc) do
+    part = current |> Enum.reverse() |> IO.iodata_to_binary()
+    do_split_semicolons(rest, 0, nil, [], [part | acc])
+  end
+
+  defp do_split_semicolons(<<ch::utf8, rest::binary>>, depth, nil, current, acc),
+    do: do_split_semicolons(rest, depth, nil, [<<ch::utf8>> | current], acc)
 
   # -- Custom properties & var() resolution --
 
@@ -528,58 +939,739 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  # -- Selector matching & specificity --
+  # -- Pre-parsed Selector AST --
 
-  defp matches?(_node, ":root"), do: false
-  defp matches?(_node, "@" <> _), do: false
-  defp matches?(_node, "*"), do: true
+  defp parse_selector(raw) do
+    trimmed = String.trim(raw)
 
-  defp matches?(node, selector) do
-    trimmed = String.trim(selector)
-
-    if trimmed == "" or String.contains?(trimmed, ":") or String.contains?(trimmed, " ") do
-      false
-    else
-      matches_simple_selector?(node, trimmed)
+    cond do
+      trimmed == "" -> :invalid
+      trimmed == ":root" -> :root
+      String.starts_with?(trimmed, "@") -> :at_rule
+      true -> build_selector_ast(tokenize_selector(trimmed))
     end
   end
 
-  defp matches_simple_selector?(node, selector) do
-    {tag_and_classes, id} =
-      case String.split(selector, "#", parts: 2) do
-        [left, right] -> {left, right}
-        [left] -> {left, nil}
-      end
-
-    [tag | classes] = String.split(tag_and_classes, ".", trim: false)
-    node_classes = String.split(Map.get(node.attrs, "class", ""), ~r/\s+/, trim: true)
-
-    tag_matches? = tag == "" or node.tag == String.downcase(tag)
-    classes_match? = Enum.all?(classes, &(&1 in node_classes))
-    id_matches? = is_nil(id) or Map.get(node.attrs, "id") == id
-
-    tag_matches? and classes_match? and id_matches?
+  defp tokenize_selector(bin) do
+    bin
+    |> do_tok_sel(0, 0, nil, [], false, [])
+    |> Enum.reverse()
   end
 
-  defp specificity("*"), do: {0, 0, 0}
-
-  defp specificity(selector) do
-    trimmed = String.trim(selector)
-
-    {tag_and_classes, id} =
-      case String.split(trimmed, "#", parts: 2) do
-        [left, right] -> {left, right}
-        [left] -> {left, nil}
-      end
-
-    [tag | classes] = String.split(tag_and_classes, ".", trim: false)
-    id_count = if(is_binary(id) and id != "", do: 1, else: 0)
-    class_count = Enum.count(classes, &(&1 != ""))
-    tag_count = if(tag != "" and tag != "*", do: 1, else: 0)
-    {id_count, class_count, tag_count}
+  defp do_tok_sel("", _dp, _db, _q, current, _space?, acc) do
+    flush_compound_token(current, acc)
   end
 
-  # -- @page extraction --
+  defp do_tok_sel(<<?\\, ch::utf8, rest::binary>>, dp, db, q, current, space?, acc)
+       when not is_nil(q) do
+    do_tok_sel(rest, dp, db, q, [<<ch::utf8>>, "\\" | current], space?, acc)
+  end
+
+  defp do_tok_sel(<<ch::utf8, rest::binary>>, dp, db, q, current, space?, acc) when ch == q do
+    do_tok_sel(rest, dp, db, nil, [<<ch::utf8>> | current], space?, acc)
+  end
+
+  defp do_tok_sel(<<ch::utf8, rest::binary>>, dp, db, q, current, space?, acc)
+       when not is_nil(q) do
+    do_tok_sel(rest, dp, db, q, [<<ch::utf8>> | current], space?, acc)
+  end
+
+  defp do_tok_sel(<<ch, rest::binary>>, dp, db, nil, current, space?, acc)
+       when (dp > 0 or db > 0) and ch in [?", ?'] do
+    do_tok_sel(rest, dp, db, ch, [<<ch>> | current], space?, acc)
+  end
+
+  defp do_tok_sel(<<?(, rest::binary>>, dp, db, nil, current, space?, acc) do
+    acc = maybe_emit_descendant(space?, current, acc)
+    do_tok_sel(rest, dp + 1, db, nil, ["(" | current], false, acc)
+  end
+
+  defp do_tok_sel(<<?), rest::binary>>, dp, db, nil, current, space?, acc) when dp > 0 do
+    do_tok_sel(rest, dp - 1, db, nil, [")" | current], space?, acc)
+  end
+
+  defp do_tok_sel(<<?[, rest::binary>>, dp, db, nil, current, space?, acc) do
+    acc = maybe_emit_descendant(space?, current, acc)
+    do_tok_sel(rest, dp, db + 1, nil, ["[" | current], false, acc)
+  end
+
+  defp do_tok_sel(<<?], rest::binary>>, dp, db, nil, current, space?, acc) when db > 0 do
+    do_tok_sel(rest, dp, db - 1, nil, ["]" | current], space?, acc)
+  end
+
+  defp do_tok_sel(<<ch::utf8, rest::binary>>, dp, db, nil, current, space?, acc)
+       when dp > 0 or db > 0 do
+    do_tok_sel(rest, dp, db, nil, [<<ch::utf8>> | current], space?, acc)
+  end
+
+  defp do_tok_sel(<<ch, rest::binary>>, 0, 0, nil, current, space?, acc)
+       when ch in [?\s, ?\t, ?\n, ?\r] do
+    case current do
+      [] ->
+        has_prev? = match?([{:compound, _} | _], acc)
+        do_tok_sel(rest, 0, 0, nil, [], space? or has_prev?, acc)
+
+      _ ->
+        do_tok_sel(rest, 0, 0, nil, [], true, flush_compound_token(current, acc))
+    end
+  end
+
+  defp do_tok_sel(<<ch, rest::binary>>, 0, 0, nil, current, _space?, acc)
+       when ch in [?>, ?+, ?~] do
+    comb =
+      case ch do
+        ?> -> :child
+        ?+ -> :adjacent
+        ?~ -> :sibling
+      end
+
+    acc = flush_compound_token(current, acc)
+    do_tok_sel(rest, 0, 0, nil, [], false, [{:combinator, comb} | acc])
+  end
+
+  defp do_tok_sel(<<ch::utf8, rest::binary>>, 0, 0, nil, current, space?, acc) do
+    acc = maybe_emit_descendant(space?, current, acc)
+    do_tok_sel(rest, 0, 0, nil, [<<ch::utf8>> | current], false, acc)
+  end
+
+  defp maybe_emit_descendant(true, [], acc), do: [{:combinator, :descendant} | acc]
+  defp maybe_emit_descendant(_space?, _current, acc), do: acc
+
+  defp flush_compound_token([], acc), do: acc
+
+  defp flush_compound_token(current, acc) do
+    [{:compound, current |> Enum.reverse() |> IO.iodata_to_binary()} | acc]
+  end
+
+  defp build_selector_ast([{:compound, first} | rest]) do
+    case parse_compound(first) do
+      {:ok, first_compound, first_pseudo} ->
+        build_selector_chain(rest, first_compound, first_pseudo, [])
+
+      :error ->
+        :invalid
+    end
+  end
+
+  defp build_selector_ast(_), do: :invalid
+
+  defp build_selector_chain([], subject, pseudo, chain) do
+    {:selector, subject, chain, pseudo}
+  end
+
+  defp build_selector_chain(
+         [{:combinator, comb}, {:compound, next_str} | rest],
+         prev_compound,
+         nil,
+         chain
+       ) do
+    case parse_compound(next_str) do
+      {:ok, next_compound, next_pseudo} ->
+        build_selector_chain(rest, next_compound, next_pseudo, [{comb, prev_compound} | chain])
+
+      :error ->
+        :invalid
+    end
+  end
+
+  defp build_selector_chain(_, _, _, _), do: :invalid
+
+  defp parse_compound(str) do
+    {tag, rest} = consume_leading_tag(str)
+
+    initial = %{
+      tag: tag,
+      ids: [],
+      classes: [],
+      attrs: [],
+      pseudos: []
+    }
+
+    parse_compound_parts(rest, initial, nil)
+  end
+
+  defp consume_leading_tag("*" <> rest), do: {nil, rest}
+
+  defp consume_leading_tag(str) do
+    {ident, rest} = take_selector_ident(str, [])
+
+    case ident do
+      "" -> {nil, rest}
+      name -> {String.downcase(name), rest}
+    end
+  end
+
+  defp parse_compound_parts("", compound, pseudo_el), do: {:ok, compound, pseudo_el}
+
+  defp parse_compound_parts("." <> rest, compound, pseudo_el) do
+    case take_selector_ident(rest, []) do
+      {"", _} ->
+        :error
+
+      {cls, tail} ->
+        parse_compound_parts(tail, %{compound | classes: [cls | compound.classes]}, pseudo_el)
+    end
+  end
+
+  defp parse_compound_parts("#" <> rest, compound, pseudo_el) do
+    case take_selector_ident(rest, []) do
+      {"", _} -> :error
+      {id, tail} -> parse_compound_parts(tail, %{compound | ids: [id | compound.ids]}, pseudo_el)
+    end
+  end
+
+  defp parse_compound_parts("[" <> rest, compound, pseudo_el) do
+    with {:ok, inner, tail} <- extract_balanced_brackets(rest, nil, []),
+         {:ok, attr_matcher} <- parse_attr_selector(inner) do
+      parse_compound_parts(tail, %{compound | attrs: [attr_matcher | compound.attrs]}, pseudo_el)
+    else
+      _ -> :error
+    end
+  end
+
+  defp parse_compound_parts("::" <> rest, compound, _pseudo_el) do
+    {name, tail} = take_selector_ident(rest, [])
+
+    case String.downcase(name) do
+      "before" -> parse_compound_parts(tail, compound, :before)
+      "after" -> parse_compound_parts(tail, compound, :after)
+      _ -> {:ok, %{compound | pseudos: [:never | compound.pseudos]}, nil}
+    end
+  end
+
+  defp parse_compound_parts(":" <> rest, compound, pseudo_el) do
+    {name, after_name} = take_selector_ident(rest, [])
+    down = String.downcase(name)
+
+    case after_name do
+      "(" <> paren_rest ->
+        parse_functional_pseudo(down, paren_rest, compound, pseudo_el)
+
+      tail ->
+        parse_simple_pseudo(down, tail, compound, pseudo_el)
+    end
+  end
+
+  defp parse_compound_parts(_other, _compound, _pseudo_el), do: :error
+
+  defp parse_simple_pseudo("before", tail, compound, _pseudo_el),
+    do: parse_compound_parts(tail, compound, :before)
+
+  defp parse_simple_pseudo("after", tail, compound, _pseudo_el),
+    do: parse_compound_parts(tail, compound, :after)
+
+  defp parse_simple_pseudo("first-child", tail, compound, pseudo_el),
+    do:
+      parse_compound_parts(
+        tail,
+        %{compound | pseudos: [:first_child | compound.pseudos]},
+        pseudo_el
+      )
+
+  defp parse_simple_pseudo("last-child", tail, compound, pseudo_el),
+    do:
+      parse_compound_parts(
+        tail,
+        %{compound | pseudos: [:last_child | compound.pseudos]},
+        pseudo_el
+      )
+
+  defp parse_simple_pseudo("only-child", tail, compound, pseudo_el),
+    do:
+      parse_compound_parts(
+        tail,
+        %{compound | pseudos: [:only_child | compound.pseudos]},
+        pseudo_el
+      )
+
+  defp parse_simple_pseudo("empty", tail, compound, pseudo_el),
+    do: parse_compound_parts(tail, %{compound | pseudos: [:empty | compound.pseudos]}, pseudo_el)
+
+  defp parse_simple_pseudo(_unknown, tail, compound, pseudo_el),
+    do: parse_compound_parts(tail, %{compound | pseudos: [:never | compound.pseudos]}, pseudo_el)
+
+  defp parse_functional_pseudo("nth-child", paren_rest, compound, pseudo_el) do
+    case extract_balanced_parens(paren_rest, 1, []) do
+      {:ok, arg, tail} ->
+        matcher = parse_nth_formula(arg)
+        parse_compound_parts(tail, %{compound | pseudos: [matcher | compound.pseudos]}, pseudo_el)
+
+      :error ->
+        :error
+    end
+  end
+
+  defp parse_functional_pseudo("not", paren_rest, compound, pseudo_el) do
+    with {:ok, arg, tail} <- extract_balanced_parens(paren_rest, 1, []),
+         {:ok, inner, nil} <- parse_compound(String.trim(arg)) do
+      parse_compound_parts(
+        tail,
+        %{compound | pseudos: [{:not, inner} | compound.pseudos]},
+        pseudo_el
+      )
+    else
+      _ -> :error
+    end
+  end
+
+  defp parse_functional_pseudo(_unknown, paren_rest, compound, pseudo_el) do
+    case extract_balanced_parens(paren_rest, 1, []) do
+      {:ok, _arg, tail} ->
+        parse_compound_parts(tail, %{compound | pseudos: [:never | compound.pseudos]}, pseudo_el)
+
+      :error ->
+        :error
+    end
+  end
+
+  defp take_selector_ident("", acc), do: {acc |> Enum.reverse() |> IO.iodata_to_binary(), ""}
+
+  defp take_selector_ident(<<ch, _::binary>> = rest, acc)
+       when ch in [?., ?#, ?[, ?:, ?(, ?), ?\s, ?\t, ?>, ?+, ?~] do
+    {acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+  end
+
+  defp take_selector_ident(<<ch::utf8, rest::binary>>, acc) do
+    take_selector_ident(rest, [<<ch::utf8>> | acc])
+  end
+
+  defp extract_balanced_brackets("", _q, _acc), do: :error
+
+  defp extract_balanced_brackets(<<?\\, ch::utf8, rest::binary>>, q, acc) when not is_nil(q),
+    do: extract_balanced_brackets(rest, q, [<<ch::utf8>>, "\\" | acc])
+
+  defp extract_balanced_brackets(<<ch::utf8, rest::binary>>, q, acc) when ch == q,
+    do: extract_balanced_brackets(rest, nil, [<<ch::utf8>> | acc])
+
+  defp extract_balanced_brackets(<<ch::utf8, rest::binary>>, q, acc) when not is_nil(q),
+    do: extract_balanced_brackets(rest, q, [<<ch::utf8>> | acc])
+
+  defp extract_balanced_brackets(<<ch, rest::binary>>, nil, acc) when ch in [?", ?'],
+    do: extract_balanced_brackets(rest, ch, [<<ch>> | acc])
+
+  defp extract_balanced_brackets("]" <> rest, nil, acc),
+    do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+
+  defp extract_balanced_brackets(<<ch::utf8, rest::binary>>, nil, acc),
+    do: extract_balanced_brackets(rest, nil, [<<ch::utf8>> | acc])
+
+  defp parse_attr_selector(inner) do
+    trimmed = String.trim(inner)
+
+    case Regex.run(~r/^([a-zA-Z0-9_-]+)\s*(?:(\^=|\$=|\*=|=)\s*(.+))?$/s, trimmed) do
+      [_, attr] ->
+        {:ok, {:exists, String.downcase(attr)}}
+
+      [_, attr, op, raw_val] ->
+        val = strip_quotes(String.trim(raw_val))
+        {:ok, {attr_op_tag(op), String.downcase(attr), val}}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp attr_op_tag("="), do: :eq
+  defp attr_op_tag("^="), do: :prefix
+  defp attr_op_tag("$="), do: :suffix
+  defp attr_op_tag("*="), do: :substr
+
+  defp parse_nth_formula(raw) do
+    compact = raw |> String.downcase() |> String.replace(~r/\s+/, "")
+
+    cond do
+      compact == "odd" -> {:nth_child, 2, 1}
+      compact == "even" -> {:nth_child, 2, 0}
+      true -> parse_nth_an_plus_b(compact)
+    end
+  end
+
+  defp parse_nth_an_plus_b(compact) do
+    case Integer.parse(compact) do
+      {b, ""} ->
+        {:nth_child, 0, b}
+
+      _ ->
+        case Regex.run(~r/^([+-]?\d*)n([+-]\d+)?$/, compact) do
+          [_, a_str] -> {:nth_child, parse_nth_a(a_str), 0}
+          [_, a_str, b_str] -> {:nth_child, parse_nth_a(a_str), String.to_integer(b_str)}
+          _ -> :never
+        end
+    end
+  end
+
+  defp parse_nth_a(""), do: 1
+  defp parse_nth_a("+"), do: 1
+  defp parse_nth_a("-"), do: -1
+  defp parse_nth_a(str), do: String.to_integer(str)
+
+  defp selector_pseudo({:selector, _subject, _chain, pseudo}), do: pseudo
+  defp selector_pseudo(_), do: nil
+
+  defp selector_specificity({:selector, subject, chain, pseudo}) do
+    base =
+      Enum.reduce(chain, compound_specificity(subject), fn {_comb, comp}, acc ->
+        add_spec(acc, compound_specificity(comp))
+      end)
+
+    if pseudo in [:before, :after], do: add_spec(base, {0, 0, 1}), else: base
+  end
+
+  defp selector_specificity(_), do: {0, 0, 0}
+
+  defp compound_specificity(compound) do
+    id_count = length(compound.ids)
+    class_count = length(compound.classes) + length(compound.attrs)
+    tag_count = if(is_nil(compound.tag), do: 0, else: 1)
+
+    Enum.reduce(compound.pseudos, {id_count, class_count, tag_count}, fn
+      {:not, inner}, acc -> add_spec(acc, compound_specificity(inner))
+      _pseudo, acc -> add_spec(acc, {0, 1, 0})
+    end)
+  end
+
+  defp add_spec({a1, b1, c1}, {a2, b2, c2}), do: {a1 + a2, b1 + b2, c1 + c2}
+
+  # -- Selector matching --
+
+  defp collect_matched_styles(node, rules, pseudo) do
+    node
+    |> matching_rules(rules, pseudo)
+    |> merge_matched_layers()
+  end
+
+  defp matching_rules(node, rules, target_pseudo) do
+    rules
+    |> Enum.with_index()
+    |> Enum.filter(fn {rule, _idx} -> rule_matches?(rule, node, target_pseudo) end)
+    |> Enum.sort_by(fn {rule, idx} -> {rule_specificity(rule), idx} end)
+  end
+
+  defp merge_matched_layers(matched) do
+    Enum.reduce(matched, {%{}, %{}}, fn {rule, _idx}, {norm_acc, imp_acc} ->
+      case rule do
+        %{kind: :rule, normal: normal, important: important} ->
+          {Map.merge(norm_acc, normal), Map.merge(imp_acc, important)}
+
+        {_selector, decls} ->
+          {Map.merge(norm_acc, decls), imp_acc}
+      end
+    end)
+  end
+
+  defp rule_specificity(%{kind: :rule, specificity: spec}), do: spec
+
+  defp rule_specificity({selector, _decls}) when is_binary(selector) do
+    selector |> parse_selector() |> selector_specificity()
+  end
+
+  defp rule_specificity(_), do: {0, 0, 0}
+
+  defp rule_matches?(
+         %{kind: :rule, ast: {:selector, subject, chain, pseudo}},
+         node,
+         target_pseudo
+       ) do
+    pseudo == target_pseudo and
+      matches_compound?(node, subject) and
+      matches_chain?(node, chain)
+  end
+
+  defp rule_matches?({selector, _decls}, node, nil) when is_binary(selector) do
+    case parse_selector(selector) do
+      {:selector, subject, chain, nil} ->
+        matches_compound?(node, subject) and matches_chain?(node, chain)
+
+      _ ->
+        false
+    end
+  end
+
+  defp rule_matches?(_rule, _node, _target_pseudo), do: false
+
+  defp matches_compound?(node, compound) do
+    attrs = Map.get(node, :attrs, %{})
+
+    tag_matches?(node, compound.tag) and
+      ids_match?(attrs, compound.ids) and
+      classes_match?(attrs, compound.classes) and
+      attrs_match?(attrs, compound.attrs) and
+      pseudos_match?(node, compound.pseudos)
+  end
+
+  defp tag_matches?(_node, nil), do: true
+  defp tag_matches?(node, tag), do: Map.get(node, :tag) == tag
+
+  defp ids_match?(_attrs, []), do: true
+
+  defp ids_match?(attrs, ids) do
+    node_id = Map.get(attrs, "id")
+    Enum.all?(ids, &(&1 == node_id))
+  end
+
+  defp classes_match?(_attrs, []), do: true
+
+  defp classes_match?(attrs, classes) do
+    node_classes = String.split(Map.get(attrs, "class", ""), ~r/\s+/, trim: true)
+    Enum.all?(classes, &(&1 in node_classes))
+  end
+
+  defp attrs_match?(_attrs, []), do: true
+
+  defp attrs_match?(attrs, matchers) do
+    Enum.all?(matchers, &match_attr?(attrs, &1))
+  end
+
+  defp match_attr?(attrs, {:exists, key}), do: Map.has_key?(attrs, key)
+  defp match_attr?(attrs, {:eq, key, val}), do: Map.get(attrs, key) == val
+
+  defp match_attr?(attrs, {:prefix, key, val}) do
+    case Map.get(attrs, key) do
+      v when is_binary(v) and val != "" -> String.starts_with?(v, val)
+      _ -> false
+    end
+  end
+
+  defp match_attr?(attrs, {:suffix, key, val}) do
+    case Map.get(attrs, key) do
+      v when is_binary(v) and val != "" -> String.ends_with?(v, val)
+      _ -> false
+    end
+  end
+
+  defp match_attr?(attrs, {:substr, key, val}) do
+    case Map.get(attrs, key) do
+      v when is_binary(v) and val != "" -> String.contains?(v, val)
+      _ -> false
+    end
+  end
+
+  defp pseudos_match?(_node, []), do: true
+
+  defp pseudos_match?(node, pseudos) do
+    Enum.all?(pseudos, &match_pseudo?(node, &1))
+  end
+
+  defp match_pseudo?(_node, :never), do: false
+  defp match_pseudo?(node, :first_child), do: Map.get(node, :index) == 1
+
+  defp match_pseudo?(node, :last_child) do
+    idx = Map.get(node, :index)
+    is_integer(idx) and idx == Map.get(node, :sibling_count)
+  end
+
+  defp match_pseudo?(node, :only_child) do
+    Map.get(node, :index) == 1 and Map.get(node, :sibling_count) == 1
+  end
+
+  defp match_pseudo?(node, {:nth_child, a, b}) do
+    idx = Map.get(node, :index)
+    matches_nth?(idx, a, b)
+  end
+
+  defp match_pseudo?(node, :empty) do
+    node
+    |> Map.get(:children, [])
+    |> Enum.all?(fn child ->
+      Map.get(child, :tag) == "#text" and (Map.get(child, :text) || "") == ""
+    end)
+  end
+
+  defp match_pseudo?(node, {:not, inner}), do: not matches_compound?(node, inner)
+
+  defp matches_nth?(idx, _a, _b) when not is_integer(idx) or idx < 1, do: false
+  defp matches_nth?(idx, 0, b), do: idx == b
+
+  defp matches_nth?(idx, a, b) do
+    diff = idx - b
+    rem(diff, a) == 0 and div(diff, a) >= 0
+  end
+
+  defp matches_chain?(_node, []), do: true
+
+  defp matches_chain?(node, [{:child, compound} | rest]) do
+    case Map.get(node, :ancestors, []) do
+      [parent | older] ->
+        parent_ctx = maybe_attach_ancestors(parent, older)
+        matches_compound?(parent_ctx, compound) and matches_chain?(parent_ctx, rest)
+
+      _ ->
+        false
+    end
+  end
+
+  defp matches_chain?(node, [{:descendant, compound} | rest]) do
+    match_any_ancestor(Map.get(node, :ancestors, []), compound, rest)
+  end
+
+  defp matches_chain?(node, [{:adjacent, compound} | rest]) do
+    case Map.get(node, :prev_siblings, []) do
+      [prev | earlier] ->
+        prev_ctx =
+          prev
+          |> maybe_attach_prev_siblings(earlier)
+          |> maybe_attach_ancestors(Map.get(node, :ancestors, []))
+
+        matches_compound?(prev_ctx, compound) and matches_chain?(prev_ctx, rest)
+
+      _ ->
+        false
+    end
+  end
+
+  defp matches_chain?(node, [{:sibling, compound} | rest]) do
+    ancestors = Map.get(node, :ancestors, [])
+    match_any_prev_sibling(Map.get(node, :prev_siblings, []), ancestors, compound, rest)
+  end
+
+  defp match_any_ancestor([], _compound, _rest), do: false
+
+  defp match_any_ancestor([anc | older], compound, rest) do
+    anc_ctx = maybe_attach_ancestors(anc, older)
+
+    if matches_compound?(anc_ctx, compound) and matches_chain?(anc_ctx, rest) do
+      true
+    else
+      match_any_ancestor(older, compound, rest)
+    end
+  end
+
+  defp match_any_prev_sibling([], _ancestors, _compound, _rest), do: false
+
+  defp match_any_prev_sibling([prev | earlier], ancestors, compound, rest) do
+    prev_ctx =
+      prev
+      |> maybe_attach_prev_siblings(earlier)
+      |> maybe_attach_ancestors(ancestors)
+
+    if matches_compound?(prev_ctx, compound) and matches_chain?(prev_ctx, rest) do
+      true
+    else
+      match_any_prev_sibling(earlier, ancestors, compound, rest)
+    end
+  end
+
+  defp maybe_attach_ancestors(node, ancestors) do
+    if Map.has_key?(node, :ancestors), do: node, else: Map.put(node, :ancestors, ancestors)
+  end
+
+  defp maybe_attach_prev_siblings(node, prevs) do
+    if Map.has_key?(node, :prev_siblings), do: node, else: Map.put(node, :prev_siblings, prevs)
+  end
+
+  defp normalize_pseudo_content(styles) do
+    case Map.fetch(styles, "content") do
+      {:ok, raw} -> Map.put(styles, "content", strip_quotes(String.trim(raw)))
+      :error -> styles
+    end
+  end
+
+  # -- @page, margin boxes & @font-face extraction --
+
+  defp collect_page_rule(
+         %{kind: :page, decls: decls, margin_boxes: boxes},
+         {page_acc, box_acc, face_acc},
+         vars
+       ) do
+    merged_boxes =
+      Enum.reduce(boxes, box_acc, fn {box_key, box_decls}, acc ->
+        resolved = resolve_style_vars(box_decls, vars)
+        entry = %{content: parse_page_content(resolved["content"]), styles: resolved}
+        Map.put(acc, box_key, entry)
+      end)
+
+    {Map.merge(page_acc, decls), merged_boxes, face_acc}
+  end
+
+  defp collect_page_rule(%{kind: :font_face, decls: decls}, {page_acc, box_acc, face_acc}, vars) do
+    resolved = resolve_style_vars(decls, vars)
+    face = build_font_face(resolved)
+    {page_acc, box_acc, [face | face_acc]}
+  end
+
+  defp collect_page_rule({selector, decls}, {page_acc, box_acc, face_acc}, _vars)
+       when is_binary(selector) do
+    if String.trim(selector) == "@page",
+      do: {Map.merge(page_acc, decls), box_acc, face_acc},
+      else: {page_acc, box_acc, face_acc}
+  end
+
+  defp collect_page_rule(_rule, acc, _vars), do: acc
+
+  defp build_font_face(decls) do
+    %{}
+    |> maybe_put_map(:family, strip_quotes_or_nil(decls["font-family"]))
+    |> maybe_put_map(:src, extract_font_src(decls["src"]))
+    |> maybe_put_map(:weight, decls["font-weight"])
+    |> maybe_put_map(:style, decls["font-style"])
+  end
+
+  defp extract_font_src(nil), do: nil
+
+  defp extract_font_src(value) do
+    case Regex.run(~r/url\(\s*([^)]+)\s*\)/i, value, capture: :all_but_first) do
+      [raw_url] -> strip_quotes(String.trim(raw_url))
+      _ -> strip_quotes(String.trim(value))
+    end
+  end
+
+  defp parse_page_content(nil), do: nil
+
+  defp parse_page_content(value) do
+    trimmed = String.trim(value)
+
+    if String.downcase(trimmed) in ["none", "normal"] do
+      nil
+    else
+      trimmed
+      |> scan_content_tokens([])
+      |> Enum.reverse()
+    end
+  end
+
+  defp scan_content_tokens("", acc), do: acc
+
+  defp scan_content_tokens(<<ch, rest::binary>>, acc) when ch in [?\s, ?\t, ?\n, ?\r] do
+    scan_content_tokens(rest, acc)
+  end
+
+  defp scan_content_tokens(<<ch, rest::binary>>, acc) when ch in [?", ?'] do
+    {str, remaining} = read_quoted_string(rest, ch, [])
+    scan_content_tokens(remaining, [str | acc])
+  end
+
+  defp scan_content_tokens(bin, acc) do
+    case Regex.run(~r/^counter\(\s*([a-zA-Z0-9_-]+)\s*\)(.*)$/is, bin) do
+      [_, name, rest] ->
+        token = {:counter, Map.get(@allowed_counters, String.downcase(name), name)}
+        scan_content_tokens(rest, [token | acc])
+
+      _ ->
+        skip_to_next_content_token(bin, acc)
+    end
+  end
+
+  defp skip_to_next_content_token(bin, acc) do
+    case String.split(bin, ~r/\s+/, parts: 2) do
+      [_, rest] -> scan_content_tokens(rest, acc)
+      _ -> acc
+    end
+  end
+
+  defp read_quoted_string("", _quote, acc),
+    do: {acc |> Enum.reverse() |> IO.iodata_to_binary(), ""}
+
+  defp read_quoted_string(<<?\\, ch::utf8, rest::binary>>, quote_ch, acc) do
+    read_quoted_string(rest, quote_ch, [<<ch::utf8>> | acc])
+  end
+
+  defp read_quoted_string(<<ch::utf8, rest::binary>>, quote_ch, acc) when ch == quote_ch do
+    {acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+  end
+
+  defp read_quoted_string(<<ch::utf8, rest::binary>>, quote_ch, acc) do
+    read_quoted_string(rest, quote_ch, [<<ch::utf8>> | acc])
+  end
 
   defp put_page_size(options, nil), do: options
 
@@ -626,6 +1718,14 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
+  defp put_page_margin_boxes(options, boxes) when map_size(boxes) == 0, do: options
+
+  defp put_page_margin_boxes(options, boxes),
+    do: Keyword.put(options, :page_margins_boxes, boxes)
+
+  defp put_font_faces(options, []), do: options
+  defp put_font_faces(options, faces), do: Keyword.put(options, :font_faces, faces)
+
   # -- Colors & gradients --
 
   defp parse_color_value("transparent"), do: nil
@@ -643,7 +1743,9 @@ defmodule PaperForge.Import.CSS do
   end
 
   defp parse_color_value("rgb(" <> rest), do: parse_rgb_fn(rest)
-  defp parse_color_value("rgba(" <> rest), do: parse_rgba_fn(rest)
+  defp parse_color_value("rgba(" <> rest), do: parse_rgb_fn(rest)
+  defp parse_color_value("hsl(" <> rest), do: parse_hsl_fn(rest)
+  defp parse_color_value("hsla(" <> rest), do: parse_hsl_fn(rest)
 
   defp parse_color_value(name) do
     case Map.fetch(@named_colors, name) do
@@ -653,10 +1755,12 @@ defmodule PaperForge.Import.CSS do
   end
 
   defp parse_rgb_fn(rest) do
+    inner = rest |> String.trim_trailing(")") |> strip_slash_alpha()
+
     parts =
-      rest
-      |> String.trim_trailing(")")
+      inner
       |> String.split([",", " "], trim: true)
+      |> Enum.take(3)
 
     with [rs, gs, bs] <- parts,
          {r, ""} <- Float.parse(rs),
@@ -668,39 +1772,120 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
-  defp parse_rgba_fn(rest) do
-    parts =
-      rest
-      |> String.trim_trailing(")")
-      |> String.split(",", trim: true)
-      |> Enum.map(&String.trim/1)
+  defp parse_hsl_fn(rest) do
+    inner = rest |> String.trim_trailing(")") |> strip_slash_alpha()
 
-    with [rs, gs, bs, _as] <- parts,
-         {r, ""} <- Float.parse(rs),
-         {g, ""} <- Float.parse(gs),
-         {b, ""} <- Float.parse(bs) do
-      Color.rgb255(clamp_byte(r), clamp_byte(g), clamp_byte(b))
+    parts =
+      inner
+      |> String.split([",", " "], trim: true)
+      |> Enum.take(3)
+
+    with [hs, ss, ls] <- parts,
+         h when is_number(h) <- parse_hue_degrees(hs),
+         s when is_number(s) <- parse_unit_percent(ss),
+         l when is_number(l) <- parse_unit_percent(ls) do
+      hsl_to_rgb(h, s, l)
     else
       _ -> nil
     end
   end
 
-  defp parse_rgba_alpha("rgba(" <> rest) do
-    parts =
-      rest
-      |> String.trim_trailing(")")
-      |> String.split(",", trim: true)
-      |> Enum.map(&String.trim/1)
+  defp strip_slash_alpha(inner) do
+    case String.split(inner, "/", parts: 2) do
+      [rgb_part, _alpha] -> rgb_part
+      [rgb_part] -> rgb_part
+    end
+  end
 
-    with [_, _, _, as] <- parts,
-         {a, ""} <- Float.parse(as) do
-      a |> max(0.0) |> min(1.0)
-    else
+  defp parse_hue_degrees(str) do
+    clean = str |> String.trim() |> String.trim_trailing("deg")
+
+    case Float.parse(clean) do
+      {num, ""} -> normalize_hue(num)
       _ -> nil
+    end
+  end
+
+  defp normalize_hue(h) do
+    rem_h = :math.fmod(h, 360.0)
+    if rem_h < 0.0, do: rem_h + 360.0, else: rem_h
+  end
+
+  defp parse_unit_percent(str) do
+    trimmed = String.trim(str)
+
+    if String.ends_with?(trimmed, "%") do
+      case Float.parse(String.trim_trailing(trimmed, "%")) do
+        {num, ""} -> (num / 100.0) |> max(0.0) |> min(1.0)
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  defp hsl_to_rgb(h, s, l) do
+    c = (1.0 - abs(2.0 * l - 1.0)) * s
+    x = c * (1.0 - abs(:math.fmod(h / 60.0, 2.0) - 1.0))
+    m = l - c / 2.0
+    {r1, g1, b1} = hsl_sector(h, c, x)
+
+    Color.rgb255(
+      clamp_byte((r1 + m) * 255.0),
+      clamp_byte((g1 + m) * 255.0),
+      clamp_byte((b1 + m) * 255.0)
+    )
+  end
+
+  defp hsl_sector(h, c, x) when h < 60.0, do: {c, x, 0.0}
+  defp hsl_sector(h, c, x) when h < 120.0, do: {x, c, 0.0}
+  defp hsl_sector(h, c, x) when h < 180.0, do: {0.0, c, x}
+  defp hsl_sector(h, c, x) when h < 240.0, do: {0.0, x, c}
+  defp hsl_sector(h, c, x) when h < 300.0, do: {x, 0.0, c}
+  defp hsl_sector(_h, c, x), do: {c, 0.0, x}
+
+  defp parse_rgba_alpha(color_str) when is_binary(color_str) do
+    cond do
+      String.starts_with?(color_str, ["rgba(", "hsla("]) ->
+        extract_alpha_from_fn(color_str)
+
+      String.starts_with?(color_str, ["rgb(", "hsl("]) and String.contains?(color_str, "/") ->
+        extract_alpha_from_fn(color_str)
+
+      true ->
+        nil
     end
   end
 
   defp parse_rgba_alpha(_), do: nil
+
+  defp extract_alpha_from_fn(str) do
+    inner = str |> String.replace(~r/^[a-z]+\(/, "") |> String.trim_trailing(")")
+
+    alpha_str =
+      case String.split(inner, "/", parts: 2) do
+        [_, after_slash] ->
+          String.trim(after_slash)
+
+        [_] ->
+          inner |> String.split(",", trim: true) |> Enum.at(3) |> to_string() |> String.trim()
+      end
+
+    parse_alpha_value(alpha_str)
+  end
+
+  defp parse_alpha_value(""), do: nil
+
+  defp parse_alpha_value(str) do
+    if String.ends_with?(str, "%") do
+      parse_unit_percent(str)
+    else
+      case Float.parse(str) do
+        {a, ""} -> a |> max(0.0) |> min(1.0)
+        _ -> nil
+      end
+    end
+  end
 
   defp clamp_byte(n), do: n |> round() |> max(0) |> min(255)
 
@@ -770,20 +1955,200 @@ defmodule PaperForge.Import.CSS do
     |> Enum.find_value(&parse_color/1)
   end
 
-  # -- Padding, margin, gaps, lengths --
+  # -- Padding, margin, gaps, lengths & calc() --
 
-  defp parse_length_value("0"), do: 0.0
+  defp parse_length_value("0", _base_font_size), do: 0.0
 
-  defp parse_length_value(trimmed) do
+  defp parse_length_value("calc(" <> _ = expr, base_font_size) do
+    case evaluate_calc(expr, base_font_size) do
+      {:ok, {:dim, pct, pt}} when abs(pct) < 1.0e-9 -> pt
+      {:ok, {:scalar, val}} -> val
+      _ -> nil
+    end
+  end
+
+  defp parse_length_value(trimmed, base_font_size) do
     cond do
       String.ends_with?(trimmed, "pt") -> parse_unit(trimmed, "pt", 1.0)
       String.ends_with?(trimmed, "px") -> parse_unit(trimmed, "px", 1.0)
       String.ends_with?(trimmed, "in") -> parse_unit(trimmed, "in", 72.0)
       String.ends_with?(trimmed, "cm") -> parse_unit(trimmed, "cm", 28.3464567)
       String.ends_with?(trimmed, "mm") -> parse_unit(trimmed, "mm", 2.83464567)
-      String.ends_with?(trimmed, "rem") -> parse_unit(trimmed, "rem", 12.0)
-      String.ends_with?(trimmed, "em") -> parse_unit(trimmed, "em", 12.0)
+      String.ends_with?(trimmed, "rem") -> parse_unit(trimmed, "rem", 10.0)
+      String.ends_with?(trimmed, "em") -> parse_unit(trimmed, "em", base_font_size * 1.0)
       true -> parse_bare_float(trimmed)
+    end
+  end
+
+  defp evaluate_calc("calc(" <> rest, base_font_size) do
+    case extract_balanced_parens(rest, 1, []) do
+      {:ok, inner, ""} ->
+        inner
+        |> tokenize_calc()
+        |> parse_calc_add_sub(base_font_size)
+        |> finish_calc()
+
+      _ ->
+        :error
+    end
+  end
+
+  defp evaluate_calc(_, _), do: :error
+
+  defp finish_calc({:ok, val, []}), do: {:ok, val}
+  defp finish_calc(_), do: :error
+
+  defp tokenize_calc(str) do
+    str
+    |> String.trim()
+    |> do_tok_calc([], [])
+    |> Enum.reverse()
+  end
+
+  defp do_tok_calc("", current, acc), do: flush_calc_tok(current, acc)
+
+  defp do_tok_calc(<<ch, rest::binary>>, current, acc) when ch in [?\s, ?\t, ?\n, ?\r] do
+    do_tok_calc(rest, [], flush_calc_tok(current, acc))
+  end
+
+  defp do_tok_calc(<<?(, rest::binary>>, current, acc) do
+    do_tok_calc(rest, [], [:lparen | flush_calc_tok(current, acc)])
+  end
+
+  defp do_tok_calc(<<?), rest::binary>>, current, acc) do
+    do_tok_calc(rest, [], [:rparen | flush_calc_tok(current, acc)])
+  end
+
+  defp do_tok_calc(<<ch, rest::binary>>, [], acc) when ch in [?*, ?/] do
+    op = if(ch == ?*, do: :mul, else: :div)
+    do_tok_calc(rest, [], [op | acc])
+  end
+
+  defp do_tok_calc(<<ch, rest::binary>>, current, acc) when ch in [?*, ?/] do
+    op = if(ch == ?*, do: :mul, else: :div)
+    do_tok_calc(rest, [], [op | flush_calc_tok(current, acc)])
+  end
+
+  defp do_tok_calc(<<ch, ?\s, rest::binary>>, [], acc) when ch in [?+, ?-] do
+    op = if(ch == ?+, do: :add, else: :sub)
+    do_tok_calc(rest, [], [op | acc])
+  end
+
+  defp do_tok_calc(<<ch, rest::binary>>, current, acc)
+       when ch in [?+, ?-] and current != [] do
+    op = if(ch == ?+, do: :add, else: :sub)
+    do_tok_calc(rest, [], [op | flush_calc_tok(current, acc)])
+  end
+
+  defp do_tok_calc(<<ch::utf8, rest::binary>>, current, acc) do
+    do_tok_calc(rest, [<<ch::utf8>> | current], acc)
+  end
+
+  defp flush_calc_tok([], acc), do: acc
+
+  defp flush_calc_tok(current, acc) do
+    [{:val, current |> Enum.reverse() |> IO.iodata_to_binary()} | acc]
+  end
+
+  defp parse_calc_add_sub(tokens, base) do
+    with {:ok, left, rest} <- parse_calc_mul_div(tokens, base) do
+      parse_calc_add_sub_loop(left, rest, base)
+    end
+  end
+
+  defp parse_calc_add_sub_loop(left, [op | rest], base) when op in [:add, :sub] do
+    with {:ok, right, tail} <- parse_calc_mul_div(rest, base),
+         {:ok, combined} <- calc_apply(op, left, right) do
+      parse_calc_add_sub_loop(combined, tail, base)
+    end
+  end
+
+  defp parse_calc_add_sub_loop(left, rest, _base), do: {:ok, left, rest}
+
+  defp parse_calc_mul_div(tokens, base) do
+    with {:ok, left, rest} <- parse_calc_primary(tokens, base) do
+      parse_calc_mul_div_loop(left, rest, base)
+    end
+  end
+
+  defp parse_calc_mul_div_loop(left, [op | rest], base) when op in [:mul, :div] do
+    with {:ok, right, tail} <- parse_calc_primary(rest, base),
+         {:ok, combined} <- calc_apply(op, left, right) do
+      parse_calc_mul_div_loop(combined, tail, base)
+    end
+  end
+
+  defp parse_calc_mul_div_loop(left, rest, _base), do: {:ok, left, rest}
+
+  defp parse_calc_primary([:lparen | rest], base) do
+    case parse_calc_add_sub(rest, base) do
+      {:ok, val, [:rparen | tail]} -> {:ok, val, tail}
+      _ -> :error
+    end
+  end
+
+  defp parse_calc_primary([{:val, token} | rest], base) do
+    case parse_calc_atom(token, base) do
+      {:ok, val} -> {:ok, val, rest}
+      :error -> :error
+    end
+  end
+
+  defp parse_calc_primary(_, _base), do: :error
+
+  defp parse_calc_atom(token, base) do
+    down = String.downcase(token)
+
+    cond do
+      String.ends_with?(down, "%") -> parse_calc_percent(down)
+      has_length_unit?(down) -> parse_calc_length(down, base)
+      true -> parse_calc_scalar(down)
+    end
+  end
+
+  defp parse_calc_percent(down) do
+    case Float.parse(String.trim_trailing(down, "%")) do
+      {pct, ""} -> {:ok, {:dim, pct, 0.0}}
+      _ -> :error
+    end
+  end
+
+  defp parse_calc_length(down, base) do
+    case parse_length_value(down, base) do
+      n when is_number(n) -> {:ok, {:dim, 0.0, n}}
+      _ -> :error
+    end
+  end
+
+  defp parse_calc_scalar(down) do
+    case Float.parse(down) do
+      {n, ""} -> {:ok, {:scalar, n}}
+      _ -> :error
+    end
+  end
+
+  defp has_length_unit?(str) do
+    Enum.any?(~w(pt px in cm mm rem em), &String.ends_with?(str, &1))
+  end
+
+  defp calc_apply(:add, {:dim, p1, l1}, {:dim, p2, l2}), do: {:ok, {:dim, p1 + p2, l1 + l2}}
+  defp calc_apply(:add, {:scalar, a}, {:scalar, b}), do: {:ok, {:scalar, a + b}}
+  defp calc_apply(:sub, {:dim, p1, l1}, {:dim, p2, l2}), do: {:ok, {:dim, p1 - p2, l1 - l2}}
+  defp calc_apply(:sub, {:scalar, a}, {:scalar, b}), do: {:ok, {:scalar, a - b}}
+  defp calc_apply(:mul, {:dim, p, l}, {:scalar, s}), do: {:ok, {:dim, p * s, l * s}}
+  defp calc_apply(:mul, {:scalar, s}, {:dim, p, l}), do: {:ok, {:dim, p * s, l * s}}
+  defp calc_apply(:mul, {:scalar, a}, {:scalar, b}), do: {:ok, {:scalar, a * b}}
+  defp calc_apply(:div, {:dim, p, l}, {:scalar, s}) when s != 0, do: {:ok, {:dim, p / s, l / s}}
+  defp calc_apply(:div, {:scalar, a}, {:scalar, b}) when b != 0, do: {:ok, {:scalar, a / b}}
+  defp calc_apply(_, _, _), do: :error
+
+  defp parse_calc_width(trimmed) do
+    case evaluate_calc(String.downcase(trimmed), 10.0) do
+      {:ok, {:dim, pct, pt}} when abs(pct) < 1.0e-9 -> pt
+      {:ok, {:dim, pct, pt}} when abs(pt) < 1.0e-9 -> {:percent, pct}
+      {:ok, {:dim, pct, pt}} -> {:calc, pct, pt}
+      {:ok, {:scalar, n}} -> n
+      _ -> nil
     end
   end
 
@@ -806,7 +2171,7 @@ defmodule PaperForge.Import.CSS do
   defp parse_four_sides(value) when is_binary(value) do
     nums =
       value
-      |> String.split(~r/\s+/, trim: true)
+      |> tokenize_css_value()
       |> Enum.map(&parse_length/1)
       |> Enum.reject(&is_nil/1)
 
@@ -855,7 +2220,7 @@ defmodule PaperForge.Import.CSS do
         val ->
           nums =
             val
-            |> String.split(~r/\s+/, trim: true)
+            |> tokenize_css_value()
             |> Enum.map(&parse_length/1)
             |> Enum.reject(&is_nil/1)
 
@@ -895,7 +2260,7 @@ defmodule PaperForge.Import.CSS do
   end
 
   defp parse_nonneg_length(str) do
-    case parse_length_value(str) do
+    case parse_length_value(str, 10.0) do
       n when is_number(n) and n >= 0 -> {:ok, n}
       _ -> :error
     end
@@ -1048,6 +2413,9 @@ defmodule PaperForge.Import.CSS do
           _ -> nil
         end
 
+      String.starts_with?(down, "calc(") ->
+        parse_calc_width(down)
+
       String.ends_with?(down, "%") ->
         parse_percent_track(down)
 
@@ -1068,13 +2436,14 @@ defmodule PaperForge.Import.CSS do
 
     cond do
       down in ["auto", "100%", "100.0%"] -> :fill
+      String.starts_with?(down, "calc(") -> parse_calc_width(down)
       String.ends_with?(down, "%") -> parse_percent_track(down)
       true -> parse_length(down)
     end
   end
 
   defp parse_flex_column_width(val) do
-    case String.split(String.trim(val), ~r/\s+/, trim: true) do
+    case tokenize_css_value(val) do
       [grow] ->
         case Float.parse(grow) do
           {n, ""} when n > 0 -> {:fr, n}
@@ -1093,7 +2462,7 @@ defmodule PaperForge.Import.CSS do
   defp put_flex_wrap(options, "nowrap"), do: Keyword.put(options, :flex_wrap, false)
   defp put_flex_wrap(options, _), do: options
 
-  # -- Tokenization helpers --
+  # -- Tokenization & quoting helpers --
 
   defp tokenize_css_value(value) do
     value
@@ -1122,28 +2491,70 @@ defmodule PaperForge.Import.CSS do
 
   defp split_top_level_commas(value) do
     value
-    |> do_split_commas(0, [], [])
+    |> do_split_commas(0, 0, nil, [], [])
     |> Enum.reverse()
     |> Enum.map(&String.trim/1)
     |> Enum.reject(&(&1 == ""))
   end
 
-  defp do_split_commas("", _depth, current, acc),
+  defp do_split_commas("", _dp, _db, _q, current, acc),
     do: [current |> Enum.reverse() |> IO.iodata_to_binary() | acc]
 
-  defp do_split_commas("(" <> rest, depth, current, acc),
-    do: do_split_commas(rest, depth + 1, ["(" | current], acc)
+  defp do_split_commas(<<?\\, ch::utf8, rest::binary>>, dp, db, q, current, acc)
+       when not is_nil(q),
+       do: do_split_commas(rest, dp, db, q, [<<ch::utf8>>, "\\" | current], acc)
 
-  defp do_split_commas(")" <> rest, depth, current, acc),
-    do: do_split_commas(rest, max(depth - 1, 0), [")" | current], acc)
+  defp do_split_commas(<<ch::utf8, rest::binary>>, dp, db, q, current, acc) when ch == q,
+    do: do_split_commas(rest, dp, db, nil, [<<ch::utf8>> | current], acc)
 
-  defp do_split_commas("," <> rest, 0, current, acc) do
+  defp do_split_commas(<<ch::utf8, rest::binary>>, dp, db, q, current, acc) when not is_nil(q),
+    do: do_split_commas(rest, dp, db, q, [<<ch::utf8>> | current], acc)
+
+  defp do_split_commas(<<ch, rest::binary>>, dp, db, nil, current, acc) when ch in [?", ?'],
+    do: do_split_commas(rest, dp, db, ch, [<<ch>> | current], acc)
+
+  defp do_split_commas("(" <> rest, dp, db, nil, current, acc),
+    do: do_split_commas(rest, dp + 1, db, nil, ["(" | current], acc)
+
+  defp do_split_commas(")" <> rest, dp, db, nil, current, acc),
+    do: do_split_commas(rest, max(dp - 1, 0), db, nil, [")" | current], acc)
+
+  defp do_split_commas("[" <> rest, dp, db, nil, current, acc),
+    do: do_split_commas(rest, dp, db + 1, nil, ["[" | current], acc)
+
+  defp do_split_commas("]" <> rest, dp, db, nil, current, acc),
+    do: do_split_commas(rest, dp, max(db - 1, 0), nil, ["]" | current], acc)
+
+  defp do_split_commas("," <> rest, 0, 0, nil, current, acc) do
     part = current |> Enum.reverse() |> IO.iodata_to_binary()
-    do_split_commas(rest, 0, [], [part | acc])
+    do_split_commas(rest, 0, 0, nil, [], [part | acc])
   end
 
-  defp do_split_commas(<<ch::utf8, rest::binary>>, depth, current, acc),
-    do: do_split_commas(rest, depth, [<<ch::utf8>> | current], acc)
+  defp do_split_commas(<<ch::utf8, rest::binary>>, dp, db, nil, current, acc),
+    do: do_split_commas(rest, dp, db, nil, [<<ch::utf8>> | current], acc)
+
+  defp strip_quotes_or_nil(nil), do: nil
+  defp strip_quotes_or_nil(val), do: strip_quotes(String.trim(val))
+
+  defp strip_quotes(<<?", rest::binary>>) do
+    if String.ends_with?(rest, "\""),
+      do: rest |> binary_part(0, byte_size(rest) - 1) |> unescape_quotes(),
+      else: "\"" <> rest
+  end
+
+  defp strip_quotes(<<?', rest::binary>>) do
+    if String.ends_with?(rest, "'"),
+      do: rest |> binary_part(0, byte_size(rest) - 1) |> unescape_quotes(),
+      else: "'" <> rest
+  end
+
+  defp strip_quotes(val), do: val
+
+  defp unescape_quotes(str) do
+    str
+    |> String.replace("\\\"", "\"")
+    |> String.replace("\\'", "'")
+  end
 
   # -- Option builders --
 
@@ -1162,7 +2573,7 @@ defmodule PaperForge.Import.CSS do
   defp put_first_length(options, _key, nil), do: options
 
   defp put_first_length(options, key, value) do
-    first = value |> String.split(~r/\s+/, trim: true) |> List.first()
+    first = value |> tokenize_css_value() |> List.first()
     maybe_put(options, key, parse_length(first))
   end
 
@@ -1187,16 +2598,47 @@ defmodule PaperForge.Import.CSS do
 
   defp put_box_width(options, value) do
     trimmed = String.trim(value)
+    down = String.downcase(trimmed)
 
-    if String.ends_with?(trimmed, "%") do
-      case parse_bare_float(String.trim_trailing(trimmed, "%")) do
-        pct when is_number(pct) and pct > 0 -> Keyword.put(options, :width, {:percent, pct})
-        _ -> options
-      end
-    else
-      put_length(options, :width, trimmed)
+    cond do
+      String.starts_with?(down, "calc(") ->
+        maybe_put(options, :width, parse_calc_width(down))
+
+      String.ends_with?(trimmed, "%") ->
+        case parse_bare_float(String.trim_trailing(trimmed, "%")) do
+          pct when is_number(pct) and pct > 0 -> Keyword.put(options, :width, {:percent, pct})
+          _ -> options
+        end
+
+      true ->
+        put_length(options, :width, trimmed)
     end
   end
+
+  defp put_inline_block_width(options, display, nil) when is_binary(display) do
+    if String.downcase(String.trim(display)) == "inline-block" do
+      Keyword.put(options, :width, :intrinsic)
+    else
+      options
+    end
+  end
+
+  defp put_inline_block_width(options, _display, _width), do: options
+
+  defp put_position_options(options, %{"position" => pos} = styles) when is_binary(pos) do
+    if String.downcase(String.trim(pos)) == "absolute" do
+      options
+      |> Keyword.put(:position, :absolute)
+      |> put_length(:top, styles["top"])
+      |> put_length(:right, styles["right"])
+      |> put_length(:bottom, styles["bottom"])
+      |> put_length(:left, styles["left"])
+    else
+      options
+    end
+  end
+
+  defp put_position_options(options, _styles), do: options
 
   defp put_width(options, nil), do: options
 
@@ -1221,6 +2663,9 @@ defmodule PaperForge.Import.CSS do
 
   defp maybe_put(options, _key, nil), do: options
   defp maybe_put(options, key, value), do: Keyword.put(options, key, value)
+
+  defp maybe_put_map(map, _key, nil), do: map
+  defp maybe_put_map(map, key, value), do: Map.put(map, key, value)
 
   defp rename_option(options, old, new) do
     case Keyword.pop(options, old) do

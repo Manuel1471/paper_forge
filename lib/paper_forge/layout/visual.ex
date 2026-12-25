@@ -70,39 +70,86 @@ defmodule PaperForge.Layout.Visual do
   defp defaults(_, opts), do: opts
 
   defp width!(kind, opts, children, available, document) do
-    default =
-      case kind do
-        :icon ->
-          Keyword.get(opts, :size, 24)
+    default = default_visual_width(kind, opts, children, available, document)
 
-        :shape ->
-          available
-
-        kind when kind in [:badge, :button] ->
-          text = children |> Enum.map_join("", &to_string(&1.content))
-
-          text_width =
-            TextMetrics.width(text,
-              font: metric_font(document, opts, text),
-              size: Keyword.get(opts, :size, 10)
-            )
-
-          {_pt, pad_r, _pb, pad_l} = resolve_padding!(opts)
-          min(available, text_width + pad_l + pad_r + 2 + icon_width(opts))
-
-        _ ->
-          available
+    width =
+      case Keyword.get(opts, :width, default) do
+        :intrinsic -> intrinsic_box_width(opts, children, available, document)
+        other -> resolve_width_option(other, available)
       end
 
-    width = resolve_width_option(Keyword.get(opts, :width, default), available)
     if width > available + 0.001, do: raise(ArgumentError, "visual width exceeds available width")
     width
+  end
+
+  defp default_visual_width(:icon, opts, _children, _available, _document),
+    do: Keyword.get(opts, :size, 24)
+
+  defp default_visual_width(kind, opts, children, available, document)
+       when kind in [:badge, :button],
+       do: intrinsic_box_width(opts, children, available, document)
+
+  defp default_visual_width(_kind, _opts, _children, available, _document), do: available
+
+  defp intrinsic_box_width(opts, children, available, document) do
+    {_pt, pad_r, _pb, pad_l} = resolve_padding!(opts)
+    content_w = children_intrinsic_width(children, opts, document)
+    min(available, max(1.0, content_w + pad_l + pad_r + 2 + icon_width(opts)))
+  end
+
+  defp children_intrinsic_width([], _opts, _document), do: 0.0
+
+  defp children_intrinsic_width(children, opts, document) do
+    children
+    |> Enum.map(&child_intrinsic_width(&1, opts, document))
+    |> Enum.max(fn -> 0.0 end)
+  end
+
+  defp child_intrinsic_width(%Block{type: :rich_text, content: runs} = child, opts, document)
+       when is_list(runs) do
+    base_opts = Keyword.merge(opts, child.options)
+
+    Enum.reduce(runs, 0.0, fn
+      {text, run_opts}, acc when is_binary(text) ->
+        merged = Keyword.merge(base_opts, run_opts)
+        acc + measure_text_width(text, merged, document)
+
+      text, acc when is_binary(text) ->
+        acc + measure_text_width(text, base_opts, document)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp child_intrinsic_width(%Block{type: type, content: text} = child, opts, document)
+       when type in [:paragraph, :heading] and is_binary(text) do
+    default_size = if type == :heading, do: 14, else: 11
+    merged = opts |> Keyword.put_new(:size, default_size) |> Keyword.merge(child.options)
+    measure_text_width(text, merged, document)
+  end
+
+  defp child_intrinsic_width(%Block{content: text}, opts, document) when is_binary(text) do
+    measure_text_width(text, opts, document)
+  end
+
+  defp child_intrinsic_width(_child, _opts, _document), do: 0.0
+
+  defp measure_text_width(text, opts, document) do
+    TextMetrics.width(text,
+      font: metric_font(document, opts, text),
+      size: Keyword.get(opts, :size, 11)
+    )
   end
 
   defp resolve_width_option(:content, available), do: available
 
   defp resolve_width_option({:percent, pct}, available) when is_number(pct) and pct > 0,
     do: min(available, available * pct / 100.0)
+
+  defp resolve_width_option({:calc, pct, offset}, available)
+       when is_number(pct) and is_number(offset),
+       do: max(1.0, min(available, available * pct / 100.0 + offset))
 
   defp resolve_width_option(value, _available), do: positive!(value, :width)
 
@@ -652,6 +699,10 @@ defmodule PaperForge.Layout.Visual do
   defp parse_column_width!({:percent, p}, avail) when is_number(p) and p > 0 and p <= 100,
     do: {:fixed, avail * (p / 100.0)}
 
+  defp parse_column_width!({:calc, pct, offset}, avail)
+       when is_number(pct) and is_number(offset),
+       do: {:fixed, max(1.0, min(avail, avail * pct / 100.0 + offset))}
+
   defp parse_column_width!(str, avail) when is_binary(str) do
     if String.ends_with?(str, "%") do
       case Float.parse(String.trim_trailing(str, "%")) do
@@ -1100,13 +1151,28 @@ defmodule PaperForge.Layout.Visual do
         {placements, h} = Engine.measure_fragment([child], w, doc)
         {w, h, placements}
 
+      :intrinsic ->
+        measure_visual_intrinsic(child, max_width, doc)
+
+      {:percent, pct} when is_number(pct) and pct > 0 ->
+        measure_computed_width_child(child, min(max_width, max_width * pct / 100.0), doc)
+
+      {:calc, pct, offset} when is_number(pct) and is_number(offset) ->
+        w = max(1.0, min(max_width, max_width * pct / 100.0 + offset))
+        measure_computed_width_child(child, w, doc)
+
       _ ->
         measure_intrinsic_child(child, max_width, doc)
     end
   end
 
-  defp measure_intrinsic_child(%Block{type: :visual, content: kind} = child, max_width, doc)
-       when kind in [:badge, :button, :icon] do
+  defp measure_computed_width_child(child, w, doc) do
+    resolved = %{child | options: Keyword.put(child.options, :width, w)}
+    {placements, h} = Engine.measure_fragment([resolved], w, doc)
+    {w, h, placements}
+  end
+
+  defp measure_visual_intrinsic(child, max_width, doc) do
     {placements, h} = Engine.measure_fragment([child], max_width, doc)
 
     w =
@@ -1116,6 +1182,22 @@ defmodule PaperForge.Layout.Visual do
       end
 
     {w, h, placements}
+  end
+
+  defp measure_intrinsic_child(%Block{type: :visual, content: kind} = child, max_width, doc)
+       when kind in [:badge, :button, :icon] do
+    measure_visual_intrinsic(child, max_width, doc)
+  end
+
+  defp measure_intrinsic_child(%Block{type: :visual, content: kind} = child, max_width, doc)
+       when kind in [:box, :column] do
+    if inline_text_children?(child.children) do
+      intrinsic_child = %{child | options: Keyword.put(child.options, :width, :intrinsic)}
+      measure_visual_intrinsic(intrinsic_child, max_width, doc)
+    else
+      {placements, h} = Engine.measure_fragment([child], max_width, doc)
+      {max_width, h, placements}
+    end
   end
 
   defp measure_intrinsic_child(%Block{type: type, content: text} = child, max_width, doc)
@@ -1132,6 +1214,15 @@ defmodule PaperForge.Layout.Visual do
   defp measure_intrinsic_child(child, max_width, doc) do
     {placements, h} = Engine.measure_fragment([child], max_width, doc)
     {max_width, h, placements}
+  end
+
+  defp inline_text_children?([]), do: false
+
+  defp inline_text_children?(children) do
+    Enum.all?(children, fn
+      %Block{type: type} -> type in [:paragraph, :heading, :rich_text]
+      _ -> false
+    end)
   end
 
   defp anchored_child?(%Block{options: opts}) do
