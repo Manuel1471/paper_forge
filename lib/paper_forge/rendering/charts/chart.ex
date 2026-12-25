@@ -338,7 +338,7 @@ defmodule PaperForge.Chart do
     show_vals? = Keyword.get(options, :show_values, true)
 
     max_label_w = categories |> Enum.map(&text_width(&1, size)) |> Enum.max()
-    cat_width = min(max_label_w + 8, box.w * 0.35)
+    cat_width = min(max(max_label_w + 10, 48), box.w * 0.38)
 
     max_val_w = values |> Enum.map(&text_width(number(&1, options), val_size)) |> Enum.max()
     right_space = if show_vals?, do: max_val_w + 8, else: 4

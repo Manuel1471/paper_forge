@@ -112,8 +112,8 @@ defmodule PaperForge.Release151Test do
     assert benchmarks =~ "703.99 ms"
     assert benchmarks =~ "PaperForge.Cache"
 
-    assert readme =~ ~r/\{:paper_forge, "~> 1\.(?:5|6)"\}/
-    assert readme =~ ~r/v1\.(?:5\.1|6\.0)/
+    assert readme =~ ~r/\{:paper_forge, "~> 1\.\d+"\}/
+    assert readme =~ ~r/v1\.\d+\.\d+/
     assert readme =~ "PaperForge.Cache"
     refute readme =~ ~s(tag: "v1.4.0")
   end

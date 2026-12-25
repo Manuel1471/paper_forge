@@ -6,16 +6,22 @@ defmodule PaperForge.TextWrapper do
   Manual line breaks are preserved.
   """
 
+  alias PaperForge.Layout.KnuthPlass
   alias PaperForge.TextMetrics
 
   @ascii_whitespace [" ", "\t", "\r", "\n", "\v", "\f"]
+
+  @type line_breaking :: :greedy | :knuth_plass
+  @type hyphenate_option :: boolean() | :en | :es | :fr | :de | :pt
 
   @type option ::
           {:width, number()}
           | {:font, atom()}
           | {:font_instance, PaperForge.Font.t() | nil}
           | {:size, number()}
-          | {:hyphenate, boolean()}
+          | {:hyphenate, hyphenate_option()}
+          | {:line_breaking, line_breaking()}
+          | {:tolerance, number()}
 
   @doc """
   Splits a string into lines that do not exceed the requested width.
@@ -32,6 +38,21 @@ defmodule PaperForge.TextWrapper do
   @spec wrap(binary(), [option()]) :: [binary()]
   def wrap(text, options)
       when is_binary(text) and is_list(options) do
+    case Keyword.get(options, :line_breaking, :greedy) do
+      :greedy ->
+        wrap_greedy(text, options)
+
+      :knuth_plass ->
+        KnuthPlass.wrap(text, options)
+
+      other ->
+        raise ArgumentError,
+              "unsupported line_breaking mode #{inspect(other)}. " <>
+                "Expected :greedy or :knuth_plass"
+    end
+  end
+
+  defp wrap_greedy(text, options) do
     width = Keyword.fetch!(options, :width)
     validate_width!(width)
 
@@ -47,7 +68,7 @@ defmodule PaperForge.TextWrapper do
           font: font,
           size: size,
           space_em: space_em,
-          hyphenate?: Keyword.get(options, :hyphenate, false)
+          hyphenate?: Keyword.get(options, :hyphenate, false) != false
         }
 
         text

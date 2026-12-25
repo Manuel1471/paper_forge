@@ -346,7 +346,11 @@
         "strikethrough": {"type": "boolean"},
         "widow_lines": {"type": "integer", "minimum": 1},
         "orphan_lines": {"type": "integer", "minimum": 1},
-        "hyphenate": {"type": "boolean"},
+        "line_breaking": {"enum": ["greedy", "knuth_plass"]},
+        "hyphenate": {"anyOf": [{"type": "boolean"}, {"enum": ["en", "es", "fr", "de", "pt"]}]},
+        "direction": {"enum": ["ltr", "rtl", "auto"]},
+        "kerning": {"type": "boolean"},
+        "ligatures": {"type": "boolean"},
         "background_color": {"type": "string"},
         "padding": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
         "level": {"type": "integer", "minimum": 1}

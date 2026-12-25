@@ -44,6 +44,20 @@ BEAM-wide memory sampling, reductions, garbage collections, and failures.
   when attributing memory to an individual render.
 - Require byte-identical output for deterministic benchmark inputs.
 
+## Concurrent Throughput, Subsetting & Streaming Results for 1.7.0
+
+Measured on `Elixir 1.20.2` / `OTP 29` (`10` schedulers, `PaperForge.Cache` enabled with `max_subsets: 256`), comparing `1.7.0` (single-pass `PageCompiler` / `TextBox` / `Graphics.Text` fusion, `O(R + C)` uniform table grid borders, `O(1)` font resolution fast path, pure-Elixir TrueType subsetting + `:subset` cache, and constant-memory `PaperForge.PDF.StreamWriter`) against `1.6.0` and `1.5.1` on the same host:
+
+### Table 0 — Multi-Process Throughput & Streaming (`1.7.0`)
+
+| Document Profile | Output Size | 1 Process | 4 Processes | 8 Processes | 10 Processes (Total) | Pages/s (10 Procs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Small** (1 page · 25-row table) | **1.8 KB** *(-45.5%)* | **3,103 – 3,271 PDFs/s** *(0.31 ms)* | **12,123 – 13,971 PDFs/s** | **13,672 – 14,781 PDFs/s** | **16,627 – 18,147 PDFs/s** | **~18,147 pages/s** |
+| **Unicode Invoice + TrueType** (1 page · `SFNSMono.ttf` subset) | **12.9 KB** *(-82.0%)* | **1,429 PDFs/s** *(0.70 ms)* | **4,552 – 4,658 PDFs/s** | **6,678 – 6,772 PDFs/s** | **7,183 – 7,413 PDFs/s** | **~7,413 pages/s** |
+| **Medium** (18 pages · 500-row table) | **21.3 KB** *(-57.3%)* | **121.8 PDFs/s** *(8.2 ms)* | **425.8 PDFs/s** | **558.1 PDFs/s** | **576.0 PDFs/s** | **~10,368 pages/s** |
+| **Large** (179 pages · 5,000-row table) | **203.0 KB** *(-58.7%)* | **8.1 PDFs/s** *(124.2 ms)* | **21.0 PDFs/s** | **23.2 PDFs/s** | **28.6 – 30.5 PDFs/s** | **~5,119 – 5,459 pages/s** |
+| **`StreamWriter` 10,000 Pages** (`stream_to_file/3`) | **3.39 MB** | **231.5 ms** *(O(1) page RAM)* | — | — | — | **43,193 pages/s** *(single proc)* |
+
 ## Concurrent Throughput & Subsetting Results for 1.6.0
 
 Measured on `Elixir 1.20.2` / `OTP 29` (`10` schedulers, `PaperForge.Cache` enabled), comparing `1.6.0` (with pure-Elixir TrueType font subsetting + `:subset` cache, batched/deduplicated table border paths, compile-time 256-entry font width tuples, fast `:compact` float encoding, and single-pass `PageCompiler` / `Line` compilation) against the `1.5.1` baseline on the same host:

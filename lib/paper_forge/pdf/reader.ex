@@ -435,6 +435,12 @@ defmodule PaperForge.PDF.Reader do
     %{state | security: security, encrypt_id: id}
   end
 
+  defp encryption(state, %{"Encrypt" => dictionary} = trailer, options)
+       when is_map(dictionary) and not is_struct(dictionary) do
+    security = Decryption.authenticate(dictionary, trailer, Keyword.get(options, :password))
+    %{state | security: security}
+  end
+
   defp encryption(state, trailer, _) do
     if trailer["Encrypt"], do: Syntax.fail(:invalid_encryption_dictionary)
     state

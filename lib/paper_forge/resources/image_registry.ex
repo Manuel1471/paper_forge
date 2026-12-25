@@ -13,12 +13,15 @@ defmodule PaperForge.ImageRegistry do
   """
 
   alias PaperForge.Image
+  alias PaperForge.Reference
 
   defstruct images: %{},
+            smasks: %{},
             next_resource_id: 1
 
   @type t :: %__MODULE__{
           images: %{optional(binary()) => Image.t()},
+          smasks: %{optional(binary()) => Reference.t()},
           next_resource_id: pos_integer()
         }
 
@@ -197,6 +200,31 @@ defmodule PaperForge.ImageRegistry do
   @spec count(t()) :: non_neg_integer()
   def count(%__MODULE__{} = registry) do
     map_size(registry.images)
+  end
+
+  @doc """
+  Fetches a registered `/SMask` XObject reference by its content hash.
+  """
+  @spec fetch_smask(t(), binary()) :: {:ok, Reference.t()} | :error
+  def fetch_smask(%__MODULE__{} = registry, hash) when is_binary(hash) do
+    Map.fetch(registry.smasks, hash)
+  end
+
+  @doc """
+  Registers a `/SMask` XObject reference under its content hash.
+  """
+  @spec put_smask(t(), binary(), Reference.t()) :: t()
+  def put_smask(%__MODULE__{} = registry, hash, %Reference{} = reference)
+      when is_binary(hash) do
+    %{registry | smasks: Map.put(registry.smasks, hash, reference)}
+  end
+
+  @doc """
+  Returns the number of unique `/SMask` XObjects registered.
+  """
+  @spec smask_count(t()) :: non_neg_integer()
+  def smask_count(%__MODULE__{} = registry) do
+    map_size(registry.smasks)
   end
 
   @doc """

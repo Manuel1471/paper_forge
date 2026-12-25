@@ -23,10 +23,45 @@ defmodule PaperForge.PageCompiler do
   alias PaperForge.Image
   alias PaperForge.Images.JPEG
   alias PaperForge.Images.PNG
+  alias PaperForge.Images.WebP
   alias PaperForge.Page
   alias PaperForge.PageResources
 
   @default_color Color.black()
+  @default_text_size 12
+  @default_text_alignment :left
+  @default_text_direction :ltr
+
+  @empty_text_options {
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing
+  }
+
+  @empty_text_box_options {
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing
+  }
 
   @doc """
   Compiles a page into `{document, content, resources}`.
@@ -132,11 +167,8 @@ defmodule PaperForge.PageCompiler do
     font_key = Document.resolve_text_font_key(document, options, text)
     {document, font} = resolve_and_use_font(document, font_key, text)
 
-    command_options =
-      build_text_command_options(options, page, font_key, font, font.resource_name)
-
     command =
-      Text.command(text, command_options)
+      compile_text_operation(page, text, options, font_key, font, font.resource_name)
 
     resources =
       PageResources.put_font(
@@ -151,14 +183,8 @@ defmodule PaperForge.PageCompiler do
     font_key = Document.resolve_text_font_key(document, options, text)
     {document, font} = resolve_and_use_font(document, font_key, text)
 
-    command_options =
-      build_text_command_options(options, page, font_key, font, font.resource_name)
-
-    result =
-      TextBox.commands(
-        text,
-        command_options
-      )
+    command =
+      compile_text_box_operation(page, text, options, font_key, font, font.resource_name)
 
     resources =
       PageResources.put_font(
@@ -166,7 +192,7 @@ defmodule PaperForge.PageCompiler do
         font
       )
 
-    {document, result.commands, resources}
+    {document, command, resources}
   end
 
   defp compile_operation(page, document, resources, {:line, options}) do
@@ -288,9 +314,7 @@ defmodule PaperForge.PageCompiler do
       Keyword.get(options, :font, :helvetica)
 
     resource_name = Map.fetch!(font_resources, font_key)
-    command_options = build_local_text_command_options(options, page, font_key, resource_name)
-
-    Text.command(text, command_options)
+    compile_text_operation(page, text, options, font_key, nil, resource_name)
   end
 
   defp compile_local_operation(page, {:text_box, text, options}, font_resources) do
@@ -298,15 +322,7 @@ defmodule PaperForge.PageCompiler do
       Keyword.get(options, :font, :helvetica)
 
     resource_name = Map.fetch!(font_resources, font_key)
-    command_options = build_local_text_command_options(options, page, font_key, resource_name)
-
-    result =
-      TextBox.commands(
-        text,
-        command_options
-      )
-
-    result.commands
+    compile_text_box_operation(page, text, options, font_key, nil, resource_name)
   end
 
   defp compile_local_operation(page, {:line, options}, _font_resources) do
@@ -568,6 +584,311 @@ defmodule PaperForge.PageCompiler do
     end
   end
 
+  defp compile_text_operation(page, text, options, font_key, font, resource_name) do
+    {x, y, origin, size, color, width, alignment, direction, multiline, kerning, ligatures} =
+      extract_text_options(options, @empty_text_options)
+
+    resolved_x = resolve_default(x, Page.content_left(page))
+    resolved_y = resolve_default(y, default_y(page))
+    resolved_origin = resolve_default(origin, page.origin)
+    resolved_size = resolve_default(size, @default_text_size)
+    resolved_color = resolve_default(color, @default_color)
+    resolved_width = resolve_default(width, nil)
+    resolved_alignment = resolve_default(alignment, @default_text_alignment)
+    resolved_direction = resolve_default(direction, @default_text_direction)
+    resolved_multiline = resolve_default(multiline, false)
+    resolved_kerning = resolve_default(kerning, false)
+    resolved_ligatures = resolve_default(ligatures, false)
+
+    if resolved_kerning == false and resolved_ligatures == false and
+         valid_direct_text_options?(
+           resolved_x,
+           resolved_y,
+           resolved_size,
+           resolved_width,
+           resolved_alignment,
+           resolved_direction,
+           resolved_multiline
+         ) do
+      pdf_y = Coordinates.point_y(page.height, resolved_y, resolved_origin)
+
+      Text.command_direct(
+        text,
+        resolved_x,
+        pdf_y,
+        {font_key, font, resource_name},
+        resolved_size,
+        resolved_color,
+        {resolved_width, resolved_alignment, resolved_direction}
+      )
+    else
+      fallback_text_command(page, text, options, font_key, font, resource_name)
+    end
+  end
+
+  defp fallback_text_command(page, text, options, font_key, nil, resource_name) do
+    command_options = build_local_text_command_options(options, page, font_key, resource_name)
+    Text.command(text, command_options)
+  end
+
+  defp fallback_text_command(page, text, options, font_key, font, resource_name) do
+    command_options = build_text_command_options(options, page, font_key, font, resource_name)
+    Text.command(text, command_options)
+  end
+
+  defp valid_direct_text_options?(x, y, size, width, alignment, direction, false)
+       when is_number(x) and is_number(y) and is_number(size) and size > 0 do
+    valid_direct_text_layout?(width, alignment, direction)
+  end
+
+  defp valid_direct_text_options?(_x, _y, _size, _width, _alignment, _direction, _multiline),
+    do: false
+
+  defp valid_direct_text_layout?(width, alignment, direction)
+       when (is_nil(width) or (is_number(width) and width > 0)) and
+              alignment in [:left, :center, :right, :justify] and
+              direction in [:ltr, :rtl, :auto],
+       do: true
+
+  defp valid_direct_text_layout?(_width, _alignment, _direction), do: false
+
+  defp resolve_default(:missing, default), do: default
+  defp resolve_default(value, _default), do: value
+
+  defp extract_text_options([], acc), do: acc
+
+  defp extract_text_options([{key, value} | rest], acc) do
+    extract_text_options(rest, put_text_option(key, value, acc))
+  end
+
+  defp extract_text_options([_ | rest], acc), do: extract_text_options(rest, acc)
+
+  defp put_text_option(:x, v, {:missing, y, o, s, c, w, a, d, m, k, l}),
+    do: {v, y, o, s, c, w, a, d, m, k, l}
+
+  defp put_text_option(:y, v, {x, :missing, o, s, c, w, a, d, m, k, l}),
+    do: {x, v, o, s, c, w, a, d, m, k, l}
+
+  defp put_text_option(:origin, v, {x, y, :missing, s, c, w, a, d, m, k, l}),
+    do: {x, y, v, s, c, w, a, d, m, k, l}
+
+  defp put_text_option(:size, v, {x, y, o, :missing, c, w, a, d, m, k, l}),
+    do: {x, y, o, v, c, w, a, d, m, k, l}
+
+  defp put_text_option(:color, v, {x, y, o, s, :missing, w, a, d, m, k, l}),
+    do: {x, y, o, s, v, w, a, d, m, k, l}
+
+  defp put_text_option(key, v, acc), do: put_text_layout_option(key, v, acc)
+
+  defp put_text_layout_option(:width, v, {x, y, o, s, c, :missing, a, d, m, k, l}),
+    do: {x, y, o, s, c, v, a, d, m, k, l}
+
+  defp put_text_layout_option(:align, v, {x, y, o, s, c, w, :missing, d, m, k, l}),
+    do: {x, y, o, s, c, w, v, d, m, k, l}
+
+  defp put_text_layout_option(:direction, v, {x, y, o, s, c, w, a, :missing, m, k, l}),
+    do: {x, y, o, s, c, w, a, v, m, k, l}
+
+  defp put_text_layout_option(:multiline, v, {x, y, o, s, c, w, a, d, :missing, k, l}),
+    do: {x, y, o, s, c, w, a, d, v, k, l}
+
+  defp put_text_layout_option(:kerning, v, {x, y, o, s, c, w, a, d, m, :missing, l}),
+    do: {x, y, o, s, c, w, a, d, m, v, l}
+
+  defp put_text_layout_option(:ligatures, v, {x, y, o, s, c, w, a, d, m, k, :missing}),
+    do: {x, y, o, s, c, w, a, d, m, k, v}
+
+  defp put_text_layout_option(_key, _v, acc), do: acc
+
+  defp compile_text_box_operation(page, text, options, font_key, font, resource_name) do
+    {x, y, origin, width, size, line_height, height, color, align, direction, multiline,
+     prewrapped_lines, kerning, ligatures} =
+      extract_text_box_options(options, @empty_text_box_options)
+
+    resolved_x = resolve_default(x, Page.content_left(page))
+    resolved_y = resolve_default(y, default_y(page))
+    resolved_origin = resolve_default(origin, page.origin)
+    resolved_size = resolve_default(size, @default_text_size)
+    resolved_height = resolve_default(height, nil)
+    resolved_color = resolve_default(color, @default_color)
+    resolved_align = resolve_default(align, @default_text_alignment)
+    resolved_direction = resolve_default(direction, @default_text_direction)
+    resolved_multiline = resolve_default(multiline, false)
+    resolved_kerning = resolve_default(kerning, false)
+    resolved_ligatures = resolve_default(ligatures, false)
+
+    if match?([line] when is_binary(line), prewrapped_lines) and
+         valid_direct_text_box_geometry?(
+           resolved_x,
+           resolved_y,
+           width,
+           resolved_size,
+           resolved_height
+         ) and
+         valid_direct_text_box_line_height?(line_height) and
+         valid_direct_text_box_style?(
+           resolved_align,
+           resolved_direction,
+           resolved_multiline,
+           resolved_kerning,
+           resolved_ligatures
+         ) do
+      [single_line] = prewrapped_lines
+      pdf_y = Coordinates.point_y(page.height, resolved_y, resolved_origin)
+
+      Text.command_direct(
+        single_line,
+        resolved_x,
+        pdf_y,
+        {font_key, font, resource_name},
+        resolved_size,
+        resolved_color,
+        {width, resolved_align, resolved_direction}
+      )
+    else
+      fallback_text_box_command(
+        page,
+        text,
+        options,
+        {resolved_x, resolved_y, resolved_origin},
+        {font_key, font, resource_name}
+      )
+    end
+  end
+
+  defp fallback_text_box_command(
+         page,
+         text,
+         options,
+         {x, y, origin},
+         {font_key, nil, resource_name}
+       ) do
+    pdf_y = Coordinates.point_y(page.height, y, origin)
+
+    command_options = [
+      {:x, x},
+      {:y, pdf_y},
+      {:font, font_key},
+      {:resource_name, resource_name}
+      | options
+    ]
+
+    TextBox.commands(text, command_options).commands
+  end
+
+  defp fallback_text_box_command(
+         page,
+         text,
+         options,
+         {x, y, origin},
+         {font_key, font, resource_name}
+       ) do
+    pdf_y = Coordinates.point_y(page.height, y, origin)
+
+    command_options = [
+      {:x, x},
+      {:y, pdf_y},
+      {:font, font_key},
+      {:font_instance, font},
+      {:resource_name, resource_name}
+      | options
+    ]
+
+    TextBox.commands(text, command_options).commands
+  end
+
+  defp valid_direct_text_box_geometry?(x, y, width, size, nil)
+       when is_number(x) and is_number(y) and is_number(width) and width > 0 and
+              is_number(size) and size > 0,
+       do: true
+
+  defp valid_direct_text_box_geometry?(_x, _y, _width, _size, _height), do: false
+
+  defp valid_direct_text_box_line_height?(:missing), do: true
+  defp valid_direct_text_box_line_height?(lh) when is_number(lh) and lh > 0, do: true
+  defp valid_direct_text_box_line_height?(_lh), do: false
+
+  defp valid_direct_text_box_style?(align, direction, false, false, false)
+       when align in [:left, :center, :right] and direction in [:ltr, :rtl, :auto],
+       do: true
+
+  defp valid_direct_text_box_style?(_align, _direction, _multiline, _kerning, _ligatures),
+    do: false
+
+  defp extract_text_box_options([], acc), do: acc
+
+  defp extract_text_box_options([{key, value} | rest], acc) do
+    extract_text_box_options(rest, put_text_box_option(key, value, acc))
+  end
+
+  defp extract_text_box_options([_ | rest], acc), do: extract_text_box_options(rest, acc)
+
+  defp put_text_box_option(:x, v, {:missing, y, o, w, s, lh, h, c, a, d, m, pw, k, l}),
+    do: {v, y, o, w, s, lh, h, c, a, d, m, pw, k, l}
+
+  defp put_text_box_option(:y, v, {x, :missing, o, w, s, lh, h, c, a, d, m, pw, k, l}),
+    do: {x, v, o, w, s, lh, h, c, a, d, m, pw, k, l}
+
+  defp put_text_box_option(:origin, v, {x, y, :missing, w, s, lh, h, c, a, d, m, pw, k, l}),
+    do: {x, y, v, w, s, lh, h, c, a, d, m, pw, k, l}
+
+  defp put_text_box_option(:width, v, {x, y, o, :missing, s, lh, h, c, a, d, m, pw, k, l}),
+    do: {x, y, o, v, s, lh, h, c, a, d, m, pw, k, l}
+
+  defp put_text_box_option(:size, v, {x, y, o, w, :missing, lh, h, c, a, d, m, pw, k, l}),
+    do: {x, y, o, w, v, lh, h, c, a, d, m, pw, k, l}
+
+  defp put_text_box_option(:line_height, v, {x, y, o, w, s, :missing, h, c, a, d, m, pw, k, l}),
+    do: {x, y, o, w, s, v, h, c, a, d, m, pw, k, l}
+
+  defp put_text_box_option(key, v, acc), do: put_text_box_style_option(key, v, acc)
+
+  defp put_text_box_style_option(:height, v, {x, y, o, w, s, lh, :missing, c, a, d, m, pw, k, l}),
+    do: {x, y, o, w, s, lh, v, c, a, d, m, pw, k, l}
+
+  defp put_text_box_style_option(:color, v, {x, y, o, w, s, lh, h, :missing, a, d, m, pw, k, l}),
+    do: {x, y, o, w, s, lh, h, v, a, d, m, pw, k, l}
+
+  defp put_text_box_style_option(:align, v, {x, y, o, w, s, lh, h, c, :missing, d, m, pw, k, l}),
+    do: {x, y, o, w, s, lh, h, c, v, d, m, pw, k, l}
+
+  defp put_text_box_style_option(
+         :direction,
+         v,
+         {x, y, o, w, s, lh, h, c, a, :missing, m, pw, k, l}
+       ),
+       do: {x, y, o, w, s, lh, h, c, a, v, m, pw, k, l}
+
+  defp put_text_box_style_option(
+         :multiline,
+         v,
+         {x, y, o, w, s, lh, h, c, a, d, :missing, pw, k, l}
+       ),
+       do: {x, y, o, w, s, lh, h, c, a, d, v, pw, k, l}
+
+  defp put_text_box_style_option(
+         :prewrapped_lines,
+         v,
+         {x, y, o, w, s, lh, h, c, a, d, m, :missing, k, l}
+       ),
+       do: {x, y, o, w, s, lh, h, c, a, d, m, v, k, l}
+
+  defp put_text_box_style_option(
+         :kerning,
+         v,
+         {x, y, o, w, s, lh, h, c, a, d, m, pw, :missing, l}
+       ),
+       do: {x, y, o, w, s, lh, h, c, a, d, m, pw, v, l}
+
+  defp put_text_box_style_option(
+         :ligatures,
+         v,
+         {x, y, o, w, s, lh, h, c, a, d, m, pw, k, :missing}
+       ),
+       do: {x, y, o, w, s, lh, h, c, a, d, m, pw, k, v}
+
+  defp put_text_box_style_option(_key, _v, acc), do: acc
+
   defp build_text_command_options(options, page, font_key, font, resource_name) do
     {x, y, origin} = extract_position_and_origin(options, :missing, :missing, :missing)
     resolved_x = if x == :missing, do: Page.content_left(page), else: x
@@ -694,12 +1015,15 @@ defmodule PaperForge.PageCompiler do
       PNG.png?(source) ->
         source
 
+      WebP.webp?(source) ->
+        source
+
       File.regular?(source) ->
         File.read!(source)
 
       true ->
         raise ArgumentError,
-              "image source must be a valid JPEG or PNG binary, or an " <>
+              "image source must be a valid JPEG or PNG (or WebP) binary, or an " <>
                 "existing image file path"
     end
   end

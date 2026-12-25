@@ -4,6 +4,7 @@ defmodule PaperForge.PDF.Inspection do
   alias PaperForge.PDF.{Filters, Graph, Syntax, TextExtractor}
 
   defdelegate extract_text(document, options \\ []), to: TextExtractor, as: :extract
+  defdelegate extract_tables(document, options \\ []), to: TextExtractor
 
   def page_count(document), do: length(Graph.pages!(document))
 

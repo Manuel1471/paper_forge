@@ -1,6 +1,6 @@
-# PaperForge v1.6.0 Usage Rules
+# PaperForge v1.7.0 Usage Rules
 
-Welcome to PaperForge v1.6.0. This guide provides practical rules and patterns for Elixir and Phoenix applications.
+Welcome to PaperForge v1.7.0. This guide provides practical rules and patterns for Elixir and Phoenix applications.
 
 ## 1. Choosing the Right API
 
@@ -12,7 +12,7 @@ Welcome to PaperForge v1.6.0. This guide provides practical rules and patterns f
 ## 2. Deprecation Warnings
 
 > [!CAUTION]
-> **Never** use deprecated functions in v1.6.0:
+> **Never** use deprecated functions in v1.7.0:
 > - `PaperForge.add_flow/4` (use `PaperForge.flow/2` and document flows instead)
 > - `PaperForge.layout_flow/4`
 > - `PaperForge.add_table/4` (use block definitions or declarative tables)
@@ -23,7 +23,7 @@ Welcome to PaperForge v1.6.0. This guide provides practical rules and patterns f
 ```elixir
 def download_invoice(conn, %{"id" => id}) do
   pdf = Invoices.generate_pdf(id)
-  
+
   conn
   |> put_resp_content_type("application/pdf")
   |> put_resp_header("content-disposition", "attachment; filename=\"invoice-#{id}.pdf\"")
@@ -31,47 +31,59 @@ def download_invoice(conn, %{"id" => id}) do
 end
 ```
 
-### Chunked Streaming for Large PDFs
-For large reports, stream output directly to avoid memory pressure:
+### Constant-Memory Streaming for Large PDFs (10,000+ Pages)
+For large reports, use `PaperForge.stream_to_file/3` (or `PaperForge.stream_to_binary/2` for in-memory streaming) with tunable `compression_level: 0..9` to keep memory flat:
 ```elixir
 path = Path.join(System.tmp_dir!(), "report-#{Ecto.UUID.generate()}.pdf")
-PaperForge.write(document, path)
 
-conn
-|> put_resp_content_type("application/pdf")
-|> put_resp_header("content-disposition", "attachment; filename=\"report.pdf\"")
-|> send_chunked(200)
-|> then(fn conn ->
-  File.stream!(path, 65_536)
-  |> Enum.reduce_while(conn, fn chunk, c ->
-    case chunk(c, chunk) do
-      {:ok, updated_conn} -> {:cont, updated_conn}
-      {:error, :closed} -> {:halt, c}
-    end
+try do
+  PaperForge.stream_to_file(document, path, compression_level: 6)
+
+  conn
+  |> put_resp_content_type("application/pdf")
+  |> put_resp_header("content-disposition", "attachment; filename=\"report.pdf\"")
+  |> send_chunked(200)
+  |> then(fn conn ->
+    File.stream!(path, 65_536)
+    |> Enum.reduce_while(conn, fn chunk, c ->
+      case chunk(c, chunk) do
+        {:ok, updated_conn} -> {:cont, updated_conn}
+        {:error, :closed} -> {:halt, c}
+      end
+    end)
   end)
-end)
 after
   File.rm(path)
 end
 ```
 
-### Supervision Tree Setup
-Configure caching, circuit breakers, and task supervisors in your application supervisor:
+### Supervision Tree & Observability Setup
+Configure caching (including font subset caching via `max_subsets: 256`), circuit breakers, and task supervisors in your application supervisor:
 ```elixir
 children = [
-  {PaperForge.Cache, max_templates: 128, max_fonts: 64},
+  {PaperForge.Cache, max_templates: 128, max_fonts: 64, max_subsets: 256},
   {PaperForge.Runtime.CircuitBreaker, []},
   {Task.Supervisor, name: MyApp.TaskSupervisor}
 ]
 ```
+Expose runtime health and Telemetry metrics with `PaperForge.Runtime.LiveDashboard` (`snapshot/0`, `metric_definitions/0`, `format_report/0`).
 
-## 4. v1.6.0 Advanced Capabilities
+## 4. v1.7.0 Capabilities
 
-- **Text & Attachment Extraction**: Use `PaperForge.extract_text/2` and `PaperForge.extract_attachments/1`.
-- **Incremental Updates**: Append changes efficiently with `PaperForge.write_incremental/3`.
-- **Encryption**: High-security AES-128 and AES-256 encryption via `PaperForge.open/2` and protection options.
-- **PDF/A-3b Compliance**: Set `icc_profile: :srgb` and attach files using `Document.attach/4` with appropriate `:relationship`.
-- **Mix Tasks**: Validate templates with `mix paper_forge.validate` and render from CLI with `mix paper_forge.render`.
+- **Live Preview & Mix Tasks**: Preview `.paperforge` templates with hot reload via `mix paper_forge.preview template.paperforge [--port 4040]`, validate with `mix paper_forge.validate`, and render with `mix paper_forge.render`.
+- **AI/RAG Extraction**: Extract positioned layout text with `PaperForge.extract_text(pdf, layout: true)`, structured tables with `PaperForge.extract_tables/2`, and embedded files with `PaperForge.extract_attachments/1`.
+- **PDF Composer**: Combine and reshape PDFs using `PaperForge.merge/2`, `PaperForge.split/2`, `PaperForge.extract_pages/2`, `PaperForge.overlay/3`, and incremental updates via `PaperForge.write_incremental/3`.
+- **Real PII Redaction & PDF Diff**: Permanently remove sensitive content with `PaperForge.redact/2` (presets `:emails`, `:credit_cards`, `:ssn`, `:curp`, `:rfc`, `:phones`, plus `scrub_metadata: true`) and compare documents with `PaperForge.diff/3`.
+- **Enterprise Compliance & LTV**:
+  - **Factur-X / ZUGFeRD**: Generate PDF/A-3b + Factur-X 1.0 XMP invoices with `PaperForge.factur_x/3` (see `INVOICING.md`), or set `icc_profile: :srgb` and attach files via `Document.attach/4`.
+  - **PDF/UA Accessibility**: Prepare tagged accessible PDFs with `PaperForge.prepare_pdf_ua/2` (`profile: :pdf_ua_1`).
+  - **PAdES Signing, Verification & LTV**: Sign with PAdES, verify `/ByteRange` digests and PKCS#7/CMS signatures cryptographically via `PaperForge.verify_signatures/2` (`PaperForge.Signature.verify/2`), and build RFC 3161 TSA requests / embed `/DSS` validation stores via `PaperForge.Security.LTV` (`build_timestamp_request/2`, `add_dss/3`, `inspect_dss/1`).
+  - **Encryption & Decryption**: AES-128 and AES-256 encryption, plus decryption of AES-256 (R=5/6), AES-128 (R=4), and legacy RC4-128 (V=2, R=3) / RC4-40 (V=1, R=2) PDFs via `PaperForge.open/2`.
+- **Typography & Media**:
+  - OpenType `.otf` (CFF) and `.ttc` font collections, direct `TJ` `GPOS`/`kern` kerning (`kerning: true`), and `GSUB` ligature emission (`ligatures: true`).
+  - Optimal paragraph breaking with Knuth-Plass (`line_breaking: :knuth_plass`) and TeX/Liang hyphenation (`hyphenate: :en | :es | :fr | :de | :pt`).
+  - RTL/BiDi layout and Arabic contextual shaping (`direction: :rtl | :auto`).
+  - WebP Lossless (`VP8L`), WebP Lossy (`VP8`), and `VP8X` `"ALPH"` images plus automatic SHA-256 Image & `/SMask` deduplication.
 
 ## 5. Security & Limits
 

@@ -38,13 +38,28 @@ defmodule PaperForge.PDF.TextExtractor do
     159 => 376
   }
 
+  @identity {1.0, 0.0, 0.0, 1.0, 0.0, 0.0}
+
+  defdelegate extract_text(document, options \\ []), to: __MODULE__, as: :extract
+
   def extract(document, options \\ []) do
     pages = Graph.pages!(document)
     selected = select_pages(pages, Keyword.get(options, :pages, :all))
+    layout? = Keyword.get(options, :layout, false)
+
+    unless is_boolean(layout?) do
+      raise ArgumentError, "invalid layout option: #{inspect(layout?)}"
+    end
 
     extracted =
       Enum.map(selected, fn {page, number} ->
-        %{page: number, text: extract_page(document, page)}
+        {text, spans} = extract_page(document, page)
+
+        if layout? do
+          %{page: number, text: text, spans: sort_spans(spans)}
+        else
+          %{page: number, text: text}
+        end
       end)
 
     case Keyword.get(options, :format, :pages) do
@@ -52,6 +67,183 @@ defmodule PaperForge.PDF.TextExtractor do
       :text -> Enum.map_join(extracted, "\n\n", & &1.text)
       other -> raise ArgumentError, "invalid text extraction format: #{inspect(other)}"
     end
+  end
+
+  def extract_tables(document, options \\ []) when is_list(options) do
+    row_tolerance = validate_non_neg_number!(options, :row_tolerance, 3.0)
+    min_rows = validate_pos_integer!(options, :min_rows, 2)
+    min_columns = validate_pos_integer!(options, :min_columns, 2)
+    column_gap = validate_non_neg_number!(options, :column_gap, 8.0)
+
+    pages = Graph.pages!(document)
+    selected = select_pages(pages, Keyword.get(options, :pages, :all))
+
+    Enum.flat_map(selected, fn {page, number} ->
+      {_text, spans} = extract_page(document, page)
+
+      spans
+      |> Enum.reject(&(String.trim(&1.text) == ""))
+      |> sort_spans()
+      |> cluster_rows(row_tolerance)
+      |> Enum.map(&split_row_columns(&1, column_gap))
+      |> detect_table_regions(min_rows, min_columns)
+      |> Enum.map(fn region ->
+        %{page: number, rows: align_table_region(region, column_gap)}
+      end)
+    end)
+  end
+
+  defp validate_non_neg_number!(options, key, default) do
+    value = Keyword.get(options, key, default)
+
+    unless is_number(value) and value >= 0 do
+      raise ArgumentError, "invalid #{key} option: #{inspect(value)}"
+    end
+
+    value * 1.0
+  end
+
+  defp validate_pos_integer!(options, key, default) do
+    value = Keyword.get(options, key, default)
+
+    unless is_integer(value) and value > 0 do
+      raise ArgumentError, "invalid #{key} option: #{inspect(value)}"
+    end
+
+    value
+  end
+
+  defp sort_spans(spans) do
+    Enum.sort_by(spans, fn span -> {-span.y, span.x} end)
+  end
+
+  defp cluster_rows([], _tolerance), do: []
+
+  defp cluster_rows([first | rest], tolerance) do
+    {rows, current} =
+      Enum.reduce(rest, {[], {first.y, [first]}}, fn span, {rows, {row_y, items}} ->
+        if abs(span.y - row_y) <= tolerance do
+          {rows, {row_y, [span | items]}}
+        else
+          {[Enum.sort_by(items, & &1.x) | rows], {span.y, [span]}}
+        end
+      end)
+
+    {_row_y, last_items} = current
+    Enum.reverse([Enum.sort_by(last_items, & &1.x) | rows])
+  end
+
+  defp split_row_columns([], _column_gap), do: []
+
+  defp split_row_columns([first | rest], column_gap) do
+    {cells, current} =
+      Enum.reduce(rest, {[], %{x: first.x, last_x: first.x, parts: [first.text]}}, fn span,
+                                                                                      {cells,
+                                                                                       cell} ->
+        if span.x - cell.last_x >= column_gap do
+          {[finalize_cell(cell) | cells], %{x: span.x, last_x: span.x, parts: [span.text]}}
+        else
+          {cells, %{cell | last_x: span.x, parts: [span.text | cell.parts]}}
+        end
+      end)
+
+    Enum.reverse([finalize_cell(current) | cells])
+  end
+
+  defp finalize_cell(%{x: x, parts: parts}) do
+    text =
+      parts
+      |> Enum.reverse()
+      |> Enum.map_join(" ", &String.trim/1)
+      |> String.trim()
+
+    %{x: x, text: text}
+  end
+
+  defp detect_table_regions(rows, min_rows, min_columns) do
+    {regions, current} =
+      Enum.reduce(rows, {[], []}, fn row, {regions, current} ->
+        if length(row) >= min_columns do
+          {regions, [row | current]}
+        else
+          {flush_table_region(regions, current, min_rows), []}
+        end
+      end)
+
+    regions
+    |> flush_table_region(current, min_rows)
+    |> Enum.reverse()
+  end
+
+  defp flush_table_region(regions, current, min_rows) when length(current) >= min_rows do
+    [Enum.reverse(current) | regions]
+  end
+
+  defp flush_table_region(regions, _current, _min_rows), do: regions
+
+  defp align_table_region(region, column_gap) do
+    anchors =
+      region
+      |> List.flatten()
+      |> Enum.map(& &1.x)
+      |> Enum.sort()
+      |> cluster_x_anchors(column_gap)
+
+    col_count = length(anchors)
+
+    aligned =
+      Enum.map(region, fn row ->
+        buckets =
+          Enum.reduce(row, %{}, fn cell, acc ->
+            col_idx = nearest_anchor_index(cell.x, anchors)
+            Map.update(acc, col_idx, [cell.text], &[cell.text | &1])
+          end)
+
+        Enum.map(0..(col_count - 1), fn idx ->
+          buckets
+          |> Map.get(idx, [])
+          |> Enum.reverse()
+          |> Enum.join(" ")
+          |> String.trim()
+        end)
+      end)
+
+    drop_empty_columns(aligned, col_count)
+  end
+
+  defp cluster_x_anchors([], _gap), do: []
+
+  defp cluster_x_anchors([first | rest], gap) do
+    {clusters, current} =
+      Enum.reduce(rest, {[], [first]}, fn x, {clusters, [prev | _] = group} ->
+        if x - prev <= gap do
+          {clusters, [x | group]}
+        else
+          {[cluster_mean(group) | clusters], [x]}
+        end
+      end)
+
+    Enum.reverse([cluster_mean(current) | clusters])
+  end
+
+  defp cluster_mean(values), do: Enum.sum(values) / length(values)
+
+  defp nearest_anchor_index(x, anchors) do
+    anchors
+    |> Enum.with_index()
+    |> Enum.min_by(fn {anchor, _idx} -> abs(x - anchor) end)
+    |> elem(1)
+  end
+
+  defp drop_empty_columns(rows, col_count) do
+    non_empty_indices =
+      Enum.filter(0..(col_count - 1), fn idx ->
+        Enum.any?(rows, fn row -> Enum.at(row, idx) != "" end)
+      end)
+
+    Enum.map(rows, fn row ->
+      Enum.map(non_empty_indices, &Enum.at(row, &1))
+    end)
   end
 
   defp select_pages(pages, :all), do: Enum.with_index(pages, 1)
@@ -76,8 +268,9 @@ defmodule PaperForge.PDF.TextExtractor do
   defp extract_page(document, page) do
     content = page_content(document, page.dictionary["Contents"])
     fonts = page_fonts(document, page.dictionary["Resources"])
+    xobjects = page_xobjects(document, page.dictionary["Resources"])
     tokens = tokenize(content, [])
-    evaluate_tokens(tokens, fonts)
+    evaluate_tokens(tokens, fonts, document, xobjects)
   end
 
   defp page_content(_document, nil), do: ""
@@ -116,6 +309,12 @@ defmodule PaperForge.PDF.TextExtractor do
     resources = Graph.resolve!(document, resources_ref)
     fonts = if is_map(resources), do: Graph.resolve!(document, resources["Font"]), else: nil
     build_font_map(document, fonts)
+  end
+
+  defp page_xobjects(document, resources_ref) do
+    resources = Graph.resolve!(document, resources_ref)
+    xobjects = if is_map(resources), do: Graph.resolve!(document, resources["XObject"]), else: nil
+    if is_map(xobjects), do: xobjects, else: %{}
   end
 
   defp build_font_map(document, fonts) when is_map(fonts) do
@@ -476,23 +675,36 @@ defmodule PaperForge.PDF.TextExtractor do
 
   # --- Content Stream Evaluator ---
 
-  defp evaluate_tokens(tokens, fonts) do
+  defp evaluate_tokens(tokens, fonts, document, xobjects) do
     initial = %{
+      document: document,
       fonts: fonts,
+      xobjects: xobjects,
+      depth: 0,
       operands: [],
       in_text?: false,
       current_font: nil,
+      font_size: 0,
+      leading: 0.0,
+      ctm: @identity,
+      ctm_stack: [],
+      tm: @identity,
+      tlm: @identity,
       tm_y: nil,
       current_block: [],
-      blocks: []
+      blocks: [],
+      spans: []
     }
 
     final = Enum.reduce(tokens, initial, &step/2) |> flush_block()
 
-    final.blocks
-    |> Enum.reverse()
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.join("\n")
+    text =
+      final.blocks
+      |> Enum.reverse()
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    {text, Enum.reverse(final.spans)}
   end
 
   defp step({:op, op}, state) do
@@ -502,25 +714,68 @@ defmodule PaperForge.PDF.TextExtractor do
 
   defp step(operand, state), do: %{state | operands: [operand | state.operands]}
 
+  defp apply_op("q", state) do
+    if length(state.ctm_stack) < 100 do
+      %{state | ctm_stack: [state.ctm | state.ctm_stack]}
+    else
+      state
+    end
+  end
+
+  defp apply_op("Q", %{ctm_stack: [prev | rest]} = state) do
+    %{state | ctm: prev, ctm_stack: rest}
+  end
+
+  defp apply_op("Q", state), do: %{state | ctm: @identity}
+
+  defp apply_op("cm", %{operands: [f, e, d, c, b, a | _]} = state) do
+    matrix = to_matrix(a, b, c, d, e, f)
+    %{state | ctm: multiply_matrix(matrix, state.ctm)}
+  end
+
   defp apply_op("BT", state) do
-    state |> flush_block() |> Map.merge(%{in_text?: true, tm_y: nil})
+    state
+    |> flush_block()
+    |> Map.merge(%{in_text?: true, tm: @identity, tlm: @identity, tm_y: nil})
   end
 
   defp apply_op("ET", state) do
-    state |> flush_block() |> Map.merge(%{in_text?: false, tm_y: nil})
+    state
+    |> flush_block()
+    |> Map.merge(%{in_text?: false, tm: @identity, tlm: @identity, tm_y: nil})
   end
 
-  defp apply_op("Tf", %{operands: [_size, {:name, font_name} | _]} = state) do
-    %{state | current_font: font_name}
+  defp apply_op("Tf", %{operands: [size, {:name, font_name} | _]} = state) do
+    %{state | current_font: font_name, font_size: number_value(size)}
   end
 
-  defp apply_op(op, %{in_text?: true, operands: [ty | _]} = state) when op in ["Td", "TD"] do
-    if number_value(ty) != 0, do: add_newline(state), else: state
+  defp apply_op("TL", %{operands: [leading | _]} = state) do
+    %{state | leading: number_value(leading) * 1.0}
   end
 
-  defp apply_op("T*", %{in_text?: true} = state), do: add_newline(state)
+  defp apply_op("Td", %{in_text?: true, operands: [ty, tx | _]} = state) do
+    dx = number_value(tx) * 1.0
+    dy = number_value(ty) * 1.0
+    state = if dy != 0.0, do: add_newline(state), else: state
+    new_tlm = translate_matrix(state.tlm, dx, dy)
+    %{state | tm: new_tlm, tlm: new_tlm}
+  end
 
-  defp apply_op("Tm", %{in_text?: true, operands: [f | _]} = state) do
+  defp apply_op("TD", %{in_text?: true, operands: [ty, tx | _]} = state) do
+    dx = number_value(tx) * 1.0
+    dy = number_value(ty) * 1.0
+    state = if dy != 0.0, do: add_newline(state), else: state
+    new_tlm = translate_matrix(state.tlm, dx, dy)
+    %{state | leading: -dy, tm: new_tlm, tlm: new_tlm}
+  end
+
+  defp apply_op("T*", %{in_text?: true} = state) do
+    new_tlm = translate_matrix(state.tlm, 0.0, -state.leading)
+    state |> add_newline() |> Map.merge(%{tm: new_tlm, tlm: new_tlm})
+  end
+
+  defp apply_op("Tm", %{in_text?: true, operands: [f, e, d, c, b, a | _]} = state) do
+    matrix = to_matrix(a, b, c, d, e, f)
     y = number_value(f)
 
     state =
@@ -528,7 +783,7 @@ defmodule PaperForge.PDF.TextExtractor do
         do: add_newline(state),
         else: state
 
-    %{state | tm_y: y}
+    %{state | tm: matrix, tlm: matrix, tm_y: y}
   end
 
   defp apply_op("Tj", %{in_text?: true, operands: [token | _]} = state) do
@@ -536,11 +791,21 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp apply_op("'", %{in_text?: true, operands: [token | _]} = state) do
-    state |> add_newline() |> append_decoded(token)
+    new_tlm = translate_matrix(state.tlm, 0.0, -state.leading)
+
+    state
+    |> add_newline()
+    |> Map.merge(%{tm: new_tlm, tlm: new_tlm})
+    |> append_decoded(token)
   end
 
   defp apply_op("\"", %{in_text?: true, operands: [token, _ac, _aw | _]} = state) do
-    state |> add_newline() |> append_decoded(token)
+    new_tlm = translate_matrix(state.tlm, 0.0, -state.leading)
+
+    state
+    |> add_newline()
+    |> Map.merge(%{tm: new_tlm, tlm: new_tlm})
+    |> append_decoded(token)
   end
 
   defp apply_op("TJ", %{in_text?: true, operands: [{:array, elements} | _]} = state) do
@@ -554,7 +819,99 @@ defmodule PaperForge.PDF.TextExtractor do
     append_chunk(state, chunk)
   end
 
+  defp apply_op("Do", %{operands: [{:name, name} | _], depth: depth} = state) when depth < 10 do
+    case Map.get(state.xobjects, name) do
+      nil -> state
+      ref -> evaluate_form_xobject(state, ref)
+    end
+  end
+
   defp apply_op(_op, state), do: state
+
+  defp evaluate_form_xobject(state, ref) do
+    case Graph.resolve!(state.document, ref) do
+      %Stream{dictionary: %{"Subtype" => {:name, "Form"}} = dict} = stream ->
+        state = flush_block(state)
+        form_content = decode_stream!(stream)
+        form_resources = dict["Resources"]
+        form_fonts = merge_form_fonts(state.document, form_resources, state.fonts)
+        form_xobjects = page_xobjects(state.document, form_resources)
+        form_ctm = apply_form_matrix(state.document, dict["Matrix"], state.ctm)
+        form_tokens = tokenize(form_content, [])
+
+        form_state = %{
+          state
+          | fonts: form_fonts,
+            xobjects: form_xobjects,
+            depth: state.depth + 1,
+            operands: [],
+            in_text?: false,
+            current_font: nil,
+            font_size: 0,
+            leading: 0.0,
+            ctm: form_ctm,
+            ctm_stack: [],
+            tm: @identity,
+            tlm: @identity,
+            tm_y: nil,
+            current_block: []
+        }
+
+        finished = Enum.reduce(form_tokens, form_state, &step/2) |> flush_block()
+        %{state | blocks: finished.blocks, spans: finished.spans}
+
+      _ ->
+        state
+    end
+  end
+
+  defp merge_form_fonts(_document, nil, parent_fonts), do: parent_fonts
+
+  defp merge_form_fonts(document, resources_ref, parent_fonts) do
+    Map.merge(parent_fonts, page_fonts(document, resources_ref))
+  end
+
+  defp apply_form_matrix(document, raw_matrix, ctm) do
+    case Graph.resolve!(document, raw_matrix) do
+      [a, b, c, d, e, f] ->
+        multiply_matrix(to_matrix(a, b, c, d, e, f), ctm)
+
+      _ ->
+        ctm
+    end
+  end
+
+  defp to_matrix(a, b, c, d, e, f) do
+    {
+      number_value(a) * 1.0,
+      number_value(b) * 1.0,
+      number_value(c) * 1.0,
+      number_value(d) * 1.0,
+      number_value(e) * 1.0,
+      number_value(f) * 1.0
+    }
+  end
+
+  defp multiply_matrix({a1, b1, c1, d1, e1, f1}, {a2, b2, c2, d2, e2, f2}) do
+    {
+      a1 * a2 + b1 * c2,
+      a1 * b2 + b1 * d2,
+      c1 * a2 + d1 * c2,
+      c1 * b2 + d1 * d2,
+      e1 * a2 + f1 * c2 + e2,
+      e1 * b2 + f1 * d2 + f2
+    }
+  end
+
+  defp translate_matrix({a, b, c, d, e, f}, dx, dy) do
+    {a, b, c, d, dx * a + dy * c + e, dx * b + dy * d + f}
+  end
+
+  defp current_position(%{tm: {_a, _b, _c, _d, te, tf}, ctm: {ca, cb, cc, cd, ce, cf}}) do
+    x = Float.round(te * ca + tf * cc + ce, 4)
+    y = Float.round(te * cb + tf * cd + cf, 4)
+    {x, y}
+  end
 
   defp decode_tj_element({:number, adjustment}, _font) when adjustment <= -180, do: " "
 
@@ -577,7 +934,19 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp append_chunk(state, ""), do: state
-  defp append_chunk(state, chunk), do: %{state | current_block: [chunk | state.current_block]}
+
+  defp append_chunk(state, chunk) do
+    {x, y} = current_position(state)
+
+    span = %{
+      text: chunk,
+      x: x,
+      y: y,
+      font_size: state.font_size
+    }
+
+    %{state | current_block: [chunk | state.current_block], spans: [span | state.spans]}
+  end
 
   defp flush_block(%{current_block: []} = state), do: state
 
