@@ -235,14 +235,80 @@ v40_matrix =
 
 185 = length(v40_matrix)
 
-# 9. Factur-X & PDF/UA-1
+# 9. Factur-X, Auto PDF/UA-1, Modern HTML/CSS, CFDI 4.0, Templates & LiveView/Oban
 fx_doc =
   PaperForge.new() |> PaperForge.add_page(&PaperForge.Page.text(&1, "Invoice", x: 72, y: 720))
 
 fx_doc = PaperForge.factur_x(fx_doc, "<rsm:CrossIndustryInvoice/>", conformance_level: :en16931)
 true = String.starts_with?(PaperForge.to_binary(fx_doc), "%PDF-")
-ua_doc = PaperForge.new() |> PaperForge.prepare_pdf_ua(lang: "en-US", title: "Accessible")
-true = String.starts_with?(PaperForge.to_binary(ua_doc), "%PDF-")
+
+{ua_doc, _} =
+  PaperForge.new()
+  |> PaperForge.layout(
+    fn f ->
+      f
+      |> Flow.heading("Accessible Title", level: 1)
+      |> Flow.paragraph("Tagged paragraph body.")
+      |> Flow.table(["Col"], [["Val"]])
+    end,
+    auto_tag: true,
+    lang: "en-US",
+    title: "Accessible"
+  )
+
+{:ok, ua_report} = PaperForge.Compliance.validate(ua_doc, profile: :pdf_ua_1)
+true = ua_report.valid?
+
+html = """
+<style>
+  :root { --brand: #0f172a; }
+  @page { size: letter; margin: 36pt; }
+  .card { padding: 12pt; border: 1pt solid #cbd5e1; border-radius: 6pt; }
+  .row { display: flex; justify-content: space-between; gap: 8pt; }
+</style>
+<div class="card">
+  <h1 style="color: var(--brand);">HTML Engine Invoice</h1>
+  <div class="row"><p><strong>Total:</strong> <mark>$499.00</mark></p><p>Paid</p></div>
+</div>
+"""
+
+{:ok, html_flow, html_page_opts} = PaperForge.from_html(html)
+{html_doc, _} = PaperForge.new() |> PaperForge.layout(fn _ -> html_flow end, html_page_opts)
+html_text = PaperForge.extract_text(html_doc) |> Enum.map_join("\n", & &1.text)
+true = html_text =~ "HTML Engine Invoice"
+true = html_text =~ "$499.00"
+
+tpl_doc =
+  PaperForge.Templates.invoice(%{
+    invoice_number: "INV-2026-01",
+    date: "2026-12-24",
+    issuer: "Solstice Grid",
+    customer: "Acme Corp",
+    items: [%{description: "GridOS Pro", quantity: 1, unit_price: "$1,000", amount: "$1,000"}],
+    total: "$1,000"
+  })
+
+{:ok, lv_preview} = PaperForge.Integrations.LiveView.render_preview(tpl_doc)
+true = String.starts_with?(lv_preview.data_uri, "data:application/pdf;base64,")
+
+# Visible + multiple incremental signatures in pure OTP
+{:ok, vis_signed} =
+  Signature.sign(pdf,
+    certificate: {:pkcs8, key_path: key_path, cert_path: cert_path},
+    visible: true,
+    rect: [36, 36, 236, 96],
+    reason: "First Approval"
+  )
+
+{:ok, multi_signed} =
+  Signature.sign(vis_signed,
+    certificate: {:pkcs8, key_path: key_path, cert_path: cert_path},
+    multiple: true,
+    reason: "Second Approval"
+  )
+
+{:ok, [s1, s2]} = PaperForge.verify_signatures(multi_signed)
+true = s1.valid? and s2.valid?
 
 IO.puts(
   "ALL COMPATIBILITY SMOKE CHECKS PASSED on Elixir #{System.version()} / OTP #{System.otp_release()}!"

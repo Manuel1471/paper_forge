@@ -1,10 +1,31 @@
 defmodule PaperForge.PDF.Inspection do
   @moduledoc false
   alias PaperForge.{Document, Reference, Stream}
-  alias PaperForge.PDF.{Filters, Graph, Syntax, TextExtractor}
+  alias PaperForge.PDF.{Filters, Graph, Parser, Syntax, TextExtractor}
 
-  defdelegate extract_text(document, options \\ []), to: TextExtractor, as: :extract
-  defdelegate extract_tables(document, options \\ []), to: TextExtractor
+  def extract_text(source, options \\ [])
+
+  def extract_text(pdf, options) when is_binary(pdf) and is_list(options) do
+    pdf
+    |> parse_binary!(options)
+    |> TextExtractor.extract(options)
+  end
+
+  def extract_text(document, options) when is_list(options) do
+    TextExtractor.extract(document, options)
+  end
+
+  def extract_tables(source, options \\ [])
+
+  def extract_tables(pdf, options) when is_binary(pdf) and is_list(options) do
+    pdf
+    |> parse_binary!(options)
+    |> TextExtractor.extract_tables(options)
+  end
+
+  def extract_tables(document, options) when is_list(options) do
+    TextExtractor.extract_tables(document, options)
+  end
 
   def page_count(document), do: length(Graph.pages!(document))
 
@@ -64,10 +85,25 @@ defmodule PaperForge.PDF.Inspection do
     end)
   end
 
+  def extract_attachments(pdf) when is_binary(pdf) do
+    pdf
+    |> parse_binary!([])
+    |> extract_attachments()
+  end
+
   def extract_attachments(document) do
     document
     |> attachments()
     |> Enum.flat_map(&decode_attachment(document, &1))
+  end
+
+  defp parse_binary!(pdf, options) do
+    parse_opts = Keyword.take(options, [:password])
+
+    case Parser.parse(pdf, parse_opts) do
+      {:ok, document} -> document
+      {:error, reason} -> raise ArgumentError, "cannot parse PDF: #{inspect(reason)}"
+    end
   end
 
   defp decode_attachment(document, %{name: name, dictionary: file_spec}) when is_map(file_spec) do

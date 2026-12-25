@@ -1,6 +1,7 @@
 defmodule PaperForge.Release18OTPSignerTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.Security.{LTV, PKCS12}
   alias PaperForge.Signature
   alias PaperForge.Signature.Providers.OTP
 
@@ -14,8 +15,8 @@ defmodule PaperForge.Release18OTPSignerTest do
     |> PaperForge.to_binary()
   end
 
-  test "advertises invisible and incremental capabilities" do
-    assert OTP.capabilities() == [:invisible, :incremental]
+  test "advertises all v1.8.0 OTP capabilities" do
+    assert OTP.capabilities() == [:invisible, :visible, :incremental, :multiple, :timestamp]
   end
 
   for {alg, expected_hash} <- [
@@ -103,14 +104,17 @@ defmodule PaperForge.Release18OTPSignerTest do
     assert result.digest_valid? == false
   end
 
-  test "rejects unsupported capabilities and missing or invalid certificates" do
+  test "rejects invalid options and missing or invalid certificates" do
     pdf = sample_pdf()
 
-    assert {:error, {:unsupported_capability, :visible}} =
-             Signature.sign(pdf, provider: OTP, visible: true)
+    assert {:error, {:invalid_page, 0}} =
+             Signature.sign(pdf, provider: OTP, page: 0)
 
-    assert {:error, {:unsupported_capability, :multiple}} =
-             Signature.sign(pdf, provider: OTP, multiple: true)
+    assert {:error, {:invalid_rect, [100, 100, 50, 50]}} =
+             Signature.sign(pdf, provider: OTP, visible: true, rect: [100, 100, 50, 50])
+
+    assert {:error, {:invalid_tsa_url, "ftp://bad"}} =
+             Signature.sign(pdf, provider: OTP, tsa_url: "ftp://bad")
 
     assert {:error, :missing_certificate} =
              Signature.sign(pdf, provider: OTP)
@@ -191,56 +195,188 @@ defmodule PaperForge.Release18OTPSignerTest do
     assert res_no_pw.covers_whole_document? == true
   end
 
-  test "signs and verifies via {:pkcs12, path, opts} when openssl is available" do
-    if openssl = System.find_executable("openssl") do
-      p12_path =
-        Path.join(
-          System.tmp_dir!(),
-          "paper_forge_otp_test_#{System.unique_integer([:positive])}.p12"
-        )
+  test "builds and parses PKCS#12 in pure OTP and signs via {:pkcs12, path, opts}" do
+    [{:PrivateKeyInfo, key_der, :not_encrypted}] = :public_key.pem_decode(File.read!(@key_path))
+    [{:Certificate, cert_der, :not_encrypted}] = :public_key.pem_decode(File.read!(@cert_path))
 
-      try do
-        {_out, 0} =
-          System.cmd(
-            openssl,
-            [
-              "pkcs12",
-              "-export",
-              "-inkey",
-              @key_path,
-              "-in",
-              @cert_path,
-              "-out",
-              p12_path,
-              "-passout",
-              "pass:testpass"
-            ],
-            stderr_to_stdout: true
-          )
+    assert {:ok, p12_der} = PKCS12.build(key_der, [cert_der], "secret")
+    assert {:ok, parsed} = PKCS12.parse(p12_der, "secret")
+    assert parsed.key_type == :rsa
+    assert parsed.cert_ders == [cert_der]
 
-        pdf = sample_pdf()
-        cert_pem = File.read!(@cert_path)
+    assert {:error, :pkcs12_decryption_failed} = PKCS12.parse(p12_der, "wrong-password")
 
-        assert {:ok, signed} =
-                 Signature.sign(pdf,
-                   provider: OTP,
-                   certificate: {:pkcs12, p12_path, password: "testpass"},
-                   alg: :RS256,
-                   reason: "PKCS12 OTP test"
-                 )
+    p12_path =
+      Path.join(
+        System.tmp_dir!(),
+        "paper_forge_pure_otp_#{System.unique_integer([:positive])}.p12"
+      )
 
-        assert {:ok, [result]} =
-                 PaperForge.verify_signatures(signed, trust_store: [cert_pem])
+    try do
+      File.write!(p12_path, p12_der)
 
-        assert result.valid? == true
-        assert result.digest_valid? == true
-        assert result.signature_valid? == true
-        assert result.covers_whole_document? == true
-        assert result.trust_status == :trusted
-      after
-        File.rm(p12_path)
-      end
+      pdf = sample_pdf()
+      cert_pem = File.read!(@cert_path)
+
+      assert {:ok, signed} =
+               Signature.sign(pdf,
+                 provider: OTP,
+                 certificate: {:pkcs12, p12_path, password: "secret"},
+                 alg: :RS256,
+                 reason: "Pure OTP PKCS12 test"
+               )
+
+      assert {:ok, [result]} =
+               PaperForge.verify_signatures(signed, trust_store: [cert_pem])
+
+      assert result.valid? == true
+      assert result.digest_valid? == true
+      assert result.signature_valid? == true
+      assert result.covers_whole_document? == true
+      assert result.trust_status == :trusted
+    after
+      File.rm(p12_path)
     end
+  end
+
+  test "signs with visible: true and embeds Form XObject appearance stream" do
+    pdf = sample_pdf()
+
+    assert {:ok, signed} =
+             Signature.sign(pdf,
+               provider: OTP,
+               certificate: {:pkcs8, key_path: @key_path, cert_path: @cert_path},
+               visible: true,
+               rect: [50, 50, 260, 120],
+               reason: "Visible approval",
+               location: "Monterrey"
+             )
+
+    assert signed =~ "/Rect [50 50 260 120]"
+    assert signed =~ "/AP"
+    assert signed =~ "/Subtype /Form"
+    assert signed =~ "Digitally signed by"
+
+    assert {:ok, [result]} = PaperForge.verify_signatures(signed)
+    assert result.valid? == true
+    assert result.digest_valid? == true
+    assert result.signature_valid? == true
+    assert result.covers_whole_document? == true
+  end
+
+  test "supports multiple: true incremental signatures that both verify valid" do
+    pdf = sample_pdf()
+    cert_pem = File.read!(@cert_path)
+
+    assert {:ok, signed_1} =
+             Signature.sign(pdf,
+               provider: OTP,
+               certificate: {:pkcs8, key_path: @key_path, cert_path: @cert_path},
+               reason: "First approval",
+               multiple: true
+             )
+
+    assert {:ok, signed_2} =
+             Signature.sign(signed_1,
+               provider: OTP,
+               certificate: {:pkcs8, key_path: @key_path, cert_path: @cert_path},
+               reason: "Second approval",
+               multiple: true
+             )
+
+    assert signed_2 =~ "(Signature1)"
+    assert signed_2 =~ "(Signature2)"
+
+    assert {:ok, [sig1, sig2]} =
+             PaperForge.verify_signatures(signed_2, trust_store: [cert_pem])
+
+    assert sig1.valid? == true
+    assert sig1.digest_valid? == true
+    assert sig1.signature_valid? == true
+    assert sig1.reason == "First approval"
+    assert sig1.trust_status == :trusted
+
+    assert sig2.valid? == true
+    assert sig2.digest_valid? == true
+    assert sig2.signature_valid? == true
+    assert sig2.covers_whole_document? == true
+    assert sig2.reason == "Second approval"
+    assert sig2.trust_status == :trusted
+  end
+
+  test "supports auto_ltv: true and preserves signature validity" do
+    pdf = sample_pdf()
+    cert_pem = File.read!(@cert_path)
+
+    assert {:ok, signed} =
+             Signature.sign(pdf,
+               provider: OTP,
+               certificate: {:pkcs8, key_path: @key_path, cert_path: @cert_path},
+               auto_ltv: true
+             )
+
+    assert {:ok, dss} = LTV.inspect_dss(signed)
+    assert dss.present? == true
+    assert dss.certs >= 1
+
+    assert {:ok, [result]} =
+             PaperForge.verify_signatures(signed, trust_store: [cert_pem])
+
+    assert result.valid? == true
+    assert result.digest_valid? == true
+    assert result.signature_valid? == true
+    assert result.trust_status == :trusted
+  end
+
+  test "supports tsa_fun for RFC 3161 timestamping" do
+    pdf = sample_pdf()
+
+    # Minimal DER TimeStampResp: SEQUENCE { PKIStatusInfo(0), ContentInfo(SignedData) }
+    status_info = <<0x30, 0x03, 0x02, 0x01, 0x00>>
+    oid_signed_data = <<0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02>>
+    fake_token = <<0x30, 0x0D>> <> oid_signed_data <> <<0xA0, 0x00>>
+
+    ts_resp =
+      <<0x30, byte_size(status_info) + byte_size(fake_token)>> <> status_info <> fake_token
+
+    assert {:ok, signed} =
+             Signature.sign(pdf,
+               provider: OTP,
+               certificate: {:pkcs8, key_path: @key_path, cert_path: @cert_path},
+               tsa_fun: fn req_der ->
+                 assert is_binary(req_der)
+                 assert byte_size(req_der) > 10
+                 {:ok, ts_resp}
+               end
+             )
+
+    assert {:ok, [result]} = PaperForge.verify_signatures(signed)
+    assert result.valid? == true
+    assert result.digest_valid? == true
+    assert result.signature_valid? == true
+  end
+
+  test "uses cryptographically random IVs by default for encrypted PDFs unless deterministic_iv: true" do
+    encrypted_pdf =
+      PaperForge.new(compress: false)
+      |> PaperForge.add_page(fn page -> page end)
+      |> PaperForge.to_binary(security: [user_password: "secret", owner_password: "owner-secret"])
+
+    opts = [
+      provider: OTP,
+      password: "secret",
+      certificate: {:pkcs8, key_path: @key_path, cert_path: @cert_path},
+      reason: "IV check"
+    ]
+
+    assert {:ok, signed_rand_1} = Signature.sign(encrypted_pdf, opts)
+    assert {:ok, signed_rand_2} = Signature.sign(encrypted_pdf, opts)
+    assert signed_rand_1 != signed_rand_2
+
+    det_opts = Keyword.put(opts, :deterministic_iv, true)
+    assert {:ok, signed_det_1} = Signature.sign(encrypted_pdf, det_opts)
+    assert {:ok, signed_det_2} = Signature.sign(encrypted_pdf, det_opts)
+    assert signed_det_1 == signed_det_2
   end
 
   test "falls back to OTP automatically when SignCore.PDF is not loaded" do

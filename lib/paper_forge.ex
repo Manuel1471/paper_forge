@@ -346,15 +346,32 @@ defmodule PaperForge do
   end
 
   @doc """
-  Opens an existing PDF file as an object graph.
+  Opens an existing PDF file or raw PDF binary as an object graph.
+
+  Accepts:
+  - A file path (`binary()` not starting with `"%PDF-"`), bounded by `:max_file_size`
+    (default `100_000_000` bytes).
+  - A raw PDF binary (`<<"%PDF-", _::binary>>`).
+  - A `{:binary, pdf}` tuple when `is_binary(pdf)`.
 
   Supports classic, stream and hybrid cross references, object streams and
   incremental revisions. Options include `:password` (Standard AES-256 R5/R6),
   `:max_file_size`, `:max_objects`, `:max_depth`, `:max_stream_size`, and `:timeout`.
   No password or derived key is retained in the returned document.
   """
-  @spec open(Path.t(), keyword()) :: {:ok, Document.t()} | {:error, term()}
-  def open(path, options \\ []) when is_binary(path) and is_list(options) do
+  @spec open(Path.t() | binary() | {:binary, binary()}, keyword()) ::
+          {:ok, Document.t()} | {:error, term()}
+  def open(source, options \\ [])
+
+  def open(<<"%PDF-", _::binary>> = pdf, options) when is_list(options) do
+    Parser.parse(pdf, options)
+  end
+
+  def open({:binary, pdf}, options) when is_binary(pdf) and is_list(options) do
+    Parser.parse(pdf, options)
+  end
+
+  def open(path, options) when is_binary(path) and is_list(options) do
     limit = Keyword.get(options, :max_file_size, 100_000_000)
 
     with true <- is_integer(limit) and limit > 0,
@@ -375,9 +392,12 @@ defmodule PaperForge do
     end
   end
 
-  @doc "Opens a PDF file, raising `ArgumentError` when it cannot be read or parsed."
-  def open!(path, options \\ []) do
-    case open(path, options) do
+  @doc """
+  Opens a PDF file or raw PDF binary, raising `ArgumentError` when it cannot be read or parsed.
+  """
+  @spec open!(Path.t() | binary() | {:binary, binary()}, keyword()) :: Document.t()
+  def open!(source, options \\ []) do
+    case open(source, options) do
       {:ok, document} -> document
       {:error, reason} -> raise ArgumentError, "cannot open PDF: #{inspect(reason)}"
     end
@@ -404,7 +424,12 @@ defmodule PaperForge do
   @doc "Inventories signature dictionaries; does not verify cryptographic validity."
   def signatures(%Document{} = document), do: inspect_pdf(document, :signatures)
 
-  @doc "Reports source structure, graph integrity, resources and normalization opportunities."
+  @doc """
+  Reports source structure, graph integrity, resources and normalization opportunities
+  for an already-opened `%PaperForge.Document{}`.
+
+  For deep PDF auditing of a document or raw PDF binary, prefer `audit/2` (or `audit!/2`).
+  """
   defdelegate analyze(document), to: PaperForge.PDF.Inspection
 
   defp inspect_pdf(document, function) do
@@ -554,11 +579,27 @@ defmodule PaperForge do
   @doc "Fetches a built-in theme preset by atom or string name, raising `ArgumentError` if unknown."
   defdelegate theme!(name), to: PaperForge.Theme, as: :get!
 
-  @doc "Performs a comprehensive, deterministic audit of a PDF document or binary."
+  @doc """
+  Performs a comprehensive, deterministic audit of a PDF document or binary.
+
+  Unlike `analyze/1` (which inspects an already-opened `%PaperForge.Document{}` via
+  structural graph checks), `analyze/2` accepts a `%PaperForge.Document{}` or raw PDF
+  binary with options (such as `:password`) and returns `{:ok, report} | {:error, reason}`.
+  Prefer `audit/2` for new code.
+  """
   defdelegate analyze(source, options), to: PaperForge.PDF.Analyzer
 
-  @doc "Performs a comprehensive, deterministic audit of a PDF document or binary, raising on error."
+  @doc """
+  Performs a comprehensive, deterministic audit of a PDF document or binary,
+  raising on error. Prefer `audit!/2` for new code.
+  """
   defdelegate analyze!(source, options \\ []), to: PaperForge.PDF.Analyzer
+
+  @doc "Performs a comprehensive, deterministic audit of a PDF document or binary."
+  defdelegate audit(source, options \\ []), to: PaperForge.PDF.Analyzer, as: :analyze
+
+  @doc "Performs a comprehensive, deterministic audit of a PDF document or binary, raising on error."
+  defdelegate audit!(source, options \\ []), to: PaperForge.PDF.Analyzer, as: :analyze!
 
   @doc "Extracts image XObjects from a PDF document or binary."
   defdelegate extract_images(source, options \\ []), to: PaperForge.PDF.Analyzer
@@ -734,6 +775,32 @@ defmodule PaperForge do
       fn -> Writer.cleanup_temporary_file(temporary_path) end
     )
   end
+
+  @doc """
+  Renders a Mexican SAT CFDI 4.0 XML invoice into a printable PDF document.
+
+  Delegates to `PaperForge.Compliance.CFDI.render/2`.
+  """
+  defdelegate cfdi_invoice(xml_or_map, options \\ []),
+    to: PaperForge.Compliance.CFDI,
+    as: :render
+
+  @doc """
+  Renders a Mexican SAT CFDI 4.0 XML invoice into a printable PDF document,
+  raising on error.
+  """
+  defdelegate cfdi_invoice!(xml_or_map, options \\ []),
+    to: PaperForge.Compliance.CFDI,
+    as: :render!
+
+  @doc """
+  Parses modern HTML + CSS (including `<style>`, CSS variables, `@page`,
+  Flexbox, Grid, tables, and rich inline spans) into a `{:ok, flow, page_options}`
+  tuple ready for `PaperForge.layout/3`.
+  """
+  defdelegate from_html(html, options \\ []),
+    to: PaperForge.Import.HTML,
+    as: :parse_document
 
   @doc """
   Writes a document to a file and raises when writing fails.

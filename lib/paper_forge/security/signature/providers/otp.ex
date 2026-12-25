@@ -17,6 +17,8 @@ defmodule PaperForge.Signature.Providers.OTP do
   alias PaperForge.Object
   alias PaperForge.PDF.{Decryption, Graph, IncrementalWriter, Parser, Syntax}
   alias PaperForge.{Reference, Serializer}
+  alias PaperForge.Security.{LTV, PKCS12}
+  alias PaperForge.Stream, as: PDFStream
 
   @contents_byte_size 8192
   @byte_range_sentinel 9_999_999_999
@@ -26,6 +28,8 @@ defmodule PaperForge.Signature.Providers.OTP do
   @oid_signed_data <<0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02>>
   @oid_content_type <<0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03>>
   @oid_message_digest <<0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04>>
+  @oid_signature_timestamp_token <<0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x02,
+                                   0x0E>>
 
   @oid_sha256 <<0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01>>
   @oid_sha384 <<0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02>>
@@ -112,15 +116,16 @@ defmodule PaperForge.Signature.Providers.OTP do
 
   @impl true
   @spec capabilities() :: [PaperForge.Signature.Provider.capability()]
-  def capabilities, do: [:invisible, :incremental]
+  def capabilities, do: [:invisible, :visible, :incremental, :multiple, :timestamp]
 
   @impl true
   @spec sign(binary(), keyword()) :: {:ok, binary()} | {:error, term()}
   def sign(pdf, options) when is_binary(pdf) and is_list(options) do
-    with :ok <- validate_requested_capabilities(options),
+    with :ok <- validate_options(options),
          {:ok, material} <- load_signing_material(options),
-         {:ok, alg_spec} <- resolve_algorithm(options, material.key_type) do
-      sign_with_parsed_or_encrypted(pdf, options, material, alg_spec)
+         {:ok, alg_spec} <- resolve_algorithm(options, material.key_type),
+         {:ok, signed_pdf} <- sign_with_parsed_or_encrypted(pdf, options, material, alg_spec) do
+      maybe_apply_auto_ltv(signed_pdf, material, options)
     end
   end
 
@@ -133,10 +138,10 @@ defmodule PaperForge.Signature.Providers.OTP do
         sign_encrypted_pdf(pdf, options, material, alg_spec, password)
 
       {:ok, base_doc} ->
-        with {:ok, updated_doc} <- append_signature_objects(base_doc, options),
+        with {:ok, updated_doc} <- append_signature_objects(base_doc, options, material),
              {:ok, draft_pdf} <-
                IncrementalWriter.write(pdf, updated_doc, base_document: base_doc) do
-          finalize_signature(draft_pdf, byte_size(pdf), material, alg_spec)
+          finalize_signature(draft_pdf, byte_size(pdf), material, alg_spec, options)
         end
 
       {:error, :password_required} ->
@@ -155,13 +160,46 @@ defmodule PaperForge.Signature.Providers.OTP do
 
   # --- Option & Capability Validation ---
 
-  defp validate_requested_capabilities(options) do
-    cond do
-      Keyword.get(options, :visible, false) ->
-        {:error, {:unsupported_capability, :visible}}
+  defp validate_options(options) do
+    with :ok <- validate_visible_options(options) do
+      validate_tsa_options(options)
+    end
+  end
 
-      Keyword.get(options, :multiple, false) ->
-        {:error, {:unsupported_capability, :multiple}}
+  defp validate_visible_options(options) do
+    page = Keyword.get(options, :page, 1)
+    rect = Keyword.get(options, :rect, [36, 36, 236, 96])
+
+    cond do
+      not is_integer(page) or page < 1 ->
+        {:error, {:invalid_page, page}}
+
+      not valid_rect?(rect) ->
+        {:error, {:invalid_rect, rect}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp valid_rect?([x0, y0, x1, y1])
+       when is_number(x0) and is_number(y0) and is_number(x1) and is_number(y1) do
+    x1 > x0 and y1 > y0
+  end
+
+  defp valid_rect?(_), do: false
+
+  defp validate_tsa_options(options) do
+    tsa_fun = Keyword.get(options, :tsa_fun)
+    tsa_url = Keyword.get(options, :tsa_url)
+
+    cond do
+      not is_nil(tsa_fun) and not is_function(tsa_fun, 1) ->
+        {:error, :invalid_tsa_fun}
+
+      not is_nil(tsa_url) and
+          (not is_binary(tsa_url) or not String.starts_with?(tsa_url, ["http://", "https://"])) ->
+        {:error, {:invalid_tsa_url, tsa_url}}
 
       true ->
         :ok
@@ -198,33 +236,18 @@ defmodule PaperForge.Signature.Providers.OTP do
   end
 
   defp load_pkcs12_material(path, p12_opts) do
-    cond do
-      not File.exists?(path) ->
-        {:error, {:bundle_not_found, path}}
-
-      is_nil(System.find_executable("openssl")) ->
-        {:error, :openssl_not_found}
-
-      true ->
-        extract_pkcs12_pem(path, Keyword.get(p12_opts, :password) || "")
-    end
-  end
-
-  defp extract_pkcs12_pem(path, password) do
-    openssl = System.find_executable("openssl")
-    base_args = ["pkcs12", "-in", path, "-nodes", "-passin", "pass:#{password}"]
-
-    case System.cmd(openssl, base_args, stderr_to_stdout: true) do
-      {pem, 0} ->
-        load_pkcs8_material(key_pem: pem, cert_pem: pem)
-
-      {_err, _code} ->
-        legacy_args = ["pkcs12", "-in", path, "-nodes", "-legacy", "-passin", "pass:#{password}"]
-
-        case System.cmd(openssl, legacy_args, stderr_to_stdout: true) do
-          {pem, 0} -> load_pkcs8_material(key_pem: pem, cert_pem: pem)
-          {err_output, _code} -> {:error, {:pkcs12_decode_failed, String.trim(err_output)}}
-        end
+    with {:ok, bundle} <- PKCS12.load(path, p12_opts),
+         [leaf_der | _] = bundle.cert_ders,
+         {:ok, _certs, leaf_info} <- extract_leaf_info(leaf_der, bundle.cert_ders) do
+      {:ok,
+       %{
+         private_key: bundle.private_key,
+         key_type: bundle.key_type,
+         cert_ders: bundle.cert_ders,
+         issuer_der: leaf_info.issuer_der,
+         serial: leaf_info.serial,
+         subject_cn: leaf_info.subject_cn
+       }}
     end
   end
 
@@ -239,7 +262,8 @@ defmodule PaperForge.Signature.Providers.OTP do
          key_type: key_type,
          cert_ders: cert_ders,
          issuer_der: leaf_info.issuer_der,
-         serial: leaf_info.serial
+         serial: leaf_info.serial,
+         subject_cn: leaf_info.subject_cn
        }}
     end
   end
@@ -313,27 +337,50 @@ defmodule PaperForge.Signature.Providers.OTP do
     tbs = elem(cert, 1)
     serial = elem(tbs, 2)
     issuer_der = :public_key.der_encode(:Name, elem(tbs, 4))
-    {:ok, cert_ders, %{serial: serial, issuer_der: issuer_der}}
+    subject_cn = extract_subject_cn(elem(tbs, 6))
+    {:ok, cert_ders, %{serial: serial, issuer_der: issuer_der, subject_cn: subject_cn}}
   rescue
     _ -> {:error, :invalid_certificate}
   end
 
+  defp extract_subject_cn({:rdnSequence, rdns}) do
+    rdns
+    |> List.flatten()
+    |> Enum.find_value(fn
+      {:AttributeTypeAndValue, {2, 5, 4, 3}, val} -> decode_rdn_value(val)
+      _ -> nil
+    end)
+  end
+
+  defp extract_subject_cn(_), do: nil
+
+  defp decode_rdn_value({:utf8String, bin}) when is_binary(bin), do: bin
+  defp decode_rdn_value({:printableString, chars}) when is_list(chars), do: to_string(chars)
+  defp decode_rdn_value({:ia5String, chars}) when is_list(chars), do: to_string(chars)
+  defp decode_rdn_value({:teletexString, bin}) when is_binary(bin), do: bin
+  defp decode_rdn_value(bin) when is_binary(bin), do: bin
+  defp decode_rdn_value(chars) when is_list(chars), do: to_string(chars)
+  defp decode_rdn_value(_), do: nil
+
   # --- PDF Incremental Object Construction ---
 
-  defp append_signature_objects(doc, options) do
+  defp append_signature_objects(doc, options, material) do
+    page_num = Keyword.get(options, :page, 1)
+
     with {:ok, catalog} <- Graph.resolve(doc, doc.root_reference),
          true <- is_map(catalog),
-         {:ok, page1_ref, page1_dict} <- find_first_page(doc, catalog),
+         {:ok, page_ref, page_dict} <- find_page(doc, catalog, page_num),
          {:ok, existing_fields, acro_ref} <- resolve_acro_form_fields(doc, catalog),
-         {:ok, existing_annots} <- resolve_page_annots(doc, page1_dict) do
+         {:ok, existing_annots} <- resolve_page_annots(doc, page_dict) do
       sig_dict = build_signature_dict(options)
       {doc, sig_ref} = Document.add_object(doc, sig_dict)
 
-      field_name = "Signature#{length(existing_fields) + 1}"
-      sig_field = build_signature_field(field_name, sig_ref, page1_ref)
+      {doc, ap_ref} = maybe_add_appearance_xobject(doc, options, material)
+      field_name = next_signature_field_name(doc, existing_fields)
+      sig_field = build_signature_field(field_name, sig_ref, page_ref, ap_ref, options)
       {doc, field_ref} = Document.add_object(doc, sig_field)
 
-      doc = update_page_annots(doc, page1_ref, existing_annots, field_ref)
+      doc = update_page_annots(doc, page_ref, existing_annots, field_ref)
       doc = update_catalog_acro_form(doc, acro_ref, existing_fields, field_ref)
 
       {:ok, doc}
@@ -343,25 +390,178 @@ defmodule PaperForge.Signature.Providers.OTP do
     end
   end
 
-  defp find_first_page(doc, catalog) do
-    case Map.get(catalog, "Pages") do
-      %Reference{} = pages_ref -> walk_first_page(doc, pages_ref)
+  defp find_page(doc, catalog, page_num) do
+    with %Reference{} = pages_ref <- Map.get(catalog, "Pages"),
+         {:ok, pages} <- collect_pages(doc, pages_ref, []) do
+      fetch_page_at(pages, page_num)
+    else
+      {:error, _} = err -> err
       _ -> {:error, :missing_pages_tree}
     end
   end
 
-  defp walk_first_page(doc, ref) do
+  defp fetch_page_at(pages, page_num) do
+    case Enum.at(pages, page_num - 1) do
+      {ref, dict} -> {:ok, ref, dict}
+      nil -> {:error, {:page_not_found, page_num}}
+    end
+  end
+
+  defp collect_pages(doc, ref, acc) do
     with {:ok, node} <- Graph.resolve(doc, ref),
          true <- is_map(node) do
-      case Map.get(node, "Kids") do
-        [%Reference{} = first_kid | _] -> walk_first_page(doc, first_kid)
-        _ -> {:ok, ref, node}
-      end
+      collect_page_kids(doc, ref, node, acc)
     else
       false -> {:error, :invalid_page_node}
       {:error, _} = err -> err
     end
   end
+
+  defp collect_page_kids(doc, _ref, %{"Kids" => kids}, acc) when is_list(kids) do
+    Enum.reduce_while(kids, {:ok, acc}, &reduce_page_kid(doc, &1, &2))
+  end
+
+  defp collect_page_kids(_doc, ref, node, acc), do: {:ok, acc ++ [{ref, node}]}
+
+  defp reduce_page_kid(doc, %Reference{} = kid_ref, {:ok, cur_acc}) do
+    case collect_pages(doc, kid_ref, cur_acc) do
+      {:ok, next_acc} -> {:cont, {:ok, next_acc}}
+      {:error, _} = err -> {:halt, err}
+    end
+  end
+
+  defp reduce_page_kid(_doc, _other, _acc), do: {:halt, {:error, :invalid_page_node}}
+
+  defp next_signature_field_name(doc, existing_fields) do
+    used =
+      existing_fields
+      |> Enum.reduce(MapSet.new(), fn field_ref, acc ->
+        case resolve_field_name(doc, field_ref) do
+          name when is_binary(name) -> MapSet.put(acc, name)
+          _ -> acc
+        end
+      end)
+
+    Stream.iterate(1, &(&1 + 1))
+    |> Enum.find_value(fn idx ->
+      candidate = "Signature#{idx}"
+      unless MapSet.member?(used, candidate), do: candidate
+    end)
+  end
+
+  defp resolve_field_name(doc, %Reference{} = ref) do
+    case Graph.resolve(doc, ref) do
+      {:ok, %{"T" => name}} -> extract_field_name_string(name)
+      _ -> nil
+    end
+  end
+
+  defp resolve_field_name(_doc, %{"T" => name}), do: extract_field_name_string(name)
+  defp resolve_field_name(_doc, _), do: nil
+
+  defp extract_field_name_string(name) when is_binary(name), do: name
+  defp extract_field_name_string(_), do: nil
+
+  defp maybe_add_appearance_xobject(doc, options, material) do
+    if Keyword.get(options, :visible, false) do
+      rect = Keyword.get(options, :rect, [36, 36, 236, 96])
+      stream = build_appearance_stream(rect, options, material)
+      {doc, ap_ref} = Document.add_object(doc, stream)
+      {doc, ap_ref}
+    else
+      {doc, nil}
+    end
+  end
+
+  defp build_appearance_stream([x0, y0, x1, y1], options, material) do
+    width = x1 - x0
+    height = y1 - y0
+    content = build_appearance_content(width, height, options, material)
+
+    dict = %{
+      "Type" => {:name, "XObject"},
+      "Subtype" => {:name, "Form"},
+      "FormType" => 1,
+      "BBox" => [0, 0, width, height],
+      "Resources" => %{
+        "Font" => %{
+          "F1" => %{
+            "Type" => {:name, "Font"},
+            "Subtype" => {:name, "Type1"},
+            "BaseFont" => {:name, "Helvetica"}
+          }
+        }
+      }
+    }
+
+    PDFStream.new(content, dictionary: dict)
+  end
+
+  defp build_appearance_content(width, height, options, material) do
+    lines = build_appearance_lines(options, material)
+    start_y = max(height - 14, 8)
+    line_ops = format_appearance_lines(lines, start_y)
+
+    IO.iodata_to_binary([
+      "q\n",
+      "0.96 0.97 0.99 rg\n",
+      "0 0 #{format_num(width)} #{format_num(height)} re f\n",
+      "0.25 0.35 0.55 RG\n",
+      "0.75 w\n",
+      "0.5 0.5 #{format_num(max(width - 1, 1))} #{format_num(max(height - 1, 1))} re S\n",
+      "0.1 0.15 0.25 rg\n",
+      line_ops,
+      "Q\n"
+    ])
+  end
+
+  defp build_appearance_lines(options, material) do
+    case Keyword.get(options, :appearance_text) do
+      text when is_binary(text) and text != "" ->
+        String.split(text, "\n", trim: true)
+
+      _ ->
+        signer = material.subject_cn || "Signer"
+
+        timestamp =
+          Keyword.get(options, :m) || Keyword.get(options, :signing_time) || utc_timestamp()
+
+        ["Digitally signed by #{signer}"]
+        |> maybe_append_line("Reason", Keyword.get(options, :reason))
+        |> maybe_append_line("Location", Keyword.get(options, :location))
+        |> Kernel.++(["Date: #{timestamp}"])
+    end
+  end
+
+  defp maybe_append_line(lines, _label, nil), do: lines
+  defp maybe_append_line(lines, _label, ""), do: lines
+  defp maybe_append_line(lines, label, val) when is_binary(val), do: lines ++ ["#{label}: #{val}"]
+  defp maybe_append_line(lines, _label, _val), do: lines
+
+  defp utc_timestamp do
+    DateTime.utc_now() |> Calendar.strftime("%Y-%m-%d %H:%M:%S UTC")
+  end
+
+  defp format_appearance_lines(lines, start_y) do
+    lines
+    |> Enum.with_index()
+    |> Enum.map(fn {line, idx} ->
+      size = if idx == 0, do: 9, else: 7.5
+      y = start_y - idx * 11
+      escaped = escape_pdf_string(line)
+      "BT /F1 #{format_num(size)} Tf 8 #{format_num(y)} Td (#{escaped}) Tj ET\n"
+    end)
+  end
+
+  defp escape_pdf_string(text) do
+    text
+    |> String.replace("\\", "\\\\")
+    |> String.replace("(", "\\(")
+    |> String.replace(")", "\\)")
+  end
+
+  defp format_num(n) when is_integer(n), do: Integer.to_string(n)
+  defp format_num(n) when is_float(n), do: :erlang.float_to_binary(n, decimals: 2)
 
   defp resolve_acro_form_fields(doc, catalog) do
     case Map.get(catalog, "AcroForm") do
@@ -423,13 +623,29 @@ defmodule PaperForge.Signature.Providers.OTP do
     |> maybe_put("M", Keyword.get(options, :m) || Keyword.get(options, :signing_time))
   end
 
-  defp build_signature_field(name, sig_ref, page_ref) do
+  defp build_signature_field(name, sig_ref, page_ref, nil, _options) do
     %{
       "Type" => {:name, "Annot"},
       "Subtype" => {:name, "Widget"},
       "FT" => {:name, "Sig"},
       "T" => name,
       "Rect" => [0, 0, 0, 0],
+      "V" => sig_ref,
+      "P" => page_ref
+    }
+  end
+
+  defp build_signature_field(name, sig_ref, page_ref, ap_ref, options) do
+    rect = Keyword.get(options, :rect, [36, 36, 236, 96])
+
+    %{
+      "Type" => {:name, "Annot"},
+      "Subtype" => {:name, "Widget"},
+      "FT" => {:name, "Sig"},
+      "T" => name,
+      "Rect" => rect,
+      "F" => 4,
+      "AP" => %{"N" => ap_ref},
       "V" => sig_ref,
       "P" => page_ref
     }
@@ -485,7 +701,7 @@ defmodule PaperForge.Signature.Providers.OTP do
           size
         )
 
-      finalize_signature(draft_pdf, byte_size(pdf), material, alg_spec)
+      finalize_signature(draft_pdf, byte_size(pdf), material, alg_spec, options)
     end
   end
 
@@ -718,7 +934,9 @@ defmodule PaperForge.Signature.Providers.OTP do
 
     sig_dict = build_encrypted_sig_dict(options, aes_key)
     field_name = "Signature#{length(raw_info.existing_fields) + 1}"
-    sig_field = build_encrypted_sig_field(field_name, sig_ref, raw_info.page1_ref, aes_key)
+
+    sig_field =
+      build_encrypted_sig_field(field_name, sig_ref, raw_info.page1_ref, aes_key, options)
 
     updated_page1 = %Object{
       id: raw_info.page1_ref.object_id,
@@ -791,26 +1009,29 @@ defmodule PaperForge.Signature.Providers.OTP do
   end
 
   defp build_encrypted_sig_dict(options, aes_key) do
+    det? = Keyword.get(options, :deterministic_iv, false)
+
     build_encrypted_sig_dict(options, nil)
-    |> maybe_put_encrypted("Reason", Keyword.get(options, :reason), aes_key)
-    |> maybe_put_encrypted("Location", Keyword.get(options, :location), aes_key)
-    |> maybe_put_encrypted("ContactInfo", Keyword.get(options, :contact_info), aes_key)
+    |> maybe_put_encrypted("Reason", Keyword.get(options, :reason), aes_key, det?)
+    |> maybe_put_encrypted("Location", Keyword.get(options, :location), aes_key, det?)
+    |> maybe_put_encrypted("ContactInfo", Keyword.get(options, :contact_info), aes_key, det?)
     |> maybe_put_encrypted(
       "M",
       Keyword.get(options, :m) || Keyword.get(options, :signing_time),
-      aes_key
+      aes_key,
+      det?
     )
   end
 
-  defp maybe_put_encrypted(map, _key, nil, _aes_key), do: map
+  defp maybe_put_encrypted(map, _key, nil, _aes_key, _det?), do: map
 
-  defp maybe_put_encrypted(map, key, val, aes_key) when is_binary(val) do
-    Map.put(map, key, encrypt_aes256_string(val, aes_key))
+  defp maybe_put_encrypted(map, key, val, aes_key, det?) when is_binary(val) do
+    Map.put(map, key, encrypt_aes256_string(val, aes_key, det?))
   end
 
-  defp maybe_put_encrypted(map, _key, _val, _aes_key), do: map
+  defp maybe_put_encrypted(map, _key, _val, _aes_key, _det?), do: map
 
-  defp build_encrypted_sig_field(_name, sig_ref, page_ref, nil) do
+  defp build_encrypted_sig_field(_name, sig_ref, page_ref, nil, _options) do
     %{
       "Type" => {:name, "Annot"},
       "Subtype" => {:name, "Widget"},
@@ -821,13 +1042,21 @@ defmodule PaperForge.Signature.Providers.OTP do
     }
   end
 
-  defp build_encrypted_sig_field(name, sig_ref, page_ref, aes_key) do
-    build_encrypted_sig_field(name, sig_ref, page_ref, nil)
-    |> Map.put("T", encrypt_aes256_string(name, aes_key))
+  defp build_encrypted_sig_field(name, sig_ref, page_ref, aes_key, options) do
+    det? = Keyword.get(options, :deterministic_iv, false)
+
+    build_encrypted_sig_field(name, sig_ref, page_ref, nil, options)
+    |> Map.put("T", encrypt_aes256_string(name, aes_key, det?))
   end
 
-  defp encrypt_aes256_string(value, aes_key) do
-    iv = :crypto.hash(:sha256, "paperforge-sig-iv:" <> value) |> binary_part(0, 16)
+  defp encrypt_aes256_string(value, aes_key, deterministic_iv?) do
+    iv =
+      if deterministic_iv? do
+        :crypto.hash(:sha256, "paperforge-sig-iv:" <> value) |> binary_part(0, 16)
+      else
+        :crypto.strong_rand_bytes(16)
+      end
+
     pad_len = 16 - rem(byte_size(value), 16)
     padded = value <> :binary.copy(<<pad_len>>, pad_len)
     encrypted = :crypto.crypto_one_time(:aes_256_cbc, aes_key, iv, padded, true)
@@ -951,24 +1180,21 @@ defmodule PaperForge.Signature.Providers.OTP do
 
   # --- ByteRange & CMS Finalization ---
 
-  defp finalize_signature(draft_pdf, base_size, material, alg_spec) do
+  defp finalize_signature(draft_pdf, base_size, material, alg_spec, options) do
     suffix_scope = {base_size, byte_size(draft_pdf) - base_size}
     contents_placeholder = "<" <> String.duplicate("00", @contents_byte_size) <> ">"
 
     with {contents_lt, contents_len} <-
            :binary.match(draft_pdf, contents_placeholder, scope: suffix_scope),
          {br_offset, br_len} <-
-           :binary.match(draft_pdf, @byte_range_placeholder, scope: suffix_scope) do
-      l1 = contents_lt
-      o2 = contents_lt + contents_len
-      l2 = byte_size(draft_pdf) - o2
-
-      actual_br = format_byte_range(l1, o2, l2, br_len)
-      patched_pdf = splice_binary(draft_pdf, br_offset, br_len, actual_br)
-
-      signed_bytes = binary_part(patched_pdf, 0, l1) <> binary_part(patched_pdf, o2, l2)
-      cms_der = build_cms_signed_data(signed_bytes, material, alg_spec)
-
+           :binary.match(draft_pdf, @byte_range_placeholder, scope: suffix_scope),
+         l1 = contents_lt,
+         o2 = contents_lt + contents_len,
+         l2 = byte_size(draft_pdf) - o2,
+         actual_br = format_byte_range(l1, o2, l2, br_len),
+         patched_pdf = splice_binary(draft_pdf, br_offset, br_len, actual_br),
+         signed_bytes = binary_part(patched_pdf, 0, l1) <> binary_part(patched_pdf, o2, l2),
+         {:ok, cms_der} <- build_cms_signed_data(signed_bytes, material, alg_spec, options) do
       if byte_size(cms_der) > @contents_byte_size do
         {:error, :signature_exceeds_placeholder}
       else
@@ -978,6 +1204,17 @@ defmodule PaperForge.Signature.Providers.OTP do
       end
     else
       :nomatch -> {:error, :signature_placeholder_not_found}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp maybe_apply_auto_ltv(signed_pdf, material, options) do
+    if Keyword.get(options, :auto_ltv, false) do
+      password = Keyword.get(options, :password)
+      parse_opts = if is_binary(password), do: [password: password], else: []
+      LTV.add_dss(signed_pdf, %{certs: material.cert_ders}, parser_options: parse_opts)
+    else
+      {:ok, signed_pdf}
     end
   end
 
@@ -996,7 +1233,7 @@ defmodule PaperForge.Signature.Providers.OTP do
 
   # --- RFC 5652 CMS / PKCS#7 SignedData Encoding ---
 
-  defp build_cms_signed_data(signed_bytes, material, alg_spec) do
+  defp build_cms_signed_data(signed_bytes, material, alg_spec, options) do
     digest = :crypto.hash(alg_spec.hash, signed_bytes)
     digest_alg_id = der_alg_id(alg_spec.hash_oid, der_null())
 
@@ -1004,36 +1241,139 @@ defmodule PaperForge.Signature.Providers.OTP do
     signed_attrs_der = der_set(signed_attrs_elements)
     signature = sign_tbs(signed_attrs_der, material.private_key, alg_spec)
 
-    signed_attrs_implicit =
-      <<0xA0, binary_part(signed_attrs_der, 1, byte_size(signed_attrs_der) - 1)::binary>>
+    with {:ok, unsigned_attrs_elements} <- maybe_request_tsa_attrs(signature, alg_spec, options) do
+      signed_attrs_implicit =
+        <<0xA0, binary_part(signed_attrs_der, 1, byte_size(signed_attrs_der) - 1)::binary>>
 
-    signer_info =
-      der_sequence([
-        der_integer(1),
-        der_sequence([material.issuer_der, der_integer(material.serial)]),
-        digest_alg_id,
-        signed_attrs_implicit,
-        build_signature_alg_id(alg_spec),
-        der_octet_string(signature)
-      ])
+      signer_info_fields =
+        [
+          der_integer(1),
+          der_sequence([material.issuer_der, der_integer(material.serial)]),
+          digest_alg_id,
+          signed_attrs_implicit,
+          build_signature_alg_id(alg_spec),
+          der_octet_string(signature)
+        ] ++ unsigned_attrs_elements
 
-    encap_content_info = der_sequence([der_oid(@oid_data)])
-    certs_tag = der_tag(0xA0, IO.iodata_to_binary(material.cert_ders))
+      signer_info = der_sequence(signer_info_fields)
+      encap_content_info = der_sequence([der_oid(@oid_data)])
+      certs_tag = der_tag(0xA0, IO.iodata_to_binary(material.cert_ders))
 
-    signed_data =
-      der_sequence([
-        der_integer(1),
-        der_set([digest_alg_id]),
-        encap_content_info,
-        certs_tag,
-        der_set([signer_info])
-      ])
+      signed_data =
+        der_sequence([
+          der_integer(1),
+          der_set([digest_alg_id]),
+          encap_content_info,
+          certs_tag,
+          der_set([signer_info])
+        ])
 
-    der_sequence([
-      der_oid(@oid_signed_data),
-      der_tag(0xA0, signed_data)
-    ])
+      {:ok, der_sequence([der_oid(@oid_signed_data), der_tag(0xA0, signed_data)])}
+    end
   end
+
+  defp maybe_request_tsa_attrs(signature, alg_spec, options) do
+    tsa_fun = Keyword.get(options, :tsa_fun)
+    tsa_url = Keyword.get(options, :tsa_url)
+
+    cond do
+      is_function(tsa_fun, 1) ->
+        req = LTV.build_timestamp_request(signature, hash_alg: alg_spec.hash)
+        fetch_and_wrap_tsa_token(fn -> tsa_fun.(req) end)
+
+      is_binary(tsa_url) ->
+        req = LTV.build_timestamp_request(signature, hash_alg: alg_spec.hash)
+        fetch_and_wrap_tsa_token(fn -> post_tsa_request(tsa_url, req) end)
+
+      true ->
+        {:ok, []}
+    end
+  end
+
+  defp fetch_and_wrap_tsa_token(requester) do
+    with {:ok, resp_der} <- requester.(),
+         {:ok, token_der} <- extract_timestamp_token(resp_der) do
+      ts_attr =
+        der_sequence([
+          der_oid(@oid_signature_timestamp_token),
+          der_set([token_der])
+        ])
+
+      {:ok, [der_tag(0xA1, ts_attr)]}
+    end
+  end
+
+  defp post_tsa_request(url, req_der) do
+    :inets.start()
+    :ssl.start()
+
+    request = {to_charlist(url), [], ~c"application/timestamp-query", req_der}
+
+    case :httpc.request(:post, request, [timeout: 15_000], body_format: :binary) do
+      {:ok, {{_http_ver, 200, _reason}, _headers, body}} when is_binary(body) ->
+        {:ok, body}
+
+      {:ok, {{_http_ver, status, _reason}, _headers, _body}} ->
+        {:error, {:tsa_http_error, status}}
+
+      {:error, reason} ->
+        {:error, {:tsa_request_failed, reason}}
+    end
+  end
+
+  defp extract_timestamp_token(der) when is_binary(der) do
+    case parse_der_tlv(der) do
+      {:ok, {0x30, body}, _rest} -> extract_token_from_seq(body, der)
+      _ -> {:error, :invalid_timestamp_response}
+    end
+  end
+
+  defp extract_token_from_seq(body, full_der) do
+    with {:ok, {first_tag, first_val}, rest} <- parse_der_tlv(body) do
+      extract_token_by_tag(first_tag, first_val, rest, full_der)
+    end
+  end
+
+  defp extract_token_by_tag(0x06, @oid_signed_data, _rest, full_der), do: {:ok, full_der}
+
+  defp extract_token_by_tag(0x30, first_val, rest, _full_der) do
+    with {:ok, {0x02, status_bytes}, _} <- parse_der_tlv(first_val),
+         status when status in [0, 1] <- :binary.decode_unsigned(status_bytes, :big),
+         {:ok, {0x30, _token_body}, _} <- parse_der_tlv(rest) do
+      {:ok, rest}
+    else
+      status when is_integer(status) -> {:error, {:tsa_rejected, status}}
+      _ -> {:error, :missing_timestamp_token}
+    end
+  end
+
+  defp extract_token_by_tag(_tag, _val, _rest, _full_der),
+    do: {:error, :invalid_timestamp_response}
+
+  defp parse_der_tlv(<<tag, len, rest::binary>>) when len < 0x80 and byte_size(rest) >= len do
+    <<val::binary-size(^len), trailing::binary>> = rest
+    {:ok, {tag, val}, trailing}
+  end
+
+  defp parse_der_tlv(<<tag, first_len, rest::binary>>) when first_len > 0x80 do
+    num_bytes = first_len &&& 0x7F
+
+    if byte_size(rest) >= num_bytes do
+      <<len_bytes::binary-size(^num_bytes), after_len::binary>> = rest
+      len = :binary.decode_unsigned(len_bytes, :big)
+
+      if byte_size(after_len) >= len do
+        <<val::binary-size(^len), trailing::binary>> = after_len
+        {:ok, {tag, val}, trailing}
+      else
+        {:error, :truncated_der}
+      end
+    else
+      {:error, :truncated_der}
+    end
+  end
+
+  defp parse_der_tlv(_), do: {:error, :invalid_der}
 
   defp build_signed_attrs_elements(digest) do
     content_type_attr =

@@ -39,6 +39,21 @@ defmodule PaperForge.Compliance do
   ]
   @pdf_a_option_keys [:profile, :icc_profile, :output_condition, :title, :author, :lang]
   @pdf_ua_option_keys [:lang, :language, :title, :author]
+  @heading_tags %{
+    1 => "H1",
+    2 => "H2",
+    3 => "H3",
+    4 => "H4",
+    5 => "H5",
+    6 => "H6"
+  }
+  @figure_fallbacks %{
+    image: "Image",
+    svg: "Vector graphic",
+    chart: "Chart",
+    qr_code: "QR code",
+    barcode: "Barcode"
+  }
 
   @type issue :: %{code: atom(), message: binary(), path: binary()}
 
@@ -203,6 +218,72 @@ defmodule PaperForge.Compliance do
     add_xmp(document, profiles, options)
   end
 
+  @doc """
+  Builds a PDF/UA-1 `/StructTreeRoot` hierarchy directly from `PaperForge.Flow` layout placements.
+
+  Maps layout placements to PDF structure elements:
+  - `:heading` (levels 1..6) -> `/H1` .. `/H6`
+  - `:paragraph` / `:rich_text` / `:footnote` -> `/P`
+  - `:list` -> `/L` with child `/LI` elements
+  - `:table` -> `/Table` with `/TR` rows and `/TH` (header) / `/TD` (body) cells
+  - `:image` / `:svg` / `:chart` / `:qr_code` / `:barcode` -> `/Figure` with `/Alt` text
+  - `:visual` -> recursively tags child placements in reading order
+
+  Links each structure element to its page (`/Pg`) and prepares PDF/UA-1 catalog
+  metadata (`/MarkInfo`, `/Lang`, `/ViewerPreferences`, and XMP `pdfuaid:part`)
+  via `prepare_pdf_ua/2`.
+  """
+  @spec tag_from_layout(Document.t(), [map()], keyword()) :: Document.t()
+  def tag_from_layout(%Document{} = document, placements, options \\ [])
+      when is_list(placements) and is_list(options) do
+    pages = page_references(document)
+    page_map = pages |> Enum.with_index(1) |> Map.new(fn {ref, idx} -> {idx, ref} end)
+    default_page = List.first(pages)
+
+    {document, parent_tree_ref} = Document.add_object(document, %{"Nums" => []})
+
+    {document, struct_root_ref} =
+      Document.add_object(document, %{
+        "Type" => {:name, "StructTreeRoot"},
+        "K" => [],
+        "ParentTree" => parent_tree_ref,
+        "ParentTreeNextKey" => length(pages),
+        "RoleMap" => %{"Document" => {:name, "Document"}, "P" => {:name, "P"}}
+      })
+
+    {document, document_element_ref} =
+      Document.add_object(document, %{
+        "Type" => {:name, "StructElem"},
+        "S" => {:name, "Document"},
+        "P" => struct_root_ref,
+        "K" => []
+      })
+
+    ctx = %{page_map: page_map, default_page: default_page}
+
+    {document, child_refs} =
+      build_layout_struct_elements(document, placements, document_element_ref, ctx)
+
+    document = tag_pages_for_struct_tree(document, pages)
+
+    nums =
+      pages
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {_page_ref, index} -> [index, [document_element_ref]] end)
+
+    document =
+      document
+      |> Document.update_object(parent_tree_ref, &Map.put(&1, "Nums", nums))
+      |> Document.update_object(document_element_ref, &Map.put(&1, "K", child_refs))
+      |> Document.update_object(struct_root_ref, &Map.put(&1, "K", [document_element_ref]))
+      |> Document.update_object(
+        document.root_reference,
+        &Map.put(&1, "StructTreeRoot", struct_root_ref)
+      )
+
+    prepare_pdf_ua(document, layout_pdf_ua_options(document, options))
+  end
+
   @doc "Returns a machine-readable conformance report."
   @spec validate(Document.t(), keyword()) :: {:ok, map()} | {:error, [issue()]}
   def validate(%Document{} = document, options) when is_list(options) do
@@ -220,6 +301,7 @@ defmodule PaperForge.Compliance do
     mark_info = resolve_map(catalog, document, "MarkInfo")
 
     report = %{
+      valid?: issues == [],
       profiles: profiles,
       pages: page_references(document) |> length(),
       tagged: mark_info["Marked"] == true,
@@ -335,6 +417,291 @@ defmodule PaperForge.Compliance do
         current
     end)
   end
+
+  defp tag_pages_for_struct_tree(document, pages) do
+    pages
+    |> Enum.with_index()
+    |> Enum.reduce(document, fn {page_ref, index}, current ->
+      current
+      |> tag_page_contents(page_ref)
+      |> Document.update_object(page_ref, &Map.put(&1, "StructParents", index))
+    end)
+  end
+
+  defp layout_pdf_ua_options(document, options) do
+    catalog = Document.fetch_object!(document, document.root_reference).value
+    base = Keyword.take(options, @pdf_ua_option_keys)
+
+    base =
+      if Keyword.has_key?(base, :lang) or Keyword.has_key?(base, :language) or
+           non_empty_pdf_string?(catalog["Lang"]) do
+        base
+      else
+        Keyword.put(base, :lang, "en-US")
+      end
+
+    if Keyword.has_key?(base, :title) or non_empty_pdf_string?(metadata_title(document)) do
+      base
+    else
+      Keyword.put(base, :title, "Untitled")
+    end
+  end
+
+  defp build_layout_struct_elements(document, placements, parent_ref, ctx) do
+    grouped = group_list_placements(placements)
+
+    {document, rev_refs} =
+      Enum.reduce(grouped, {document, []}, fn item, {current, acc} ->
+        {next_doc, refs} = tag_placement(current, item, parent_ref, ctx)
+        {next_doc, Enum.reverse(refs, acc)}
+      end)
+
+    {document, Enum.reverse(rev_refs)}
+  end
+
+  defp group_list_placements(placements) do
+    placements
+    |> Enum.chunk_by(&placement_list_id/1)
+    |> Enum.flat_map(fn chunk ->
+      case placement_list_id(hd(chunk)) do
+        nil -> chunk
+        _list_id -> [%{type: :list_group, items: chunk}]
+      end
+    end)
+  end
+
+  defp placement_list_id(%{type: :paragraph, block: %{options: opts}}) when is_list(opts) do
+    Keyword.get(opts, :list_id)
+  end
+
+  defp placement_list_id(_placement), do: nil
+
+  defp tag_placement(document, %{type: :heading} = placement, parent_ref, ctx) do
+    level = placement |> block_option(:level, 1) |> clamp_heading_level()
+    tag = Map.fetch!(@heading_tags, level)
+    text = extract_placement_text(placement)
+    attrs = maybe_put_actual_text(%{}, text)
+    add_struct_elem(document, tag, parent_ref, placement_page_ref(placement, ctx), attrs)
+  end
+
+  defp tag_placement(document, %{type: type} = placement, parent_ref, ctx)
+       when type in [:paragraph, :rich_text, :footnote] do
+    text = extract_placement_text(placement)
+    attrs = maybe_put_actual_text(%{}, text)
+    add_struct_elem(document, "P", parent_ref, placement_page_ref(placement, ctx), attrs)
+  end
+
+  defp tag_placement(document, %{type: :list_group, items: items}, parent_ref, ctx) do
+    first_page_ref = items |> List.first() |> placement_page_ref(ctx)
+    {document, [list_ref]} = add_struct_elem(document, "L", parent_ref, first_page_ref, %{})
+
+    {document, rev_li_refs} =
+      Enum.reduce(items, {document, []}, fn item, {current, acc} ->
+        attrs = maybe_put_actual_text(%{}, extract_placement_text(item))
+
+        {next_doc, [li_ref]} =
+          add_struct_elem(current, "LI", list_ref, placement_page_ref(item, ctx), attrs)
+
+        {next_doc, [li_ref | acc]}
+      end)
+
+    document =
+      Document.update_object(document, list_ref, &Map.put(&1, "K", Enum.reverse(rev_li_refs)))
+
+    {document, [list_ref]}
+  end
+
+  defp tag_placement(document, %{type: :list} = placement, parent_ref, ctx) do
+    page_ref = placement_page_ref(placement, ctx)
+    items = extract_list_items(placement)
+    {document, [list_ref]} = add_struct_elem(document, "L", parent_ref, page_ref, %{})
+
+    {document, rev_li_refs} =
+      Enum.reduce(items, {document, []}, fn item_text, {current, acc} ->
+        attrs = maybe_put_actual_text(%{}, item_text)
+        {next_doc, [li_ref]} = add_struct_elem(current, "LI", list_ref, page_ref, attrs)
+        {next_doc, [li_ref | acc]}
+      end)
+
+    document =
+      Document.update_object(document, list_ref, &Map.put(&1, "K", Enum.reverse(rev_li_refs)))
+
+    {document, [list_ref]}
+  end
+
+  defp tag_placement(document, %{type: :table} = placement, parent_ref, ctx) do
+    page_ref = placement_page_ref(placement, ctx)
+    rows = extract_table_rows(placement)
+    {document, [table_ref]} = add_struct_elem(document, "Table", parent_ref, page_ref, %{})
+
+    {document, rev_tr_refs} =
+      Enum.reduce(rows, {document, []}, fn row, {current, acc} ->
+        {next_doc, tr_ref} = tag_table_row(current, row, table_ref, page_ref)
+        {next_doc, [tr_ref | acc]}
+      end)
+
+    document =
+      Document.update_object(document, table_ref, &Map.put(&1, "K", Enum.reverse(rev_tr_refs)))
+
+    {document, [table_ref]}
+  end
+
+  defp tag_placement(document, %{type: type} = placement, parent_ref, ctx)
+       when type in [:image, :svg, :chart, :qr_code, :barcode] do
+    alt = resolve_figure_alt(placement, type)
+    attrs = %{"Alt" => StringEncoding.auto(alt)}
+    add_struct_elem(document, "Figure", parent_ref, placement_page_ref(placement, ctx), attrs)
+  end
+
+  defp tag_placement(document, %{type: :visual} = placement, parent_ref, ctx) do
+    child_placements = extract_visual_child_placements(placement)
+
+    if child_placements == [] and get_in(placement, [:plan, :kind]) == :framed_image do
+      alt = resolve_figure_alt(placement, :image)
+      attrs = %{"Alt" => StringEncoding.auto(alt)}
+      add_struct_elem(document, "Figure", parent_ref, placement_page_ref(placement, ctx), attrs)
+    else
+      build_layout_struct_elements(document, child_placements, parent_ref, ctx)
+    end
+  end
+
+  defp tag_placement(document, _placement, _parent_ref, _ctx), do: {document, []}
+
+  defp tag_table_row(document, row, table_ref, page_ref) do
+    cell_tag = if Map.get(row, :header?, false), do: "TH", else: "TD"
+    cells = Map.get(row, :cells, [])
+    {document, [tr_ref]} = add_struct_elem(document, "TR", table_ref, page_ref, %{})
+
+    {document, rev_cell_refs} =
+      Enum.reduce(cells, {document, []}, fn cell, {current, acc} ->
+        attrs = maybe_put_actual_text(%{}, extract_table_cell_text(cell))
+        {next_doc, [cell_ref]} = add_struct_elem(current, cell_tag, tr_ref, page_ref, attrs)
+        {next_doc, [cell_ref | acc]}
+      end)
+
+    document =
+      Document.update_object(document, tr_ref, &Map.put(&1, "K", Enum.reverse(rev_cell_refs)))
+
+    {document, tr_ref}
+  end
+
+  defp add_struct_elem(document, role, parent_ref, page_ref, extra_attrs) do
+    dict =
+      %{
+        "Type" => {:name, "StructElem"},
+        "S" => {:name, role},
+        "P" => parent_ref
+      }
+      |> maybe_put_page_ref(page_ref)
+      |> Map.merge(extra_attrs)
+
+    {document, ref} = Document.add_object(document, dict)
+    {document, [ref]}
+  end
+
+  defp maybe_put_page_ref(dict, nil), do: dict
+  defp maybe_put_page_ref(dict, %Reference{} = page_ref), do: Map.put(dict, "Pg", page_ref)
+
+  defp maybe_put_actual_text(attrs, text) when is_binary(text) do
+    trimmed = String.trim(text)
+    if trimmed == "", do: attrs, else: Map.put(attrs, "ActualText", StringEncoding.auto(trimmed))
+  end
+
+  defp maybe_put_actual_text(attrs, _text), do: attrs
+
+  defp placement_page_ref(%{page_number: page_number}, %{
+         page_map: page_map,
+         default_page: fallback
+       })
+       when is_integer(page_number) do
+    Map.get(page_map, page_number, fallback)
+  end
+
+  defp placement_page_ref(_placement, %{default_page: fallback}), do: fallback
+
+  defp clamp_heading_level(level) when is_integer(level) and level < 1, do: 1
+  defp clamp_heading_level(level) when is_integer(level) and level > 6, do: 6
+  defp clamp_heading_level(level) when is_integer(level), do: level
+  defp clamp_heading_level(_level), do: 1
+
+  defp block_option(%{block: %{options: opts}}, key, default) when is_list(opts) do
+    Keyword.get(opts, key, default)
+  end
+
+  defp block_option(_placement, _key, default), do: default
+
+  defp resolve_figure_alt(placement, type) do
+    candidates = [
+      block_option(placement, :alt, nil),
+      block_option(placement, :title, nil),
+      block_option(placement, :caption, nil),
+      Map.get(@figure_fallbacks, type, "Figure")
+    ]
+
+    Enum.find(candidates, "Figure", &(is_binary(&1) and String.trim(&1) != ""))
+  end
+
+  defp extract_visual_child_placements(%{plan: %{items: items}} = placement)
+       when is_list(items) do
+    page_number = Map.get(placement, :page_number)
+
+    items
+    |> Enum.flat_map(&Map.get(&1, :placements, []))
+    |> Enum.map(fn child ->
+      if is_nil(page_number), do: child, else: Map.put(child, :page_number, page_number)
+    end)
+  end
+
+  defp extract_visual_child_placements(_placement), do: []
+
+  defp extract_placement_text(%{block: %{type: :rich_text, content: runs}}) when is_list(runs) do
+    Enum.map_join(runs, "", &rich_run_text/1)
+  end
+
+  defp extract_placement_text(%{lines: lines}) when is_list(lines) do
+    lines
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join(" ")
+  end
+
+  defp extract_placement_text(%{block: %{content: text}}) when is_binary(text), do: text
+  defp extract_placement_text(_placement), do: ""
+
+  defp rich_run_text(%{text: text}) when is_binary(text), do: text
+  defp rich_run_text({text, _opts}) when is_binary(text), do: text
+  defp rich_run_text(text) when is_binary(text), do: text
+  defp rich_run_text(_run), do: ""
+
+  defp extract_list_items(%{items: items}) when is_list(items), do: Enum.map(items, &to_string/1)
+
+  defp extract_list_items(%{block: %{content: items}}) when is_list(items),
+    do: Enum.map(items, &to_string/1)
+
+  defp extract_list_items(_placement), do: []
+
+  defp extract_table_rows(%{rows: rows}) when is_list(rows), do: rows
+
+  defp extract_table_rows(%{block: %{content: %{columns: cols, rows: rows}}}) do
+    header = %{header?: true, cells: Enum.map(cols, &%{content: &1})}
+    body = Enum.map(rows, fn row -> %{header?: false, cells: Enum.map(row, &%{content: &1})} end)
+    [header | body]
+  end
+
+  defp extract_table_rows(_placement), do: []
+
+  defp extract_table_cell_text(%{lines: lines}) when is_list(lines) do
+    lines
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join(" ")
+  end
+
+  defp extract_table_cell_text(%{content: content}) when is_binary(content), do: content
+
+  defp extract_table_cell_text(%{content: content}) when not is_nil(content),
+    do: to_string(content)
+
+  defp extract_table_cell_text(cell) when is_binary(cell), do: cell
+  defp extract_table_cell_text(_cell), do: ""
 
   defp add_output_intent(document, options) do
     icc_option = Keyword.get(options, :icc_profile)

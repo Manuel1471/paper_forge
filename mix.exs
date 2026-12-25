@@ -130,6 +130,7 @@ defmodule PaperForge.MixProject do
         ],
         "Themes & Authoring": [
           PaperForge.Theme,
+          PaperForge.Templates,
           PaperForge.Declarative,
           PaperForge.Declarative.Compiled,
           PaperForge.Declarative.Migration,
@@ -143,6 +144,7 @@ defmodule PaperForge.MixProject do
           PaperForge.Math,
           PaperForge.Scientific,
           PaperForge.QRCode,
+          PaperForge.QRCode.Native,
           PaperForge.Barcode
         ],
         "PDF Analysis & Editing": [
@@ -158,9 +160,12 @@ defmodule PaperForge.MixProject do
         "Security & Compliance": [
           PaperForge.Signature,
           PaperForge.Signature.Provider,
+          PaperForge.Signature.Providers.OTP,
           PaperForge.Signature.Providers.SignCore,
+          PaperForge.Security.PKCS12,
           PaperForge.Security.LTV,
           PaperForge.Compliance,
+          PaperForge.Compliance.CFDI,
           PaperForge.AcroForm,
           PaperForge.Protection,
           PaperForge.Security
@@ -187,6 +192,8 @@ defmodule PaperForge.MixProject do
           PaperForge.Concurrent,
           PaperForge.Runtime.CircuitBreaker,
           PaperForge.Runtime.LiveDashboard,
+          PaperForge.Integrations.Oban,
+          PaperForge.Integrations.LiveView,
           PaperForge.Telemetry,
           PaperForge.RenderStats,
           PaperForge.Validation,

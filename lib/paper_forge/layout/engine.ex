@@ -1,6 +1,7 @@
 defmodule PaperForge.Layout.Engine do
   @moduledoc false
 
+  alias PaperForge.Compliance
   alias PaperForge.Document
   alias PaperForge.Flow
   alias PaperForge.FontRegistry
@@ -79,6 +80,13 @@ defmodule PaperForge.Layout.Engine do
       end)
 
     placements = Enum.flat_map(pages, & &1.placements)
+
+    document =
+      if Keyword.get(options, :auto_tag, false) do
+        Compliance.tag_from_layout(document, placements, options)
+      else
+        document
+      end
 
     report =
       %{
@@ -824,6 +832,7 @@ defmodule PaperForge.Layout.Engine do
           if(marker == "", do: to_string(item), else: "#{marker} #{item}"),
           Keyword.merge(block.options,
             id: "#{block.id}-item-#{index}",
+            list_id: block.id,
             first_line_indent: Keyword.get(block.options, :marker_width, 24)
           )
         )
