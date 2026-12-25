@@ -21,26 +21,41 @@ defmodule PaperForge.Layout.Block do
 
   @spec new(atom(), term(), keyword()) :: t()
   def new(type, content, options \\ []) do
+    id_res = Keyword.fetch(options, :id)
+    children_res = Keyword.fetch(options, :children)
+    {children, clean_options} = strip_structural_options(options, id_res, children_res)
+
+    id =
+      case id_res do
+        {:ok, explicit_id} -> explicit_id
+        :error -> stable_id(type, content, clean_options, children)
+      end
+
     %__MODULE__{
-      id:
-        case Keyword.fetch(options, :id) do
-          {:ok, id} -> id
-          :error -> stable_id(type, content, options)
-        end,
+      id: id,
       type: type,
       content: content,
-      options: Keyword.drop(options, [:id, :children]),
-      children: Keyword.get(options, :children, [])
+      options: clean_options,
+      children: children
     }
   end
 
-  defp stable_id(type, content, options) do
-    base = {type, content, Keyword.drop(options, [:children])}
+  defp strip_structural_options(options, :error, :error), do: {[], options}
+  defp strip_structural_options(options, {:ok, _}, :error), do: {[], Keyword.delete(options, :id)}
+
+  defp strip_structural_options(options, :error, {:ok, children}),
+    do: {children, Keyword.delete(options, :children)}
+
+  defp strip_structural_options(options, {:ok, _}, {:ok, children}),
+    do: {children, Keyword.drop(options, [:id, :children])}
+
+  defp stable_id(:heading, content, clean_options, children) do
+    base = {:heading, content, clean_options}
 
     identity =
-      case Keyword.get(options, :children, []) do
+      case children do
         [] -> base
-        children -> {base, Enum.map(children, & &1.id)}
+        _ -> {base, Enum.map(children, & &1.id)}
       end
 
     data = :erlang.term_to_binary(identity)
@@ -50,6 +65,22 @@ defmodule PaperForge.Layout.Block do
       |> Base.encode16(case: :lower)
       |> binary_part(0, 12)
 
+    "heading-#{hash}"
+  end
+
+  defp stable_id(type, content, clean_options, []) do
+    hash_identity(type, {type, content, clean_options})
+  end
+
+  defp stable_id(type, content, clean_options, children) do
+    child_ids = Enum.map(children, & &1.id)
+    hash_identity(type, {{type, content, clean_options}, child_ids})
+  end
+
+  defp hash_identity(type, identity) do
+    h1 = :erlang.phash2(identity, 0x1000000)
+    h2 = :erlang.phash2({:pf_block_id, identity}, 0x1000000)
+    hash = Base.encode16(<<h1::24, h2::24>>, case: :lower)
     "#{type}-#{hash}"
   end
 end

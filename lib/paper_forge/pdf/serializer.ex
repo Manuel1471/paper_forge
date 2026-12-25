@@ -93,6 +93,10 @@ defmodule PaperForge.Serializer do
     ]
   end
 
+  def encode(%Reference{object_id: object_id, generation: 0}) do
+    [Integer.to_string(object_id), " 0 R"]
+  end
+
   def encode(%Reference{
         object_id: object_id,
         generation: generation
@@ -167,39 +171,46 @@ defmodule PaperForge.Serializer do
     ]
   end
 
-  defp encode_array(values) do
-    encoded_values =
-      values
-      |> Enum.map(&encode/1)
-      |> Enum.intersperse(" ")
+  defp encode_array([]), do: "[]"
 
-    [
-      "[",
-      encoded_values,
-      "]"
-    ]
+  defp encode_array([first | rest]) do
+    ["[", encode(first), encode_array_rest(rest), "]"]
+  end
+
+  defp encode_array_rest([]), do: []
+
+  defp encode_array_rest([value | rest]) do
+    [" ", encode(value) | encode_array_rest(rest)]
+  end
+
+  defp encode_dictionary(dictionary) when map_size(dictionary) == 0 do
+    "<<\n\n>>"
+  end
+
+  defp encode_dictionary(dictionary) when map_size(dictionary) == 1 do
+    [{key, value}] = :maps.to_list(dictionary)
+    ["<<\n/", escape_name(normalize_dictionary_key(key)), " ", encode(value), "\n>>"]
   end
 
   defp encode_dictionary(dictionary) do
-    entries =
-      dictionary
-      |> Enum.map(fn {key, value} -> {normalize_dictionary_key(key), value} end)
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.map(fn {normalized_key, value} ->
-        [
-          "/",
-          escape_name(normalized_key),
-          " ",
-          encode(value)
-        ]
-      end)
-      |> Enum.intersperse("\n")
+    sorted =
+      :lists.keysort(1, normalize_dictionary_entries(:maps.to_list(dictionary)))
 
-    [
-      "<<\n",
-      entries,
-      "\n>>"
-    ]
+    ["<<\n", encode_dictionary_entries(sorted), "\n>>"]
+  end
+
+  defp normalize_dictionary_entries([]), do: []
+
+  defp normalize_dictionary_entries([{key, value} | rest]) do
+    [{normalize_dictionary_key(key), value} | normalize_dictionary_entries(rest)]
+  end
+
+  defp encode_dictionary_entries([{key, value}]) do
+    ["/", escape_name(key), " ", encode(value)]
+  end
+
+  defp encode_dictionary_entries([{key, value} | rest]) do
+    ["/", escape_name(key), " ", encode(value), "\n" | encode_dictionary_entries(rest)]
   end
 
   defp encode_stream(%Stream{} = stream) do
@@ -388,13 +399,12 @@ defmodule PaperForge.Serializer do
 
   defp regular_name?(<<>>), do: true
 
-  defp regular_name?(<<byte, rest::binary>>) do
-    if regular_name_byte?(byte) do
-      regular_name?(rest)
-    else
-      false
-    end
-  end
+  defp regular_name?(<<byte, rest::binary>>)
+       when byte >= 33 and byte <= 126 and
+              byte not in [?#, ?%, ?(, ?), ?/, ?<, ?>, ?[, ?], ?{, ?}],
+       do: regular_name?(rest)
+
+  defp regular_name?(_), do: false
 
   defp hex_digit(nibble) when nibble < 10, do: ?0 + nibble
   defp hex_digit(nibble), do: ?A + nibble - 10

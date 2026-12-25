@@ -51,16 +51,21 @@ defmodule PaperForge.PDF.TextExtractor do
       raise ArgumentError, "invalid layout option: #{inspect(layout?)}"
     end
 
-    extracted =
-      Enum.map(selected, fn {page, number} ->
-        {text, spans} = extract_page(document, page)
+    {rev_extracted, _font_cache} =
+      Enum.reduce(selected, {[], %{}}, fn {page, number}, {acc, font_cache} ->
+        {text, spans, next_cache} = extract_page(document, page, font_cache, layout?)
 
-        if layout? do
-          %{page: number, text: text, spans: sort_spans(spans)}
-        else
-          %{page: number, text: text}
-        end
+        entry =
+          if layout? do
+            %{page: number, text: text, spans: sort_spans(spans)}
+          else
+            %{page: number, text: text}
+          end
+
+        {[entry | acc], next_cache}
       end)
+
+    extracted = Enum.reverse(rev_extracted)
 
     case Keyword.get(options, :format, :pages) do
       :pages -> extracted
@@ -78,19 +83,25 @@ defmodule PaperForge.PDF.TextExtractor do
     pages = Graph.pages!(document)
     selected = select_pages(pages, Keyword.get(options, :pages, :all))
 
-    Enum.flat_map(selected, fn {page, number} ->
-      {_text, spans} = extract_page(document, page)
+    {rev_tables, _font_cache} =
+      Enum.reduce(selected, {[], %{}}, fn {page, number}, {acc, font_cache} ->
+        {_text, spans, next_cache} = extract_page(document, page, font_cache, true)
 
-      spans
-      |> Enum.reject(&(String.trim(&1.text) == ""))
-      |> sort_spans()
-      |> cluster_rows(row_tolerance)
-      |> Enum.map(&split_row_columns(&1, column_gap))
-      |> detect_table_regions(min_rows, min_columns)
-      |> Enum.map(fn region ->
-        %{page: number, rows: align_table_region(region, column_gap)}
+        page_tables =
+          spans
+          |> Enum.reject(&(String.trim(&1.text) == ""))
+          |> sort_spans()
+          |> cluster_rows(row_tolerance)
+          |> Enum.map(&split_row_columns(&1, column_gap))
+          |> detect_table_regions(min_rows, min_columns)
+          |> Enum.map(fn region ->
+            %{page: number, rows: align_table_region(region, column_gap)}
+          end)
+
+        {Enum.reverse(page_tables, acc), next_cache}
       end)
-    end)
+
+    Enum.reverse(rev_tables)
   end
 
   defp validate_non_neg_number!(options, key, default) do
@@ -265,12 +276,13 @@ defmodule PaperForge.PDF.TextExtractor do
     raise ArgumentError, "invalid page selection: #{inspect(selection)}"
   end
 
-  defp extract_page(document, page) do
+  defp extract_page(document, page, font_cache, collect_spans?) do
     content = page_content(document, page.dictionary["Contents"])
-    fonts = page_fonts(document, page.dictionary["Resources"])
-    xobjects = page_xobjects(document, page.dictionary["Resources"])
-    tokens = tokenize(content, [])
-    evaluate_tokens(tokens, fonts, document, xobjects)
+    resources = Graph.resolve!(document, page.dictionary["Resources"])
+    {fonts, font_cache} = page_fonts(document, resources, font_cache)
+    xobjects = page_xobjects_from_resources(document, resources)
+    {text, spans} = evaluate_content(content, fonts, document, xobjects, collect_spans?)
+    {text, spans, font_cache}
   end
 
   defp page_content(_document, nil), do: ""
@@ -305,25 +317,50 @@ defmodule PaperForge.PDF.TextExtractor do
     end
   end
 
-  defp page_fonts(document, resources_ref) do
-    resources = Graph.resolve!(document, resources_ref)
+  defp page_fonts(document, resources, font_cache) do
     fonts = if is_map(resources), do: Graph.resolve!(document, resources["Font"]), else: nil
-    build_font_map(document, fonts)
+    build_font_map(document, fonts, font_cache)
   end
 
   defp page_xobjects(document, resources_ref) do
     resources = Graph.resolve!(document, resources_ref)
+    page_xobjects_from_resources(document, resources)
+  end
+
+  defp page_xobjects_from_resources(document, resources) do
     xobjects = if is_map(resources), do: Graph.resolve!(document, resources["XObject"]), else: nil
     if is_map(xobjects), do: xobjects, else: %{}
   end
 
-  defp build_font_map(document, fonts) when is_map(fonts) do
-    Map.new(fonts, fn {name, ref} ->
-      {name, build_font_entry(document, Graph.resolve!(document, ref))}
+  defp build_font_map(document, fonts, font_cache) when is_map(fonts) do
+    Enum.reduce(fonts, {%{}, font_cache}, fn {name, ref}, {acc, cache} ->
+      {entry, next_cache} = resolve_font_entry(document, ref, cache)
+      {Map.put(acc, name, entry), next_cache}
     end)
   end
 
-  defp build_font_map(_document, _), do: %{}
+  defp build_font_map(_document, _, font_cache), do: {%{}, font_cache}
+
+  defp resolve_font_entry(
+         document,
+         %PaperForge.Reference{object_id: id, generation: gen} = ref,
+         cache
+       ) do
+    key = {id, gen}
+
+    case Map.fetch(cache, key) do
+      {:ok, entry} ->
+        {entry, cache}
+
+      :error ->
+        entry = build_font_entry(document, Graph.resolve!(document, ref))
+        {entry, Map.put(cache, key, entry)}
+    end
+  end
+
+  defp resolve_font_entry(document, ref, cache) do
+    {build_font_entry(document, Graph.resolve!(document, ref)), cache}
+  end
 
   defp build_font_entry(document, font_dict) when is_map(font_dict) do
     cmap =
@@ -378,7 +415,7 @@ defmodule PaperForge.PDF.TextExtractor do
     do: tokenize_cmap(rest, [:dict_close | acc])
 
   defp tokenize_cmap(<<"<", rest::binary>>, acc) do
-    {hex, tail} = take_hex(rest, [])
+    {hex, tail} = take_hex(rest)
     tokenize_cmap(tail, [{:hex, hex} | acc])
   end
 
@@ -389,17 +426,17 @@ defmodule PaperForge.PDF.TextExtractor do
     do: tokenize_cmap(rest, [:array_close | acc])
 
   defp tokenize_cmap(<<"(", rest::binary>>, acc) do
-    {_text, tail} = take_literal(rest, 1, [])
+    {_text, tail} = take_literal(rest)
     tokenize_cmap(tail, acc)
   end
 
   defp tokenize_cmap(<<"/", rest::binary>>, acc) do
-    {_name, tail} = take_word(rest, [])
+    {_name, tail} = take_word(rest)
     tokenize_cmap(tail, acc)
   end
 
   defp tokenize_cmap(source, acc) do
-    {word, tail} = take_word(source, [])
+    {word, tail} = take_word(source)
     token = if word == "", do: [], else: [{:word, word}]
     tokenize_cmap(tail, token ++ acc)
   end
@@ -522,40 +559,63 @@ defmodule PaperForge.PDF.TextExtractor do
 
   defp decode_utf16be_bytes(_bytes), do: ""
 
-  # --- Content Stream Tokenizer ---
+  # --- Streaming Content Stream Evaluator ---
 
-  defp tokenize(<<>>, acc), do: Enum.reverse(acc)
-  defp tokenize(<<c, rest::binary>>, acc) when c in @white, do: tokenize(rest, acc)
-  defp tokenize(<<"%", rest::binary>>, acc), do: tokenize(skip_line(rest), acc)
-  defp tokenize(<<"<<", rest::binary>>, acc), do: tokenize(rest, [:dict_open | acc])
-  defp tokenize(<<">>", rest::binary>>, acc), do: tokenize(rest, [:dict_close | acc])
+  defp eval_stream(<<>>, state), do: state
+  defp eval_stream(<<c, rest::binary>>, state) when c in @white, do: eval_stream(rest, state)
+  defp eval_stream(<<"%", rest::binary>>, state), do: eval_stream(skip_line(rest), state)
 
-  defp tokenize(<<"(", rest::binary>>, acc) do
-    {text, tail} = take_literal(rest, 1, [])
-    tokenize(tail, [{:string, text} | acc])
+  defp eval_stream(<<"<<", rest::binary>>, state),
+    do: eval_stream(rest, %{state | operands: [:dict_open | state.operands]})
+
+  defp eval_stream(<<">>", rest::binary>>, state),
+    do: eval_stream(rest, %{state | operands: [:dict_close | state.operands]})
+
+  defp eval_stream(<<"(", rest::binary>>, state) do
+    {text, tail} = take_literal(rest)
+    eval_stream(tail, %{state | operands: [{:string, text} | state.operands]})
   end
 
-  defp tokenize(<<"<", rest::binary>>, acc) do
-    {hex, tail} = take_hex(rest, [])
-    tokenize(tail, [{:hex_string, decode_hex_bytes(hex)} | acc])
+  defp eval_stream(<<"<", rest::binary>>, state) do
+    {hex, tail} = take_hex(rest)
+
+    eval_stream(tail, %{state | operands: [{:hex_string, decode_hex_bytes(hex)} | state.operands]})
   end
 
-  defp tokenize(<<"[", rest::binary>>, acc) do
+  defp eval_stream(<<"[", rest::binary>>, state) do
     {elements, tail} = take_array(rest, [])
-    tokenize(tail, [{:array, elements} | acc])
+    eval_stream(tail, %{state | operands: [{:array, elements} | state.operands]})
   end
 
-  defp tokenize(<<"]", rest::binary>>, acc), do: tokenize(rest, acc)
+  defp eval_stream(<<"]", rest::binary>>, state), do: eval_stream(rest, state)
 
-  defp tokenize(<<"/", rest::binary>>, acc) do
-    {name, tail} = take_word(rest, [])
-    tokenize(tail, [{:name, unescape_name(name)} | acc])
+  defp eval_stream(<<"/", rest::binary>>, state) do
+    {name, tail} = take_word(rest)
+    eval_stream(tail, %{state | operands: [{:name, unescape_name(name)} | state.operands]})
   end
 
-  defp tokenize(source, acc) do
-    {word, tail} = take_word(source, [])
-    token = if word == "", do: [], else: [classify_word(word)]
-    tokenize(tail, token ++ acc)
+  defp eval_stream(source, state) do
+    {word, tail} = take_word(source)
+    eval_word(word, tail, state)
+  end
+
+  defp eval_word("", tail, state), do: eval_stream(tail, state)
+
+  defp eval_word(<<c, _rest::binary>> = word, tail, state)
+       when c in ?0..?9 or c in [?+, ?-, ?.] do
+    case classify_word(word) do
+      {:op, op} ->
+        next_state = apply_op(op, state)
+        eval_stream(tail, %{next_state | operands: []})
+
+      operand ->
+        eval_stream(tail, %{state | operands: [operand | state.operands]})
+    end
+  end
+
+  defp eval_word(op, tail, state) do
+    next_state = apply_op(op, state)
+    eval_stream(tail, %{next_state | operands: []})
   end
 
   defp take_array(<<>>, acc), do: {Enum.reverse(acc), <<>>}
@@ -566,12 +626,12 @@ defmodule PaperForge.PDF.TextExtractor do
   defp take_array(<<">>", rest::binary>>, acc), do: take_array(rest, [:dict_close | acc])
 
   defp take_array(<<"(", rest::binary>>, acc) do
-    {text, tail} = take_literal(rest, 1, [])
+    {text, tail} = take_literal(rest)
     take_array(tail, [{:string, text} | acc])
   end
 
   defp take_array(<<"<", rest::binary>>, acc) do
-    {hex, tail} = take_hex(rest, [])
+    {hex, tail} = take_hex(rest)
     take_array(tail, [{:hex_string, decode_hex_bytes(hex)} | acc])
   end
 
@@ -581,14 +641,18 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp take_array(<<"/", rest::binary>>, acc) do
-    {name, tail} = take_word(rest, [])
+    {name, tail} = take_word(rest)
     take_array(tail, [{:name, unescape_name(name)} | acc])
   end
 
   defp take_array(source, acc) do
-    {word, tail} = take_word(source, [])
-    token = if word == "", do: [], else: [classify_word(word)]
-    take_array(tail, token ++ acc)
+    {word, tail} = take_word(source)
+
+    if word == "" do
+      take_array(tail, acc)
+    else
+      take_array(tail, [classify_word(word) | acc])
+    end
   end
 
   defp skip_line(<<>>), do: <<>>
@@ -597,53 +661,104 @@ defmodule PaperForge.PDF.TextExtractor do
   defp skip_line(<<"\r", rest::binary>>), do: rest
   defp skip_line(<<_, rest::binary>>), do: skip_line(rest)
 
-  defp take_word(<<c, rest::binary>>, acc) when c not in @delimiters,
-    do: take_word(rest, [c | acc])
+  defp take_word(source) do
+    len = scan_word_len(source, 0)
+    <<word::binary-size(^len), rest::binary>> = source
+    {word, rest}
+  end
 
-  defp take_word(rest, acc), do: {acc |> Enum.reverse() |> :erlang.list_to_binary(), rest}
+  defp scan_word_len(<<c, rest::binary>>, len) when c not in @delimiters,
+    do: scan_word_len(rest, len + 1)
 
-  defp take_hex(<<>>, acc), do: {acc |> Enum.reverse() |> :erlang.list_to_binary(), <<>>}
+  defp scan_word_len(_rest, len), do: len
 
-  defp take_hex(<<">", rest::binary>>, acc),
+  defp take_hex(source) do
+    case scan_plain_hex(source, 0) do
+      {:plain, len} ->
+        <<hex::binary-size(^len), ">", rest::binary>> = source
+        {hex, rest}
+
+      :slow ->
+        take_hex_slow(source, [])
+    end
+  end
+
+  defp scan_plain_hex(<<">", _rest::binary>>, len), do: {:plain, len}
+  defp scan_plain_hex(<<c, _rest::binary>>, _len) when c in @white, do: :slow
+  defp scan_plain_hex(<<>>, _len), do: :slow
+  defp scan_plain_hex(<<_c, rest::binary>>, len), do: scan_plain_hex(rest, len + 1)
+
+  defp take_hex_slow(<<>>, acc), do: {acc |> Enum.reverse() |> :erlang.list_to_binary(), <<>>}
+
+  defp take_hex_slow(<<">", rest::binary>>, acc),
     do: {acc |> Enum.reverse() |> :erlang.list_to_binary(), rest}
 
-  defp take_hex(<<c, rest::binary>>, acc) when c in @white, do: take_hex(rest, acc)
-  defp take_hex(<<c, rest::binary>>, acc), do: take_hex(rest, [c | acc])
+  defp take_hex_slow(<<c, rest::binary>>, acc) when c in @white, do: take_hex_slow(rest, acc)
+  defp take_hex_slow(<<c, rest::binary>>, acc), do: take_hex_slow(rest, [c | acc])
 
-  defp take_literal(<<>>, _, acc), do: {IO.iodata_to_binary(Enum.reverse(acc)), <<>>}
-  defp take_literal(<<"\\\r\n", rest::binary>>, depth, acc), do: take_literal(rest, depth, acc)
+  defp take_literal(source) do
+    case scan_plain_literal(source, 0) do
+      {:plain, len} ->
+        <<text::binary-size(^len), ")", rest::binary>> = source
+        {text, rest}
 
-  defp take_literal(<<"\\", c, rest::binary>>, depth, acc) when c in [10, 13],
-    do: take_literal(rest, depth, acc)
+      {:slow, 0} ->
+        take_literal_escaped(source, 1, [])
 
-  defp take_literal(<<"\\", c, rest::binary>>, depth, acc) when c in ?0..?7 do
+      {:slow, len} ->
+        <<prefix::binary-size(^len), rest::binary>> = source
+        take_literal_escaped(rest, 1, [prefix])
+    end
+  end
+
+  defp scan_plain_literal(<<")", _rest::binary>>, len), do: {:plain, len}
+  defp scan_plain_literal(<<c, _rest::binary>>, len) when c in [?\\, ?(, ?\r], do: {:slow, len}
+  defp scan_plain_literal(<<>>, len), do: {:slow, len}
+  defp scan_plain_literal(<<_c, rest::binary>>, len), do: scan_plain_literal(rest, len + 1)
+
+  defp take_literal_escaped(<<>>, _, acc), do: {IO.iodata_to_binary(Enum.reverse(acc)), <<>>}
+
+  defp take_literal_escaped(<<"\\\r\n", rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth, acc)
+
+  defp take_literal_escaped(<<"\\", c, rest::binary>>, depth, acc) when c in [10, 13],
+    do: take_literal_escaped(rest, depth, acc)
+
+  defp take_literal_escaped(<<"\\", c, rest::binary>>, depth, acc) when c in ?0..?7 do
     {digits, tail} = take_octal(rest, [c], 2)
     byte = band(String.to_integer(digits, 8), 255)
-    take_literal(tail, depth, [<<byte>> | acc])
+    take_literal_escaped(tail, depth, [<<byte>> | acc])
   end
 
-  defp take_literal(<<"\\", c, rest::binary>>, depth, acc) do
-    escaped = Map.get(%{?n => 10, ?r => 13, ?t => 9, ?b => 8, ?f => 12}, c, c)
-    take_literal(rest, depth, [<<escaped>> | acc])
+  defp take_literal_escaped(<<"\\", c, rest::binary>>, depth, acc) do
+    escaped = escape_literal_char(c)
+    take_literal_escaped(rest, depth, [<<escaped>> | acc])
   end
 
-  defp take_literal(<<"(", rest::binary>>, depth, acc),
-    do: take_literal(rest, depth + 1, ["(" | acc])
+  defp take_literal_escaped(<<"(", rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth + 1, ["(" | acc])
 
-  defp take_literal(<<")", rest::binary>>, 1, acc),
+  defp take_literal_escaped(<<")", rest::binary>>, 1, acc),
     do: {IO.iodata_to_binary(Enum.reverse(acc)), rest}
 
-  defp take_literal(<<")", rest::binary>>, depth, acc),
-    do: take_literal(rest, depth - 1, [")" | acc])
+  defp take_literal_escaped(<<")", rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth - 1, [")" | acc])
 
-  defp take_literal(<<"\r\n", rest::binary>>, depth, acc),
-    do: take_literal(rest, depth, ["\n" | acc])
+  defp take_literal_escaped(<<"\r\n", rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth, ["\n" | acc])
 
-  defp take_literal(<<"\r", rest::binary>>, depth, acc),
-    do: take_literal(rest, depth, ["\n" | acc])
+  defp take_literal_escaped(<<"\r", rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth, ["\n" | acc])
 
-  defp take_literal(<<c, rest::binary>>, depth, acc),
-    do: take_literal(rest, depth, [<<c>> | acc])
+  defp take_literal_escaped(<<c, rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth, [<<c>> | acc])
+
+  defp escape_literal_char(?n), do: 10
+  defp escape_literal_char(?r), do: 13
+  defp escape_literal_char(?t), do: 9
+  defp escape_literal_char(?b), do: 8
+  defp escape_literal_char(?f), do: 12
+  defp escape_literal_char(c), do: c
 
   defp take_octal(<<c, rest::binary>>, acc, n) when c in ?0..?7 and n > 0,
     do: take_octal(rest, acc ++ [c], n - 1)
@@ -651,21 +766,48 @@ defmodule PaperForge.PDF.TextExtractor do
   defp take_octal(rest, acc, _), do: {:erlang.list_to_binary(acc), rest}
 
   defp unescape_name(name) do
-    Regex.replace(~r/#([0-9a-fA-F]{2})/, name, fn _, hex -> <<String.to_integer(hex, 16)>> end)
+    if has_hash?(name) do
+      unescape_name_bytes(name, <<>>)
+    else
+      name
+    end
   end
 
-  defp classify_word(word) do
+  defp has_hash?(<<>>), do: false
+  defp has_hash?(<<"#", _rest::binary>>), do: true
+  defp has_hash?(<<_c, rest::binary>>), do: has_hash?(rest)
+
+  defp unescape_name_bytes(<<>>, acc), do: acc
+
+  defp unescape_name_bytes(<<"#", h1, h2, rest::binary>>, acc)
+       when (h1 in ?0..?9 or h1 in ?a..?f or h1 in ?A..?F) and
+              (h2 in ?0..?9 or h2 in ?a..?f or h2 in ?A..?F) do
+    byte = bsl(hex_nibble(h1), 4) + hex_nibble(h2)
+    unescape_name_bytes(rest, <<acc::binary, byte>>)
+  end
+
+  defp unescape_name_bytes(<<c, rest::binary>>, acc),
+    do: unescape_name_bytes(rest, <<acc::binary, c>>)
+
+  defp hex_nibble(c) when c in ?0..?9, do: c - ?0
+  defp hex_nibble(c) when c in ?a..?f, do: c - ?a + 10
+  defp hex_nibble(c) when c in ?A..?F, do: c - ?A + 10
+
+  defp classify_word(<<c, _rest::binary>> = word)
+       when c in ?0..?9 or c in [?+, ?-, ?.] do
     case Integer.parse(word) do
       {n, ""} -> {:number, n}
       _ -> parse_float_or_op(word)
     end
   end
 
+  defp classify_word(word), do: {:op, word}
+
   defp parse_float_or_op(word) do
     normalized =
       word
-      |> String.replace(~r/^([+-]?)\./, "\\g{1}0.")
-      |> String.replace(~r/\.$/, ".0")
+      |> normalize_leading_dot()
+      |> normalize_trailing_dot()
 
     case Float.parse(normalized) do
       {f, ""} -> {:number, f}
@@ -673,13 +815,29 @@ defmodule PaperForge.PDF.TextExtractor do
     end
   end
 
+  defp normalize_leading_dot(<<".", rest::binary>>), do: "0." <> rest
+  defp normalize_leading_dot(<<"+.", rest::binary>>), do: "+0." <> rest
+  defp normalize_leading_dot(<<"-.", rest::binary>>), do: "-0." <> rest
+  defp normalize_leading_dot(word), do: word
+
+  defp normalize_trailing_dot(word) do
+    size = byte_size(word)
+
+    if size > 0 and :binary.at(word, size - 1) == ?. do
+      word <> "0"
+    else
+      word
+    end
+  end
+
   # --- Content Stream Evaluator ---
 
-  defp evaluate_tokens(tokens, fonts, document, xobjects) do
+  defp evaluate_content(content, fonts, document, xobjects, collect_spans?) do
     initial = %{
       document: document,
       fonts: fonts,
       xobjects: xobjects,
+      collect_spans?: collect_spans?,
       depth: 0,
       operands: [],
       in_text?: false,
@@ -696,7 +854,7 @@ defmodule PaperForge.PDF.TextExtractor do
       spans: []
     }
 
-    final = Enum.reduce(tokens, initial, &step/2) |> flush_block()
+    final = eval_stream(content, initial) |> flush_block()
 
     text =
       final.blocks
@@ -706,13 +864,6 @@ defmodule PaperForge.PDF.TextExtractor do
 
     {text, Enum.reverse(final.spans)}
   end
-
-  defp step({:op, op}, state) do
-    state = apply_op(op, state)
-    %{state | operands: []}
-  end
-
-  defp step(operand, state), do: %{state | operands: [operand | state.operands]}
 
   defp apply_op("q", state) do
     if length(state.ctm_stack) < 100 do
@@ -837,7 +988,6 @@ defmodule PaperForge.PDF.TextExtractor do
         form_fonts = merge_form_fonts(state.document, form_resources, state.fonts)
         form_xobjects = page_xobjects(state.document, form_resources)
         form_ctm = apply_form_matrix(state.document, dict["Matrix"], state.ctm)
-        form_tokens = tokenize(form_content, [])
 
         form_state = %{
           state
@@ -857,7 +1007,7 @@ defmodule PaperForge.PDF.TextExtractor do
             current_block: []
         }
 
-        finished = Enum.reduce(form_tokens, form_state, &step/2) |> flush_block()
+        finished = eval_stream(form_content, form_state) |> flush_block()
         %{state | blocks: finished.blocks, spans: finished.spans}
 
       _ ->
@@ -868,7 +1018,9 @@ defmodule PaperForge.PDF.TextExtractor do
   defp merge_form_fonts(_document, nil, parent_fonts), do: parent_fonts
 
   defp merge_form_fonts(document, resources_ref, parent_fonts) do
-    Map.merge(parent_fonts, page_fonts(document, resources_ref))
+    resources = Graph.resolve!(document, resources_ref)
+    {form_fonts, _cache} = page_fonts(document, resources, %{})
+    Map.merge(parent_fonts, form_fonts)
   end
 
   defp apply_form_matrix(document, raw_matrix, ctm) do
@@ -934,6 +1086,10 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp append_chunk(state, ""), do: state
+
+  defp append_chunk(%{collect_spans?: false} = state, chunk) do
+    %{state | current_block: [chunk | state.current_block]}
+  end
 
   defp append_chunk(state, chunk) do
     {x, y} = current_position(state)
@@ -1022,8 +1178,18 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp decode_winansi(bytes) do
-    for <<byte <- bytes>>, into: "", do: decode_winansi_byte(byte)
+    if ascii_only?(bytes) do
+      bytes
+    else
+      for <<byte <- bytes>>, into: "", do: decode_winansi_byte(byte)
+    end
   end
+
+  defp ascii_only?(<<>>), do: true
+  defp ascii_only?(<<byte, rest::binary>>) when byte < 128, do: ascii_only?(rest)
+  defp ascii_only?(_), do: false
+
+  defp decode_winansi_byte(byte) when byte < 128, do: <<byte>>
 
   defp decode_winansi_byte(byte) do
     <<Map.get(@winansi_special, byte, byte)::utf8>>

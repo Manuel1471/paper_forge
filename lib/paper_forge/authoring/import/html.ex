@@ -15,7 +15,7 @@ defmodule PaperForge.Import.HTML do
   @container_tags ~w(div section article header footer main aside nav figure dl details)
   @inline_tags ~w(strong b em i u s del sup sub mark a span code small q cite abbr time)
   @ignored_tags ~w(style script head title meta link)
-  @visual_wrapper_keys ~w(border-top border-right border-bottom border-left border-radius box-shadow)
+  @style_cache_key :paper_forge_html_style_cache
 
   @doc """
   Imports HTML and CSS into a `%PaperForge.Flow{}`.
@@ -229,10 +229,59 @@ defmodule PaperForge.Import.HTML do
   # -- Flow compilation --
 
   defp compile_flow(nodes, indexed, page_options) do
-    flow = render_nodes(Flow.new(), nodes, indexed, %{})
-    {:ok, flow, page_options}
-  rescue
-    exception in [ArgumentError] -> {:error, Exception.message(exception)}
+    prev = Process.put(@style_cache_key, {%{}, %{}})
+
+    try do
+      flow = render_nodes(Flow.new(), nodes, indexed, %{})
+      {:ok, flow, page_options}
+    rescue
+      exception in [ArgumentError] -> {:error, Exception.message(exception)}
+    after
+      restore_style_cache(prev)
+    end
+  end
+
+  defp restore_style_cache(nil), do: Process.delete(@style_cache_key)
+  defp restore_style_cache(prev), do: Process.put(@style_cache_key, prev)
+
+  defp cached_to_options(styles) when map_size(styles) == 0, do: []
+
+  defp cached_to_options(styles) do
+    case Process.get(@style_cache_key) do
+      {opts_cache, box_cache} ->
+        case Map.fetch(opts_cache, styles) do
+          {:ok, opts} ->
+            opts
+
+          :error ->
+            opts = CSS.to_options(styles)
+            Process.put(@style_cache_key, {Map.put(opts_cache, styles, opts), box_cache})
+            opts
+        end
+
+      _ ->
+        CSS.to_options(styles)
+    end
+  end
+
+  defp cached_to_box_options(styles) when map_size(styles) == 0, do: [space_after: 0]
+
+  defp cached_to_box_options(styles) do
+    case Process.get(@style_cache_key) do
+      {opts_cache, box_cache} ->
+        case Map.fetch(box_cache, styles) do
+          {:ok, opts} ->
+            opts
+
+          :error ->
+            opts = CSS.to_box_options(styles)
+            Process.put(@style_cache_key, {opts_cache, Map.put(box_cache, styles, opts)})
+            opts
+        end
+
+      _ ->
+        CSS.to_box_options(styles)
+    end
   end
 
   defp render_nodes(flow, nodes, rules, inherited) do
@@ -255,7 +304,11 @@ defmodule PaperForge.Import.HTML do
     if trimmed == "" do
       flow
     else
-      Flow.paragraph(flow, trimmed, CSS.to_options(inherited) |> Keyword.put_new(:space_after, 0))
+      Flow.paragraph(
+        flow,
+        trimmed,
+        cached_to_options(inherited) |> Keyword.put_new(:space_after, 0)
+      )
     end
   end
 
@@ -283,12 +336,12 @@ defmodule PaperForge.Import.HTML do
   defp render_visible_node(flow, %{tag: "h" <> level} = node, rules, styles, _item_mode?)
        when level in ~w(1 2 3 4 5 6) do
     level_int = String.to_integer(level)
-    options = CSS.to_options(styles) |> Keyword.put(:level, level_int)
+    options = cached_to_options(styles) |> Keyword.put(:level, level_int)
 
     if needs_visual_wrapper?(styles) do
       box_opts =
         styles
-        |> CSS.to_box_options()
+        |> cached_to_box_options()
         |> maybe_put_absolute_intrinsic(styles)
         |> Keyword.put_new(:padding, 0)
         |> Keyword.put_new(:gap, 0)
@@ -330,13 +383,13 @@ defmodule PaperForge.Import.HTML do
 
   defp render_visible_node(flow, %{tag: "blockquote"} = node, _rules, styles, _item_mode?) do
     options =
-      Keyword.merge([indent: 20, color: Color.gray(0.35)], CSS.to_options(styles))
+      Keyword.merge([indent: 20, color: Color.gray(0.35)], cached_to_options(styles))
 
     Flow.paragraph(flow, styled_text(node, styles), options)
   end
 
   defp render_visible_node(flow, %{tag: "pre"} = node, _rules, styles, _item_mode?) do
-    options = Keyword.merge([font: :courier, size: 8.5], CSS.to_options(styles))
+    options = Keyword.merge([font: :courier, size: 8.5], cached_to_options(styles))
     Flow.paragraph(flow, styled_text(node, styles), options)
   end
 
@@ -356,7 +409,7 @@ defmodule PaperForge.Import.HTML do
 
     options =
       styles
-      |> CSS.to_options()
+      |> cached_to_options()
       |> Keyword.put(:type, list_type(styles["list-style-type"], tag))
 
     Flow.list(flow, items, options)
@@ -370,20 +423,20 @@ defmodule PaperForge.Import.HTML do
       flow,
       columns,
       rows,
-      imported_table_options(Keyword.merge(CSS.to_options(styles), css_options))
+      imported_table_options(Keyword.merge(cached_to_options(styles), css_options))
     )
   end
 
   defp render_visible_node(flow, %{tag: "img", attrs: %{"src" => src}}, _rules, styles, _item?)
        when is_binary(src) and src != "" do
-    Flow.image(flow, src, CSS.to_options(styles))
+    Flow.image(flow, src, cached_to_options(styles))
   end
 
   defp render_visible_node(flow, %{tag: "img"}, _rules, _styles, _item_mode?), do: flow
 
   defp render_visible_node(flow, %{tag: "svg", raw: source}, _rules, styles, _item_mode?)
        when is_binary(source) do
-    Flow.svg(flow, source, CSS.to_options(styles))
+    Flow.svg(flow, source, cached_to_options(styles))
   end
 
   defp render_visible_node(flow, %{tag: "svg"}, _rules, _styles, _item_mode?), do: flow
@@ -398,7 +451,7 @@ defmodule PaperForge.Import.HTML do
     if position_absolute?(styles) do
       box_opts =
         styles
-        |> CSS.to_box_options()
+        |> cached_to_box_options()
         |> maybe_put_absolute_intrinsic(styles)
         |> Keyword.put_new(:padding, 0)
         |> Keyword.put_new(:gap, 0)
@@ -416,12 +469,16 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp render_paragraph_node(flow, node, rules, styles, defaults) do
-    options = Keyword.merge(defaults, CSS.to_options(styles))
+    options =
+      case defaults do
+        [] -> cached_to_options(styles)
+        _ -> Keyword.merge(defaults, cached_to_options(styles))
+      end
 
     if needs_visual_wrapper?(styles) do
       box_opts =
         styles
-        |> CSS.to_box_options()
+        |> cached_to_box_options()
         |> maybe_put_absolute_intrinsic(styles)
         |> Keyword.put_new(:padding, 0)
         |> Keyword.put_new(:gap, 0)
@@ -482,11 +539,18 @@ defmodule PaperForge.Import.HTML do
     end
   end
 
+  defp needs_visual_wrapper?(styles)
+       when is_map_key(styles, "border-top") or is_map_key(styles, "border-right") or
+              is_map_key(styles, "border-bottom") or is_map_key(styles, "border-left") or
+              is_map_key(styles, "border-radius") or is_map_key(styles, "box-shadow"),
+       do: true
+
   defp needs_visual_wrapper?(styles) do
-    position_absolute?(styles) or
-      Enum.any?(@visual_wrapper_keys, &Map.has_key?(styles, &1)) or
-      String.contains?(styles["background"] || "", "linear-gradient")
+    position_absolute?(styles) or has_linear_gradient?(styles["background"])
   end
+
+  defp has_linear_gradient?(bg) when is_binary(bg), do: String.contains?(bg, "linear-gradient")
+  defp has_linear_gradient?(_), do: false
 
   defp position_absolute?(%{"position" => pos}) when is_binary(pos),
     do: String.downcase(String.trim(pos)) == "absolute"
@@ -512,7 +576,7 @@ defmodule PaperForge.Import.HTML do
   defp render_flex_container(flow, node, rules, styles, item_mode?) do
     box_opts =
       styles
-      |> CSS.to_box_options()
+      |> cached_to_box_options()
       |> maybe_strip_width(item_mode?)
       |> Keyword.put_new(:padding, 0)
       |> Keyword.put_new(:gap, 0)
@@ -541,7 +605,7 @@ defmodule PaperForge.Import.HTML do
 
     grid_opts =
       styles
-      |> CSS.to_box_options()
+      |> cached_to_box_options()
       |> maybe_strip_width(item_mode?)
       |> Keyword.put(:columns, columns)
       |> Keyword.put_new(:padding, 0)
@@ -558,7 +622,7 @@ defmodule PaperForge.Import.HTML do
           inline_block?(styles) ->
         box_opts =
           styles
-          |> CSS.to_box_options()
+          |> cached_to_box_options()
           |> maybe_put_absolute_intrinsic(styles)
           |> maybe_strip_width(strip_width?)
           |> Keyword.put_new(:padding, 0)
@@ -571,7 +635,7 @@ defmodule PaperForge.Import.HTML do
       item_mode? ->
         col_opts =
           styles
-          |> CSS.to_box_options()
+          |> cached_to_box_options()
           |> maybe_strip_width(strip_width?)
           |> Keyword.put_new(:padding, 0)
           |> Keyword.put_new(:gap, 2)
@@ -581,9 +645,7 @@ defmodule PaperForge.Import.HTML do
         end)
 
       true ->
-        box_opts = CSS.to_box_options(styles)
-        margin_top = Keyword.get(box_opts, :margin_top)
-        margin_bottom = Keyword.get(box_opts, :margin_bottom)
+        {margin_top, margin_bottom} = CSS.vertical_margins(styles)
 
         flow
         |> maybe_spacer(margin_top)
@@ -626,7 +688,7 @@ defmodule PaperForge.Import.HTML do
   defp render_inline_group(flow, children, rules, styles, {before_p, after_p}) do
     opts =
       styles
-      |> CSS.to_options()
+      |> cached_to_options()
       |> Keyword.drop([:padding, :fill_color, :stroke_color, :line_width, :width, :height])
       |> Keyword.put_new(:space_after, 0)
 
@@ -674,12 +736,12 @@ defmodule PaperForge.Import.HTML do
 
   defp maybe_render_pseudo_block(flow, %{"content" => content} = p_styles) do
     text = apply_text_transform(content, p_styles["text-transform"])
-    p_opts = p_styles |> CSS.to_options() |> Keyword.put_new(:space_after, 0)
+    p_opts = p_styles |> cached_to_options() |> Keyword.put_new(:space_after, 0)
 
     if CSS.has_box_styling?(p_styles) or position_absolute?(p_styles) do
       box_opts =
         p_styles
-        |> CSS.to_box_options()
+        |> cached_to_box_options()
         |> maybe_put_absolute_intrinsic(p_styles)
         |> Keyword.put_new(:padding, 0)
         |> Keyword.put_new(:gap, 0)
@@ -775,13 +837,12 @@ defmodule PaperForge.Import.HTML do
     explicit_styles = CSS.styles_for(node, rules, %{})
     tag_opts = inline_tag_options(node, base_size)
     css_opts = inline_css_options(node_styles)
-    explicit_css_opts = inline_css_options(explicit_styles)
 
     merged_opts =
       run_opts
       |> Keyword.merge(css_opts)
       |> Keyword.merge(tag_opts)
-      |> Keyword.merge(explicit_css_opts)
+      |> merge_explicit_inline_opts(explicit_styles)
 
     child_runs =
       Enum.flat_map(node.children, &collect_runs(&1, rules, node_styles, merged_opts, base_size))
@@ -792,6 +853,11 @@ defmodule PaperForge.Import.HTML do
       child_runs
     end
   end
+
+  defp merge_explicit_inline_opts(opts, explicit) when map_size(explicit) == 0, do: opts
+
+  defp merge_explicit_inline_opts(opts, explicit),
+    do: Keyword.merge(opts, inline_css_options(explicit))
 
   defp wrap_quote_runs(runs, []), do: ["“"] ++ runs ++ ["”"]
   defp wrap_quote_runs(runs, opts), do: [{"“", opts}] ++ runs ++ [{"”", opts}]
@@ -832,17 +898,7 @@ defmodule PaperForge.Import.HTML do
 
   defp inline_tag_options(_node, _base_size), do: []
 
-  defp inline_css_options(styles) do
-    opts =
-      styles
-      |> CSS.to_options()
-      |> Keyword.take([:color, :size, :font, :weight, :style, :underline, :strikethrough])
-
-    case CSS.parse_color(styles["background-color"] || styles["background"]) do
-      nil -> opts
-      color -> Keyword.put(opts, :background_color, color)
-    end
-  end
+  defp inline_css_options(styles), do: CSS.inline_options(styles)
 
   defp trim_boundary_runs([]), do: []
 
@@ -902,7 +958,10 @@ defmodule PaperForge.Import.HTML do
         caption_styles = CSS.styles_for(caption, rules, table_styles)
 
         opts =
-          Keyword.merge([weight: :bold, size: 10, space_after: 4], CSS.to_options(caption_styles))
+          Keyword.merge(
+            [weight: :bold, size: 10, space_after: 4],
+            cached_to_options(caption_styles)
+          )
 
         render_paragraph_body(flow, caption, rules, caption_styles, opts)
     end
@@ -914,11 +973,11 @@ defmodule PaperForge.Import.HTML do
     parsed =
       Enum.map(rows, fn {row, footer?} ->
         row_styles = CSS.styles_for(row, rules, inherited)
-        row_bg = row_styles["background-color"] || row_styles["background"]
+        row_bg_color = CSS.parse_color(row_styles["background-color"] || row_styles["background"])
 
         row.children
         |> Enum.filter(&(&1.tag in ["th", "td"]))
-        |> Enum.map(&compile_table_cell(&1, rules, row_styles, row_bg, footer?))
+        |> Enum.map(&compile_table_cell(&1, rules, row_styles, row_bg_color, footer?))
       end)
 
     header_node = descendants(node, "th") |> List.first()
@@ -964,10 +1023,10 @@ defmodule PaperForge.Import.HTML do
     end)
   end
 
-  defp compile_table_cell(cell, rules, row_styles, row_bg, footer?) do
+  defp compile_table_cell(cell, rules, row_styles, row_bg_color, footer?) do
     cell_styles = CSS.styles_for(cell, rules, row_styles)
-    cell_options = CSS.to_options(cell_styles)
-    fill = cell_options[:fill_color] || CSS.parse_color(row_bg)
+    cell_options = cached_to_options(cell_styles)
+    fill = cell_options[:fill_color] || row_bg_color
 
     cell_color =
       if cell.tag == "th" and is_nil(fill) do
@@ -1027,7 +1086,7 @@ defmodule PaperForge.Import.HTML do
 
   defp divider_options(styles) do
     border = CSS.parse_border_shorthand(styles["border-top"] || styles["border"])
-    opts = CSS.to_options(styles)
+    opts = cached_to_options(styles)
 
     color =
       CSS.parse_color(styles["border-color"] || styles["color"]) ||
