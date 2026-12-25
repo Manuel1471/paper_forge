@@ -548,6 +548,90 @@ defmodule PaperForge do
   @doc "Merges PDF binaries or documents into a new document in order."
   defdelegate merge(documents, options \\ []), to: PaperForge.Interoperability, as: :compose
 
+  @doc "Fetches a built-in theme preset by atom or string name."
+  defdelegate theme(name), to: PaperForge.Theme, as: :get
+
+  @doc "Fetches a built-in theme preset by atom or string name, raising `ArgumentError` if unknown."
+  defdelegate theme!(name), to: PaperForge.Theme, as: :get!
+
+  @doc "Performs a comprehensive, deterministic audit of a PDF document or binary."
+  defdelegate analyze(source, options), to: PaperForge.PDF.Analyzer
+
+  @doc "Performs a comprehensive, deterministic audit of a PDF document or binary, raising on error."
+  defdelegate analyze!(source, options \\ []), to: PaperForge.PDF.Analyzer
+
+  @doc "Extracts image XObjects from a PDF document or binary."
+  defdelegate extract_images(source, options \\ []), to: PaperForge.PDF.Analyzer
+
+  @doc "Extracts all `/Link` annotations across pages of a PDF document or binary."
+  defdelegate extract_links(source, options \\ []), to: PaperForge.PDF.Analyzer
+
+  @doc "Searches for a literal string or `Regex` across PDF pages with layout coordinates."
+  defdelegate search_text(source, query, options \\ []), to: PaperForge.PDF.Analyzer
+
+  @doc "Applies a `/CropBox` rectangle to selected pages of a PDF document, binary, or file path."
+  defdelegate crop_pages(source, selection, rect, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Resizes selected pages to `target_size` with optional content scaling (`:fit`)."
+  defdelegate resize_pages(source, selection, target_size, options \\ []),
+    to: PaperForge.PDF.Editor
+
+  @doc "Stamps a formatted header/footer/watermark template string onto selected pages."
+  defdelegate stamp_pages(source, template, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Adds formatted page numbers onto selected pages."
+  defdelegate add_page_numbers(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Adds sequential Bates numbering stamps with `prefix` onto selected pages."
+  defdelegate add_bates_numbers(source, prefix, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Fills interactive AcroForm fields in a PDF document, binary, or file path."
+  defdelegate fill_form(source, values, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Flattens interactive AcroForm fields into static page content streams."
+  defdelegate flatten_forms(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Adds a `:text`, `:highlight`, `:link`, or `:free_text` annotation to a 1-based page."
+  defdelegate add_annotation(source, page_number, kind, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Removes annotations from selected pages of a PDF document, binary, or file path."
+  defdelegate remove_annotations(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Strips `/Info` metadata entries and XMP metadata streams from a PDF."
+  defdelegate scrub_metadata(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Sanitizes a PDF by stripping metadata, JavaScript, launch actions, and/or annotations."
+  defdelegate sanitize(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Inserts pages from `insert_source` into `target` at `at_page` (1-based or `:end`)."
+  defdelegate insert_pages(target, insert_source, at_page, options \\ []),
+    to: PaperForge.PDF.Editor
+
+  @doc "Replaces selected pages in `target` with pages from `replacement_source`."
+  defdelegate replace_pages(target, replacement_source, selection, options \\ []),
+    to: PaperForge.PDF.Editor
+
+  @doc "Replaces the document outline (bookmark tree) with structured outline entries."
+  defdelegate set_outlines(source, entries, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc """
+  Optimizes a PDF document or binary by normalizing the page tree, removing orphan
+  objects, compressing uncompressed streams, and deduplicating identical streams.
+  """
+  defdelegate optimize(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc """
+  Optimizes a PDF document or binary and returns `{:ok, document, report}` with
+  object counts, deduplicated/compressed stream counts, and byte sizes.
+  """
+  defdelegate optimize_with_report(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc """
+  Imposes multiple source pages onto each target sheet (`2`, `4`, `6`, `9`, or `{cols, rows}`)
+  using reusable Form XObjects.
+  """
+  defdelegate n_up(source, layout \\ 2, options \\ []), to: PaperForge.PDF.Editor
+
   @doc """
   Adds metadata to the document.
   """

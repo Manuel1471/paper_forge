@@ -5,6 +5,28 @@ All notable changes to PaperForge will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-24
+
+### Added
+
+- **Reusable Themes & Design Presets (`PaperForge.Theme`)**: built-in presets (`:minimal`, `:corporate`, `:editorial`, `:modern`, `:dark`) via `PaperForge.theme/1`, `PaperForge.theme!/1`, and automatic inheritance from `PaperForge.new(theme: :corporate)` / `Document.set_theme/2` into `Flow` page options, headings, paragraphs, tables, and charts.
+- **Modern Layout Ergonomics**: Flexbox `flex_wrap: true` (multi-line wrapping rows with `row_gap:`, `justify:`, `valign:`), anchored overlays (`position: :absolute` / `anchor: :top_right | :top_left | :bottom_right | :bottom_left`), breakable multi-page containers (`breakable: true` on `:box`/`:column`), conditional headers/footers (`:first`, `:even`, `:odd`, `:last`, `:default` + `current_heading` running header context), and asymmetric full-height `sidebar:` page frames.
+- **Composable Layout & Editorial Components (`PaperForge.Layout.Components` & `PaperForge.Flow`)**: first-class builders `box/3`, `row/3`, `column/3`, `callout/3`, `kpi_card/4`, `progress_bar/3`, `divider/2`, `timeline/3`, `badge/3`, and `sparkline/3`, also available as declarative `.paperforge` blocks.
+- **Box Model, Rich Inline Text & Striped Tables**:
+  - Per-side padding (`{t, r, b, l}`, `[t, r, b, l]`, `padding_x`, `padding_y`, `padding_top/right/bottom/left`), `margin_top`/`margin_bottom`, percentage (`"30%"`, `{:percent, 30}`) and `:fill` column widths, Flexbox-style `justify:` (`:start | :center | :end | :space_between | :space_around | :space_evenly`), per-side borders (`border_top/right/bottom/left`), `:solid | :dashed | :dotted` border styles, vector `shadow`, `opacity`, and `background_gradient`.
+  - Rich text runs in `Flow.rich_text/3` now support inline `background:` highlights, `underline`, `strikethrough`, `superscript`, `subscript`, and `bold`/`italic`/`href` convenience aliases.
+  - Opt-in alternating table row striping (`striped: true`, `stripe_color:`) with zero overhead on the default fast path.
+- **Charts v2 (`PaperForge.Chart`)**: `:stacked_bar`, `:stacked_horizontal_bar`, compact inline `:sparkline` charts (optional `fill:`, `endpoint_dot:`, `smooth:`), reference/threshold `annotations:`, `value_formatter:` (`:currency | :percent | :compact` or custom function), and `theme:` palette inheritance.
+- **Safe Declarative Formatters & Schema v1.8.0**: pure-Elixir pipe filters in `.paperforge` (`currency`, `number`, `percent`, `upper`, `lower`, `capitalize`, `default`) with zero dynamic atoms, top-level `"theme"` resolution, new component blocks, and updated `priv/paperforge.schema.json`.
+- **Deep PDF Analysis & Extraction (`PaperForge.PDF.Analyzer`)**:
+  - `PaperForge.analyze/2` / `analyze!/2`: comprehensive audit report covering page geometry & standard paper sizes, embedded/subsetted font inventory, image XObject inventory with **effective DPI preflight** checks, security & threat flags (encryption, JavaScript, `/OpenAction`, `/AA`, `/Launch`, external links, embedded files, signatures), structural/size bloat breakdown, orphan object count, and optimization hints.
+  - `PaperForge.extract_images/2` (JPEG + decoded RGB/Gray/CMYK + `/SMask` alpha), `PaperForge.extract_links/2` (URI & internal GoTo links with bounding rects), and `PaperForge.search_text/3` (literal or `Regex` positioned search across pages).
+- **Advanced PDF Editing, Imposition & Optimization (`PaperForge.PDF.Editor` & upgraded Watermarks)**:
+  - `optimize/2` and `optimize_with_report/2` (stream recompression, orphan/duplicate object pruning, and before/after size reporting), `n_up/3` (N-up page imposition for handouts/booklets), `crop_pages/4`, `resize_pages/4` (`:contain | :stretch | :center`), `stamp_pages/3`, `add_page_numbers/2`, `add_bates_numbers/3`, `fill_form/3`, `flatten_forms/2`, `add_annotation/4` (`:text`, `:highlight`, `:link`, `:free_text`), `remove_annotations/2`, `scrub_metadata/2`, `sanitize/2` (strips active threats + metadata + orphan objects), `insert_pages/4`, `replace_pages/4`, and `set_outlines/3`.
+  - Upgraded `add_watermark/3` with `angle:` (diagonal watermarks), `color:`, `pages:` selection, `position:` (`:center | :tiled | :top | :bottom`), and `layer:` (`:foreground | :background`).
+- **X.509 Trust-Store Signature Verification (`PaperForge.Signature`)**:
+  - `PaperForge.verify_signatures/2` now accepts `trust_store:` (DER/PEM certificates or `:system`) to validate signer certificate chains alongside `/ByteRange` digests and PKCS#7/CMS signatures.
+
 ## [1.7.0] - 2026-12-12
 
 ### Added

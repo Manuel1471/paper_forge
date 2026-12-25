@@ -27,6 +27,7 @@ defmodule PaperForge.Document do
   alias PaperForge.Reference
   alias PaperForge.Runtime.Limits
   alias PaperForge.Stream
+  alias PaperForge.Theme
 
   @pages_object_id 1
   @catalog_object_id 2
@@ -66,6 +67,7 @@ defmodule PaperForge.Document do
             page_templates: %{},
             styles: %{},
             components: %{},
+            theme: nil,
             image_registry: nil,
             compress: @default_compression,
             compression_level: @default_compression_level,
@@ -99,6 +101,7 @@ defmodule PaperForge.Document do
           page_templates: %{optional(atom() | binary()) => keyword()},
           styles: %{optional(atom() | binary()) => keyword()},
           components: %{optional(atom()) => function()},
+          theme: Theme.t() | nil,
           image_registry: ImageRegistry.t(),
           compress: boolean(),
           compression_level: 0..9,
@@ -129,6 +132,9 @@ defmodule PaperForge.Document do
   - `:limits` — writer limits for object count, source stream bytes, and nested
     PDF values. Defaults are 500,000 objects, 50 MB of source stream data, and
     100 nested values.
+  - `:theme` — optional `PaperForge.Theme` struct or built-in preset name
+    (`:corporate`, `:minimal`, `:editorial`, `:technical`, `:invoice`). Defaults
+    to `nil`.
   """
   @spec new(keyword()) :: t()
   def new(options \\ []) when is_list(options) do
@@ -155,6 +161,7 @@ defmodule PaperForge.Document do
       |> validate_font_key!(:default_font)
 
     limits = options |> Keyword.get(:limits, %{}) |> Limits.normalize()
+    theme = options |> Keyword.get(:theme) |> resolve_theme!()
 
     pages_reference = Reference.new(@pages_object_id)
     catalog_reference = Reference.new(@catalog_object_id)
@@ -199,6 +206,7 @@ defmodule PaperForge.Document do
       page_templates: %{},
       styles: %{},
       components: %{},
+      theme: theme,
       image_registry: ImageRegistry.new(),
       compress: compress,
       compression_level: compression_level,
@@ -251,6 +259,14 @@ defmodule PaperForge.Document do
   def component(%__MODULE__{} = document, component_name, renderer)
       when is_atom(component_name) and is_function(renderer, 1) do
     %{document | components: Map.put(document.components, component_name, renderer)}
+  end
+
+  @doc """
+  Sets the document theme from a `PaperForge.Theme` struct, built-in preset name, or `nil`.
+  """
+  @spec set_theme(t(), Theme.t() | atom() | binary() | nil) :: t()
+  def set_theme(%__MODULE__{} = document, theme) do
+    %{document | theme: resolve_theme!(theme)}
   end
 
   @doc "Embeds a file in the PDF and associates it with the document catalog."
@@ -2135,7 +2151,7 @@ defmodule PaperForge.Document do
 
   defp validate_options!(options) do
     supported_options =
-      MapSet.new([:compress, :compression_level, :pdf_version, :default_font, :limits])
+      MapSet.new([:compress, :compression_level, :pdf_version, :default_font, :limits, :theme])
 
     invalid_options =
       options
@@ -2151,6 +2167,19 @@ defmodule PaperForge.Document do
               "unsupported document options: " <>
                 Enum.map_join(values, ", ", &inspect/1)
     end
+  end
+
+  defp resolve_theme!(nil), do: nil
+  defp resolve_theme!(%Theme{} = theme), do: theme
+
+  defp resolve_theme!(name) when is_atom(name) or is_binary(name) do
+    Theme.get!(name)
+  end
+
+  defp resolve_theme!(value) do
+    raise ArgumentError,
+          "theme must be nil, a PaperForge.Theme struct, or a preset name, received: " <>
+            inspect(value)
   end
 
   defp validate_compression!(value)

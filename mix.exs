@@ -1,7 +1,7 @@
 defmodule PaperForge.MixProject do
   use Mix.Project
 
-  @version "1.7.0"
+  @version "1.8.0"
   @source_url "https://github.com/Manuel1471/paper_forge"
 
   def project do
@@ -113,6 +113,85 @@ defmodule PaperForge.MixProject do
         "INVOICING.md",
         "PRODUCTION.md",
         "LICENSE"
+      ],
+      groups_for_modules: [
+        "Core & Layout": [
+          PaperForge,
+          PaperForge.Document,
+          PaperForge.Flow,
+          PaperForge.Layout.Block,
+          PaperForge.Layout.Components,
+          PaperForge.Page,
+          PaperForge.PageSize,
+          PaperForge.Margins,
+          PaperForge.Coordinates,
+          PaperForge.Color,
+          PaperForge.Metadata
+        ],
+        "Themes & Authoring": [
+          PaperForge.Theme,
+          PaperForge.Declarative,
+          PaperForge.Declarative.Compiled,
+          PaperForge.Declarative.Migration,
+          PaperForge.DesignSystem,
+          PaperForge.Import,
+          PaperForge.Import.HTML,
+          PaperForge.Import.Markdown,
+          PaperForge.Import.CSS,
+          PaperForge.Chart,
+          PaperForge.SVG,
+          PaperForge.Math,
+          PaperForge.Scientific,
+          PaperForge.QRCode,
+          PaperForge.Barcode
+        ],
+        "PDF Analysis & Editing": [
+          PaperForge.PDF.Analyzer,
+          PaperForge.PDF.Editor,
+          PaperForge.PDF.Composer,
+          PaperForge.PDF.Diff,
+          PaperForge.PDF.Redactor,
+          PaperForge.PDF.StreamWriter,
+          PaperForge.PDF.IncrementalWriter,
+          PaperForge.Interoperability
+        ],
+        "Security & Compliance": [
+          PaperForge.Signature,
+          PaperForge.Signature.Provider,
+          PaperForge.Signature.Providers.SignCore,
+          PaperForge.Security.LTV,
+          PaperForge.Compliance,
+          PaperForge.AcroForm,
+          PaperForge.Protection,
+          PaperForge.Security
+        ],
+        "Typography & Media": [
+          PaperForge.Font,
+          PaperForge.FontRegistry,
+          PaperForge.Fonts.TrueType,
+          PaperForge.Fonts.OpenTypeTables,
+          PaperForge.Fonts.Bidi,
+          PaperForge.Fonts.Subsetter,
+          PaperForge.TextMetrics,
+          PaperForge.Layout.KnuthPlass,
+          PaperForge.Layout.Hyphenation,
+          PaperForge.Image,
+          PaperForge.ImageRegistry,
+          PaperForge.Images.WebP,
+          PaperForge.Images.VP8,
+          PaperForge.Images.PNG,
+          PaperForge.Images.JPEG
+        ],
+        "Runtime & Observability": [
+          PaperForge.Cache,
+          PaperForge.Concurrent,
+          PaperForge.Runtime.CircuitBreaker,
+          PaperForge.Runtime.LiveDashboard,
+          PaperForge.Telemetry,
+          PaperForge.RenderStats,
+          PaperForge.Validation,
+          PaperForge.Error
+        ]
       ]
     ]
   end

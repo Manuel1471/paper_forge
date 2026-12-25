@@ -1,6 +1,6 @@
-# PaperForge v1.7.0 Usage Rules
+# PaperForge v1.8.0 Usage Rules
 
-Welcome to PaperForge v1.7.0. This guide provides practical rules and patterns for Elixir and Phoenix applications.
+Welcome to PaperForge v1.8.0. This guide provides practical rules and patterns for Elixir and Phoenix applications.
 
 ## 1. Choosing the Right API
 
@@ -68,7 +68,11 @@ children = [
 ```
 Expose runtime health and Telemetry metrics with `PaperForge.Runtime.LiveDashboard` (`snapshot/0`, `metric_definitions/0`, `format_report/0`).
 
-## 4. v1.7.0 Capabilities
+## 4. v1.7.0 & v1.8.0 Capabilities
+
+- **Themes & Composable Layout (`v1.8.0`)**: Built-in presets (`:minimal`, `:corporate`, `:editorial`, `:modern`, `:dark`) via `PaperForge.theme/1` / `PaperForge.Theme.extend/2`; `PaperForge.Flow` builders `box/3`, `row/3`, `column/3`, `callout/3`, `kpi_card/4`, `progress_bar/3`, `divider/2`, `timeline/3`, `badge/3`, and `sparkline/3`; Box Model upgrades (per-side padding/borders, percentage/`:fill` widths, `justify:`, `shadow`, `opacity`, `background_gradient`), rich inline spans (`background`, `underline`, `strikethrough`, `superscript`, `subscript`), and `striped: true` tables.
+- **Charts v2 & Declarative Formatters (`v1.8.0`)**: `:stacked_bar`, `:stacked_horizontal_bar`, `:sparkline`, threshold `annotations:`, `value_formatter:` (`:currency | :percent | :compact`), and safe `.paperforge` pipe filters (`currency`, `number`, `percent`, `upper`, `lower`, `capitalize`, `default`).
+- **Deep PDF Analysis, Optimization & Editing (`v1.8.0`)**: `PaperForge.analyze/2` (page geometry, fonts, images with effective DPI preflight, security threat flags, size bloat breakdown), `PaperForge.optimize/2` / `optimize_with_report/2`, `PaperForge.n_up/3`, `PaperForge.extract_images/2`, `PaperForge.extract_links/2`, `PaperForge.search_text/3`, plus `crop_pages/4`, `resize_pages/4`, `stamp_pages/3`, `add_page_numbers/2`, `add_bates_numbers/3`, `fill_form/3`, `flatten_forms/2`, `add_annotation/4`, `remove_annotations/2`, `scrub_metadata/2`, `sanitize/2`, `insert_pages/4`, `replace_pages/4`, `set_outlines/3`, and diagonal/tiled `add_watermark/3`.
 
 - **Live Preview & Mix Tasks**: Preview `.paperforge` templates with hot reload via `mix paper_forge.preview template.paperforge [--port 4040]`, validate with `mix paper_forge.validate`, and render with `mix paper_forge.render`.
 - **AI/RAG Extraction**: Extract positioned layout text with `PaperForge.extract_text(pdf, layout: true)`, structured tables with `PaperForge.extract_tables/2`, and embedded files with `PaperForge.extract_attachments/1`.
@@ -77,7 +81,7 @@ Expose runtime health and Telemetry metrics with `PaperForge.Runtime.LiveDashboa
 - **Enterprise Compliance & LTV**:
   - **Factur-X / ZUGFeRD**: Generate PDF/A-3b + Factur-X 1.0 XMP invoices with `PaperForge.factur_x/3` (see `INVOICING.md`), or set `icc_profile: :srgb` and attach files via `Document.attach/4`.
   - **PDF/UA Accessibility**: Prepare tagged accessible PDFs with `PaperForge.prepare_pdf_ua/2` (`profile: :pdf_ua_1`).
-  - **PAdES Signing, Verification & LTV**: Sign with PAdES, verify `/ByteRange` digests and PKCS#7/CMS signatures cryptographically via `PaperForge.verify_signatures/2` (`PaperForge.Signature.verify/2`), and build RFC 3161 TSA requests / embed `/DSS` validation stores via `PaperForge.Security.LTV` (`build_timestamp_request/2`, `add_dss/3`, `inspect_dss/1`).
+  - **PAdES Signing, Verification & LTV**: Sign with PAdES, verify `/ByteRange` digests, PKCS#7/CMS signatures, and X.509 trust chains via `PaperForge.verify_signatures/2` (`trust_store:` option; `PaperForge.Signature.verify/2`), and build RFC 3161 TSA requests / embed `/DSS` validation stores via `PaperForge.Security.LTV` (`build_timestamp_request/2`, `add_dss/3`, `inspect_dss/1`).
   - **Encryption & Decryption**: AES-128 and AES-256 encryption, plus decryption of AES-256 (R=5/6), AES-128 (R=4), and legacy RC4-128 (V=2, R=3) / RC4-40 (V=1, R=2) PDFs via `PaperForge.open/2`.
 - **Typography & Media**:
   - OpenType `.otf` (CFF) and `.ttc` font collections, direct `TJ` `GPOS`/`kern` kerning (`kerning: true`), and `GSUB` ligature emission (`ligatures: true`).

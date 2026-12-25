@@ -207,6 +207,43 @@ pixel memory. `:max_recursion_depth` aliases `:max_depth`, and
 covers parsing, not the preceding filesystem read. No password or derived key is
 retained in the document. Choose limits and timeout for the application's workload.
 
+## Deep PDF Analysis And Advanced Editing (v1.8.0)
+
+### Deep Inspection And Verification
+
+`PaperForge.analyze/2` (and `analyze!/2`) performs a deterministic audit of any
+document, binary, or file path:
+
+- **Geometry & resources**: page dimensions, rotation, embedded/unembedded fonts, and images with effective DPI preflight checks.
+- **Security & bloat**: threat flags (JavaScript, launch actions, external URIs) and a byte-level `size_breakdown` across streams, fonts, images, and metadata.
+- **Extraction & search**: `extract_images/2`, `extract_links/2`, and `search_text/3` (literal or `Regex` with layout coordinates).
+- **X.509 signature trust**: `verify_signatures/2` accepts `trust_store:` (list of DER/PEM CA certificates) to validate signature chains alongside `/ByteRange` integrity.
+
+```elixir
+{:ok, report} = PaperForge.analyze("contract.pdf")
+{:ok, matches} = PaperForge.search_text("contract.pdf", ~r/CONFIDENTIAL/i)
+{:ok, sigs} = PaperForge.verify_signatures("contract.pdf", trust_store: [ca_der])
+```
+
+### Advanced PDF Editing
+
+`PaperForge` exposes composable page, form, annotation, and optimization transforms:
+
+- **Geometry & imposition**: `crop_pages/4`, `resize_pages/4`, `n_up/3`, `insert_pages/4`, and `replace_pages/4`.
+- **Stamping & watermarks**: `stamp_pages/3`, `add_page_numbers/2`, `add_bates_numbers/3`, and diagonal or tiled `add_watermark/3`.
+- **Forms, annotations & outlines**: `fill_form/3`, `flatten_forms/2`, `add_annotation/4`, `remove_annotations/2`, and `set_outlines/3`.
+- **Privacy & optimization**: `scrub_metadata/2`, `sanitize/2`, `optimize/2`, and `optimize_with_report/2`.
+
+```elixir
+{:ok, edited} =
+  "draft.pdf"
+  |> PaperForge.add_bates_numbers("EX-", start: 100)
+  |> elem(1)
+  |> PaperForge.add_page_numbers(position: :bottom_right)
+
+{:ok, optimized, stats} = PaperForge.optimize_with_report(edited)
+```
+
 ## Verification
 
 The regular suite covers syntax, xref revisions, hybrid and object streams,

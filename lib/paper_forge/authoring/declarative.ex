@@ -24,7 +24,9 @@ defmodule PaperForge.Declarative do
   alias PaperForge.Fonts.Builtin
   alias PaperForge.Import
   alias PaperForge.Layout.Block
+  alias PaperForge.Layout.Components
   alias PaperForge.Math
+  alias PaperForge.Theme
 
   @builtin_fonts Map.new(Builtin.keys(), fn key -> {Atom.to_string(key), key} end)
   @max_depth 64
@@ -55,6 +57,11 @@ defmodule PaperForge.Declarative do
     separator_height separator_length separator_width separator_color show_separator
     font_size text_color text_align border_width border_radius check_color check_width
     line_breaking direction kerning ligatures
+    striped stripe_color annotations value_formatter theme
+    padding_top padding_right padding_bottom padding_left margin_top margin_bottom
+    justify border_style shadow opacity
+    bold italic superscript subscript background href
+    variant delta trend delta_color show_percent track_color label value
   )a
   @enum_values ~w(
     left center right justify top middle bottom stretch contain cover fill ordered unordered
@@ -62,6 +69,10 @@ defmodule PaperForge.Declarative do
     rectangle circle ellipse polygon italic oblique
     bar horizontal_bar line area scatter pie donut regular bold content l m q h
     greedy knuth_plass en es fr de pt ltr rtl auto
+    stacked_bar stacked_horizontal_bar sparkline currency percent compact
+    start end space_between space_around space_evenly solid dashed dotted
+    info success warning danger neutral up down flat
+    minimal corporate editorial modern dark
   )a
   @declarative_font_slots for index <- 1..64,
                               do: String.to_atom("paperforge_declarative_font_#{index}")
@@ -143,11 +154,12 @@ defmodule PaperForge.Declarative do
              registry: registry,
              reject_unknown_data: Keyword.get(options, :reject_unknown_data, false)
            ),
-         {:ok, system} <- design_system(template, options),
+         {:ok, system, theme} <- design_system(template, options),
          {:ok, definition} <- apply_layout(template, system),
          {:ok, font_keys} <- declarative_font_keys(definition),
          state <- %{
            design: system,
+           theme: theme,
            registry: registry,
            limits: limits(options),
            blocks: 0,
@@ -161,6 +173,13 @@ defmodule PaperForge.Declarative do
       template_hash =
         Cache.hash(Map.drop(template, ["__source__", "__root__", "__locations__"]))
 
+      layout_options =
+        options_to_keyword(
+          interpolate(Map.get(definition, "layout_options", %{}), variables),
+          system.tokens,
+          font_keys
+        )
+
       {:ok,
        %Compiled{
          flow: flow,
@@ -172,12 +191,7 @@ defmodule PaperForge.Declarative do
              system.tokens,
              font_keys
            ),
-         layout_options:
-           options_to_keyword(
-             interpolate(Map.get(definition, "layout_options", %{}), variables),
-             system.tokens,
-             font_keys
-           ),
+         layout_options: merge_theme_options(theme, &Theme.page_options/1, layout_options),
          fonts: compile_fonts(definition, options, font_keys),
          font_fallbacks:
            compile_font_fallbacks(Map.get(definition, "font_fallbacks", %{}), font_keys),
@@ -439,15 +453,45 @@ defmodule PaperForge.Declarative do
     external = Keyword.get(options, :design_system, DesignSystem.new())
     inline = DesignSystem.new(Map.get(template, "design_system", %{}))
     system = DesignSystem.merge(external, inline)
+    theme_name = Keyword.get(options, :theme, Map.get(template, "theme"))
 
-    case DesignSystem.resolve(system, Keyword.get(options, :theme, Map.get(template, "theme"))) do
+    case DesignSystem.resolve(system, theme_name) do
       {:ok, resolved} ->
-        {:ok, resolved}
+        {:ok, resolved, resolve_builtin_theme(theme_name)}
+
+      {:error, {:unknown_theme, _}} ->
+        case Theme.get(theme_name) do
+          {:ok, theme} ->
+            {:ok, system, theme}
+
+          {:error, :unknown_theme} ->
+            {:error,
+             error(
+               :invalid_theme,
+               "$.theme",
+               "could not resolve theme",
+               {:unknown_theme, theme_name}
+             )}
+        end
 
       {:error, reason} ->
         {:error, error(:invalid_theme, "$.theme", "could not resolve theme", reason)}
     end
   end
+
+  defp resolve_builtin_theme(nil), do: nil
+
+  defp resolve_builtin_theme(name) do
+    case Theme.get(name) do
+      {:ok, theme} -> theme
+      {:error, :unknown_theme} -> nil
+    end
+  end
+
+  defp merge_theme_options(nil, _fun, options), do: options
+
+  defp merge_theme_options(%Theme{} = theme, fun, options),
+    do: Keyword.merge(fun.(theme), options)
 
   defp apply_layout(template, system) do
     case Map.get(template, "layout") do
@@ -556,6 +600,7 @@ defmodule PaperForge.Declarative do
 
   defp compile_node(flow, %{"type" => type} = node, context, state, depth)
        when type in [
+              "box",
               "container",
               "row",
               "column",
@@ -568,6 +613,7 @@ defmodule PaperForge.Declarative do
               "framed_image"
             ] do
     kinds = %{
+      "box" => :box,
       "container" => :box,
       "row" => :row,
       "column" => :column,
@@ -947,11 +993,16 @@ defmodule PaperForge.Declarative do
          error(:data_limit, "$.data", "input data is too large", %{bytes: size, maximum: maximum})}
   end
 
-  defp apply_block(flow, "heading", content, _node, _context, options, _state),
-    do: {:ok, Flow.heading(flow, to_text(content), options)}
+  defp apply_block(flow, "heading", content, _node, _context, options, state) do
+    level = options |> Keyword.get(:level, 1) |> max(1) |> min(6)
+    opts = merge_theme_options(state.theme, &Theme.heading_options(&1, level), options)
+    {:ok, Flow.heading(flow, to_text(content), opts)}
+  end
 
-  defp apply_block(flow, "paragraph", content, _node, _context, options, _state),
-    do: {:ok, Flow.paragraph(flow, to_text(content), options)}
+  defp apply_block(flow, "paragraph", content, _node, _context, options, state) do
+    opts = merge_theme_options(state.theme, &Theme.paragraph_options/1, options)
+    {:ok, Flow.paragraph(flow, to_text(content), opts)}
+  end
 
   defp apply_block(flow, "rich_text", content, _node, _context, options, state),
     do:
@@ -1095,8 +1146,14 @@ defmodule PaperForge.Declarative do
     {:ok, Flow.custom(flow, renderer, custom_options)}
   end
 
-  defp apply_block(flow, "chart", content, _node, _context, options, state),
-    do: {:ok, Flow.chart(flow, chart_series(content, state.design.tokens), options)}
+  defp apply_block(flow, "chart", content, _node, _context, options, state) do
+    chart_theme = Keyword.get(options, :theme, state.theme)
+
+    opts =
+      merge_theme_options(chart_theme, &Theme.chart_options/1, Keyword.delete(options, :theme))
+
+    {:ok, Flow.chart(flow, chart_series(content, state.design.tokens), opts)}
+  end
 
   defp apply_block(flow, "qr_code", content, _node, _context, options, _state),
     do: {:ok, Flow.qr_code(flow, to_text(content), options)}
@@ -1142,8 +1199,49 @@ defmodule PaperForge.Declarative do
 
       true ->
         normalized_rows = normalize_table_rows(rows, state)
-        {:ok, Flow.table(flow, columns, normalized_rows, options)}
+        opts = merge_theme_options(state.theme, &Theme.table_options/1, options)
+        {:ok, Flow.table(flow, columns, normalized_rows, opts)}
     end
+  end
+
+  defp apply_block(flow, "callout", content, node, context, options, state) do
+    opts = merge_node_options(node, ~w(title variant), options, context, state)
+    {:ok, Components.callout(flow, to_text(content), opts)}
+  end
+
+  defp apply_block(flow, "kpi_card", _content, node, context, options, state) do
+    label =
+      node
+      |> Map.get("label", Keyword.get(options, :label, ""))
+      |> interpolate(context)
+      |> to_text()
+
+    raw_value = Map.get(node, "value", Keyword.get(options, :value, ""))
+    value = raw_value |> interpolate(context) |> normalize_kpi_value()
+    opts = merge_node_options(node, ~w(delta trend subtitle), options, context, state)
+    {:ok, Components.kpi_card(flow, label, value, opts)}
+  end
+
+  defp apply_block(flow, "progress_bar", content, node, context, options, state) do
+    raw_percent = Map.get(node, "percent", Keyword.get(options, :percent, content || 0))
+    percent = raw_percent |> interpolate(context) |> parse_numeric_value()
+    opts = merge_node_options(node, ~w(label show_percent color height), options, context, state)
+    {:ok, Components.progress_bar(flow, percent, opts)}
+  end
+
+  defp apply_block(flow, "divider", _content, node, context, options, state) do
+    opts =
+      node
+      |> merge_node_options(~w(label style color width), options, context, state)
+      |> normalize_divider_style()
+
+    {:ok, Components.divider(flow, opts)}
+  end
+
+  defp apply_block(flow, "timeline", content, node, context, options, state) do
+    entries = node |> Map.get("entries", content || []) |> interpolate(context) |> List.wrap()
+    opts = maybe_put_theme(options, state.theme)
+    {:ok, Components.timeline(flow, entries, opts)}
   end
 
   defp apply_block(flow, "grid", _content, node, context, options, _state) do
@@ -1371,13 +1469,13 @@ defmodule PaperForge.Declarative do
   defp parse_loop(_loop), do: :error
 
   defp interpolate(value, context) when is_binary(value) do
-    case Regex.run(~r/^\{\{\s*([\w.]+)\s*\}\}$/, value) do
-      [_, path] ->
-        lookup(context, path)
+    case Regex.run(~r/^\{\{\s*([^}]+?)\s*\}\}$/, value) do
+      [_, expr] ->
+        Expression.resolve_interpolation(expr, context, &lookup/2)
 
       _ ->
-        Regex.replace(~r/\{\{\s*([\w.]+)\s*\}\}/, value, fn _, path ->
-          to_text(lookup(context, path))
+        Regex.replace(~r/\{\{\s*([^}]+?)\s*\}\}/, value, fn _, expr ->
+          to_text(Expression.resolve_interpolation(expr, context, &lookup/2))
         end)
     end
   end
@@ -1455,6 +1553,25 @@ defmodule PaperForge.Declarative do
         :error -> raise ArgumentError, "unknown margin side #{inspect(key)}"
       end
     end)
+  end
+
+  defp option_value(value, :shadow, _font_keys) when is_map(value) do
+    allowed = %{"dx" => :dx, "dy" => :dy, "color" => :color, "opacity" => :opacity}
+
+    Map.new(value, fn {key, item} ->
+      case Map.fetch(allowed, to_string(key)) do
+        {:ok, :color} when is_binary(item) -> {:color, parse_color(item)}
+        {:ok, atom} -> {atom, item}
+        :error -> raise ArgumentError, "unknown shadow option #{inspect(key)}"
+      end
+    end)
+  end
+
+  defp option_value(value, :theme, _font_keys) when is_binary(value) do
+    case Theme.get(value) do
+      {:ok, theme} -> theme
+      {:error, :unknown_theme} -> raise ArgumentError, "unknown theme #{inspect(value)}"
+    end
   end
 
   defp option_value("#" <> hex = color, _key, _font_keys) when byte_size(hex) in [3, 6],
@@ -1821,6 +1938,9 @@ defmodule PaperForge.Declarative do
       %{"text" => text, "options" => options} ->
         {to_text(text), inline_options(options, tokens, font_keys)}
 
+      %{"text" => text} = run when map_size(run) > 1 ->
+        {to_text(text), inline_options(Map.delete(run, "text"), tokens, font_keys)}
+
       %{"text" => text} ->
         to_text(text)
 
@@ -1832,8 +1952,19 @@ defmodule PaperForge.Declarative do
   defp rich_runs(value, _tokens, _font_keys), do: [to_text(value)]
 
   defp inline_options(options, tokens, font_keys) do
-    options_to_keyword(options, tokens, font_keys)
-    |> Keyword.update(:style, :regular, fn
+    opts = options_to_keyword(options, tokens, font_keys)
+
+    opts =
+      if Keyword.get(opts, :bold) == true and not Keyword.has_key?(opts, :weight),
+        do: Keyword.put(opts, :weight, :bold),
+        else: opts
+
+    opts =
+      if Keyword.get(opts, :italic) == true and not Keyword.has_key?(opts, :style),
+        do: Keyword.put(opts, :style, :italic),
+        else: opts
+
+    Keyword.update(opts, :style, :regular, fn
       "italic" -> :italic
       "oblique" -> :oblique
       "regular" -> :regular
@@ -1842,6 +1973,48 @@ defmodule PaperForge.Declarative do
       value -> raise ArgumentError, "unknown inline style #{inspect(value)}"
     end)
   end
+
+  defp merge_node_options(node, keys, options, context, state) do
+    node_opts =
+      node
+      |> Map.take(keys)
+      |> interpolate(context)
+      |> options_to_keyword(state.design.tokens, state.font_keys)
+
+    node_opts
+    |> Keyword.merge(options)
+    |> maybe_put_theme(state.theme)
+  end
+
+  defp maybe_put_theme(options, nil), do: options
+  defp maybe_put_theme(options, %Theme{} = theme), do: Keyword.put_new(options, :theme, theme)
+
+  defp normalize_divider_style(options) do
+    allowed = %{"solid" => :solid, "dashed" => :dashed, "dotted" => :dotted}
+
+    case Keyword.fetch(options, :style) do
+      {:ok, style} when is_binary(style) ->
+        Keyword.put(options, :style, Map.get(allowed, style, style))
+
+      _ ->
+        options
+    end
+  end
+
+  defp normalize_kpi_value(value) when is_number(value) or is_binary(value), do: value
+  defp normalize_kpi_value(value), do: to_text(value)
+
+  defp parse_numeric_value(value) when is_number(value), do: value
+
+  defp parse_numeric_value(value) when is_binary(value) do
+    case Float.parse(String.trim(value)) do
+      {num, ""} -> num
+      _ -> raise ArgumentError, "expected numeric value, got: #{inspect(value)}"
+    end
+  end
+
+  defp parse_numeric_value(value),
+    do: raise(ArgumentError, "expected numeric value, got: #{inspect(value)}")
 
   defp chart_series(series, tokens) when is_list(series) do
     Enum.map(series, fn
