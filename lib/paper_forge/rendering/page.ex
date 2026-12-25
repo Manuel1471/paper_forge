@@ -28,6 +28,8 @@ defmodule PaperForge.Page do
   @type operation ::
           {:text, binary(), keyword()}
           | {:text_box, binary(), keyword()}
+          | {:text_lines_fast, [binary()], number(), number(), number(), atom(), number(),
+             PaperForge.Color.t(), :left | :center | :right | :justify, number()}
           | {:line, keyword()}
           | {:rectangle, keyword()}
           | {:circle, keyword()}
@@ -122,6 +124,35 @@ defmodule PaperForge.Page do
       page,
       {:text_box, text, options}
     )
+  end
+
+  @doc false
+  @spec put_fast_text_lines(
+          t(),
+          [binary()],
+          {number(), number(), number(), number()},
+          {atom(), number(), PaperForge.Color.t(), :left | :center | :right | :justify}
+        ) :: t()
+  def put_fast_text_lines(
+        %__MODULE__{} = page,
+        lines,
+        {x, y, line_height, box_width},
+        {font_key, size, color, align}
+      )
+      when is_list(lines) and is_number(x) and is_number(y) and is_number(line_height) and
+             is_number(box_width) and is_atom(font_key) and is_number(size) do
+    add_operation(
+      page,
+      {:text_lines_fast, lines, x, y, line_height, font_key, size, color, align, box_width}
+    )
+  end
+
+  @doc false
+  @spec prepend_operations(t(), [operation()]) :: t()
+  def prepend_operations(%__MODULE__{} = page, []), do: page
+
+  def prepend_operations(%__MODULE__{} = page, operations) when is_list(operations) do
+    %{page | operations: operations ++ page.operations}
   end
 
   @doc """
@@ -756,8 +787,8 @@ defmodule PaperForge.Page do
         %__MODULE__{} = page,
         %Document{} = document
       ) do
-    {document, content, resources} =
-      PageCompiler.compile(page, document)
+    {document, content, resources, annotation_ops, navigation_ops} =
+      PageCompiler.compile_for_document(page, document)
 
     content_stream =
       Stream.new(
@@ -774,7 +805,8 @@ defmodule PaperForge.Page do
     {document, annotations} =
       add_annotations(
         page,
-        document
+        document,
+        annotation_ops
       )
 
     page_dictionary =
@@ -802,7 +834,8 @@ defmodule PaperForge.Page do
       add_navigation(
         page,
         document,
-        page_reference
+        page_reference,
+        navigation_ops
       )
 
     Document.append_page(
@@ -819,55 +852,60 @@ defmodule PaperForge.Page do
     []
   end
 
-  defp add_annotations(%__MODULE__{} = page, %Document{} = document) do
-    page.operations
-    |> Enum.reverse()
-    |> Enum.reduce({document, []}, fn
-      {:link, uri, options}, {current_document, annotations} ->
-        {current_document, reference} =
-          Document.add_object(
-            current_document,
-            link_annotation(page, uri, options)
-          )
+  defp add_annotations(%__MODULE__{}, %Document{} = document, []), do: {document, []}
 
-        {current_document, annotations ++ [reference]}
+  defp add_annotations(%__MODULE__{} = page, %Document{} = document, annotation_ops) do
+    {document, rev_annotations} =
+      Enum.reduce(annotation_ops, {document, []}, fn
+        {:link, uri, options}, {current_document, annotations} ->
+          {current_document, reference} =
+            Document.add_object(
+              current_document,
+              link_annotation(page, uri, options)
+            )
 
-      {:link_to, destination_name, options}, {current_document, annotations} ->
-        {current_document, reference} =
-          Document.add_object(
-            current_document,
-            internal_link_annotation(page, destination_name, options)
-          )
+          {current_document, [reference | annotations]}
 
-        {current_document, annotations ++ [reference]}
+        {:link_to, destination_name, options}, {current_document, annotations} ->
+          {current_document, reference} =
+            Document.add_object(
+              current_document,
+              internal_link_annotation(page, destination_name, options)
+            )
 
-      {:note, contents, options}, {current_document, annotations} ->
-        {current_document, reference} =
-          Document.add_object(current_document, note_annotation(page, contents, options))
+          {current_document, [reference | annotations]}
 
-        {current_document, annotations ++ [reference]}
+        {:note, contents, options}, {current_document, annotations} ->
+          {current_document, reference} =
+            Document.add_object(current_document, note_annotation(page, contents, options))
 
-      {:highlight, contents, options}, {current_document, annotations} ->
-        {current_document, reference} =
-          Document.add_object(current_document, highlight_annotation(page, contents, options))
+          {current_document, [reference | annotations]}
 
-        {current_document, annotations ++ [reference]}
+        {:highlight, contents, options}, {current_document, annotations} ->
+          {current_document, reference} =
+            Document.add_object(current_document, highlight_annotation(page, contents, options))
 
-      {:annotation, type, options}, {current_document, annotations} ->
-        {current_document, reference} =
-          add_standard_annotation(page, current_document, type, options)
+          {current_document, [reference | annotations]}
 
-        {current_document, annotations ++ [reference]}
+        {:annotation, type, options}, {current_document, annotations} ->
+          {current_document, reference} =
+            add_standard_annotation(page, current_document, type, options)
 
-      _operation, state ->
-        state
-    end)
+          {current_document, [reference | annotations]}
+      end)
+
+    {document, Enum.reverse(rev_annotations)}
   end
 
-  defp add_navigation(%__MODULE__{} = page, %Document{} = document, page_reference) do
-    page.operations
-    |> Enum.reverse()
-    |> Enum.reduce(document, fn
+  defp add_navigation(%__MODULE__{}, %Document{} = document, _page_reference, []), do: document
+
+  defp add_navigation(
+         %__MODULE__{} = page,
+         %Document{} = document,
+         page_reference,
+         navigation_ops
+       ) do
+    Enum.reduce(navigation_ops, document, fn
       {:destination, name, options}, current_document ->
         Document.add_named_destination(
           current_document,
@@ -883,9 +921,6 @@ defmodule PaperForge.Page do
           page_reference,
           destination_options(page, options)
         )
-
-      _operation, current_document ->
-        current_document
     end)
   end
 

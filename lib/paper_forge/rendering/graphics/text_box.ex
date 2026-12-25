@@ -23,24 +23,24 @@ defmodule PaperForge.Graphics.TextBox do
   @default_direction :ltr
   @default_color Color.black()
 
-  @initial_opts %{
-    x: :missing,
-    y: :missing,
-    width: :missing,
-    font: :missing,
-    resource_name: :missing,
-    size: :missing,
-    line_height: :missing,
-    height: :missing,
-    font_instance: :missing,
-    overflow: :missing,
-    align: :missing,
-    color: :missing,
-    direction: :missing,
-    multiline: :missing,
-    prewrapped_lines: :missing,
-    kerning: :missing,
-    ligatures: :missing
+  @empty_opts {
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing,
+    :missing
   }
 
   @type result :: %{
@@ -92,114 +92,140 @@ defmodule PaperForge.Graphics.TextBox do
   @spec commands(binary(), keyword()) :: result()
   def commands(text, options)
       when is_binary(text) and is_list(options) do
-    opts = parse_and_validate_options!(options)
+    {{_x, _y, _width, height, line_height} = geom, font_spec,
+     {_size, _align, _color, _direction, overflow, prewrapped_lines, _kerning, _ligatures} =
+       style} = parse_and_validate_options!(options)
 
-    case opts.prewrapped_lines do
-      [single] when is_nil(opts.height) or opts.height >= opts.line_height ->
-        command = single_line_command(single, opts)
+    case prewrapped_lines do
+      [single] when is_nil(height) or height >= line_height ->
+        command = single_line_command(single, geom, font_spec, style)
 
         %{
           commands: command,
           lines: [single],
           remaining_lines: [],
           overflow?: false,
-          consumed_height: opts.line_height
+          consumed_height: line_height
         }
 
       _other ->
-        lines = resolve_lines(text, opts)
+        lines = resolve_lines(text, prewrapped_lines, geom, font_spec, style)
 
         {visible_lines, remaining_lines} =
-          split_visible_lines(lines, opts.height, opts.line_height)
+          split_visible_lines(lines, height, line_height)
 
-        visible_lines = apply_overflow(visible_lines, remaining_lines, opts.overflow, opts)
-        commands = build_commands(visible_lines, opts)
+        visible_lines =
+          apply_overflow(visible_lines, remaining_lines, overflow, geom, font_spec, style)
+
+        commands = build_commands(visible_lines, geom, font_spec, style)
 
         %{
           commands: commands,
           lines: visible_lines,
           remaining_lines: remaining_lines,
           overflow?: remaining_lines != [],
-          consumed_height: length(visible_lines) * opts.line_height
+          consumed_height: length(visible_lines) * line_height
         }
     end
   end
 
-  defp single_line_command(line, opts) do
-    align = resolve_line_align(opts.align, true)
-    font_spec = {opts.font, opts.font_instance, opts.resource_name}
-    emit_line_command(line, opts.y, align, opts, font_spec)
+  defp single_line_command(line, {x, y, width, _height, _line_height}, font_spec, style) do
+    align = resolve_line_align(elem(style, 1), true)
+    emit_line_command(line, x, y, width, align, font_spec, style)
   end
 
-  defp resolve_lines(text, %{prewrapped_lines: nil} = opts) do
+  defp resolve_lines(
+         text,
+         nil,
+         {_x, _y, width, _height, _line_height},
+         {font, font_instance, _resource_name},
+         {size, _align, _color, _direction, _overflow, _prewrapped, _kerning, _ligatures}
+       ) do
     TextWrapper.wrap(
       text,
-      width: opts.width,
-      font: opts.font,
-      font_instance: opts.font_instance,
-      size: opts.size
+      width: width,
+      font: font,
+      font_instance: font_instance,
+      size: size
     )
   end
 
-  defp resolve_lines(_text, %{prewrapped_lines: prewrapped}) when is_list(prewrapped) do
+  defp resolve_lines(_text, prewrapped, _geom, _font_spec, _style) when is_list(prewrapped) do
     prewrapped
   end
 
-  defp resolve_lines(_text, %{prewrapped_lines: invalid}) do
+  defp resolve_lines(_text, invalid, _geom, _font_spec, _style) do
     raise ArgumentError,
           "prewrapped_lines must be a list of binaries, received: #{inspect(invalid)}"
   end
 
-  defp build_commands(lines, opts) do
+  defp build_commands(lines, geom, font_spec, style) do
     last_index = length(lines) - 1
-    font_spec = {opts.font, opts.font_instance, opts.resource_name}
-    build_line_commands(lines, 0, last_index, opts, font_spec, [])
+    build_line_commands(lines, 0, last_index, geom, font_spec, style, [])
   end
 
-  defp build_line_commands([], _index, _last_index, _opts, _font_spec, acc) do
+  defp build_line_commands([], _index, _last_index, _geom, _font_spec, _style, acc) do
     acc |> Enum.reverse() |> Enum.intersperse("\n")
   end
 
-  defp build_line_commands([line | rest], index, last_index, opts, font_spec, acc) do
-    line_y = opts.y - index * opts.line_height
-    align = resolve_line_align(opts.align, index == last_index)
-    command = emit_line_command(line, line_y, align, opts, font_spec)
-    build_line_commands(rest, index + 1, last_index, opts, font_spec, [command | acc])
+  defp build_line_commands(
+         [line | rest],
+         index,
+         last_index,
+         {x, y, width, _height, line_height} = geom,
+         font_spec,
+         style,
+         acc
+       ) do
+    line_y = y - index * line_height
+    align = resolve_line_align(elem(style, 1), index == last_index)
+    command = emit_line_command(line, x, line_y, width, align, font_spec, style)
+    build_line_commands(rest, index + 1, last_index, geom, font_spec, style, [command | acc])
   end
 
   defp emit_line_command(
          line,
+         x,
          line_y,
+         width,
          align,
-         %{kerning: false, ligatures: false} = opts,
-         font_spec
+         font_spec,
+         {size, _align, color, direction, _overflow, _prewrapped, false, false}
        ) do
     Text.command_direct(
       line,
-      opts.x,
+      x,
       line_y,
       font_spec,
-      opts.size,
-      opts.color,
-      {opts.width, align, opts.direction}
+      size,
+      color,
+      {width, align, direction}
     )
   end
 
-  defp emit_line_command(line, line_y, align, opts, {font, font_instance, resource_name}) do
+  defp emit_line_command(
+         line,
+         x,
+         line_y,
+         width,
+         align,
+         {font, font_instance, resource_name},
+         {size, _align, color, direction, _overflow, _prewrapped, kerning, ligatures}
+       ) do
     Text.command(
       line,
-      x: opts.x,
+      x: x,
       y: line_y,
-      width: opts.width,
+      width: width,
       align: align,
       font: font,
       font_instance: font_instance,
       resource_name: resource_name,
-      size: opts.size,
-      color: opts.color,
-      direction: opts.direction,
-      kerning: opts.kerning,
-      ligatures: opts.ligatures
+      size: size,
+      color: color,
+      direction: direction,
+      kerning: kerning,
+      ligatures: ligatures
     )
   end
 
@@ -227,28 +253,27 @@ defmodule PaperForge.Graphics.TextBox do
     Enum.split(lines, maximum_lines)
   end
 
-  defp apply_overflow(visible, [], _strategy, _opts), do: visible
-  defp apply_overflow(visible, _remaining, :clip, _opts), do: visible
-  defp apply_overflow(visible, _remaining, :continue, _opts), do: visible
+  defp apply_overflow(visible, [], _strategy, _geom, _font_spec, _style), do: visible
+  defp apply_overflow(visible, _remaining, :clip, _geom, _font_spec, _style), do: visible
+  defp apply_overflow(visible, _remaining, :continue, _geom, _font_spec, _style), do: visible
 
-  defp apply_overflow([], _remaining, :ellipsis, _opts), do: []
+  defp apply_overflow([], _remaining, :ellipsis, _geom, _font_spec, _style), do: []
 
-  defp apply_overflow(visible, _remaining, :ellipsis, opts) do
-    List.replace_at(visible, -1, ellipsize(List.last(visible), opts))
+  defp apply_overflow(visible, _remaining, :ellipsis, geom, font_spec, style) do
+    List.replace_at(visible, -1, ellipsize(List.last(visible), geom, font_spec, style))
   end
 
-  defp apply_overflow(_visible, _remaining, :error, _opts) do
+  defp apply_overflow(_visible, _remaining, :error, _geom, _font_spec, _style) do
     raise ArgumentError, "text does not fit inside the requested text box height"
   end
 
-  defp apply_overflow(_visible, _remaining, strategy, _opts) do
+  defp apply_overflow(_visible, _remaining, strategy, _geom, _font_spec, _style) do
     raise ArgumentError,
           "text overflow must be :clip, :ellipsis, :continue, or :error, received: " <>
             inspect(strategy)
   end
 
-  defp ellipsize(line, opts) do
-    width = opts.width
+  defp ellipsize(line, {_x, _y, width, _height, _line_height}, font_spec, style) do
     suffix = "..."
 
     line
@@ -257,87 +282,124 @@ defmodule PaperForge.Graphics.TextBox do
     |> Enum.reduce_while(line, fn _grapheme, current ->
       candidate = String.slice(current, 0, max(String.length(current) - 1, 0)) <> suffix
 
-      if line_fits?(candidate, width, opts),
+      if line_fits?(candidate, width, font_spec, style),
         do: {:halt, candidate},
         else: {:cont, String.slice(current, 0, max(String.length(current) - 1, 0))}
     end)
   end
 
-  defp line_fits?(line, width, opts) do
+  defp line_fits?(line, width, {font, font_instance, _resource_name}, style) do
     PaperForge.TextMetrics.line_width(line,
-      font: opts.font,
-      font_instance: opts.font_instance,
-      size: opts.size
+      font: font,
+      font_instance: font_instance,
+      size: elem(style, 0)
     ) <= width
   end
 
   defp parse_and_validate_options!(options) do
-    raw = parse_options(options, @initial_opts)
+    {x, y, width, font, resource_name, raw_size, raw_line_height, raw_height, raw_font_instance,
+     raw_overflow, raw_align, raw_color, raw_direction, raw_multiline, raw_prewrapped,
+     raw_kerning, raw_ligatures} = parse_options(options, @empty_opts)
 
-    validate_required_value!(raw.x, :x)
-    validate_required_value!(raw.y, :y)
-    validate_required_value!(raw.width, :width)
-    validate_required_value!(raw.font, :font)
-    validate_required_value!(raw.resource_name, :resource_name)
+    validate_required_value!(x, :x)
+    validate_required_value!(y, :y)
+    validate_required_value!(width, :width)
+    validate_required_value!(font, :font)
+    validate_required_value!(resource_name, :resource_name)
 
-    validate_number!(:x, raw.x)
-    validate_number!(:y, raw.y)
-    validate_resource_name!(raw.resource_name)
-    validate_positive_number!(:width, raw.width)
+    validate_number!(:x, x)
+    validate_number!(:y, y)
+    validate_resource_name!(resource_name)
+    validate_positive_number!(:width, width)
 
-    size = resolve_default(raw.size, @default_size)
-    validate_positive_number!(:size, size)
+    size = resolve_positive_number!(:size, raw_size, @default_size)
+    line_height = resolve_line_height!(raw_line_height, size)
+    height = resolve_optional_positive_number!(:height, raw_height)
+    align = resolve_alignment!(raw_align)
+    direction = resolve_direction!(raw_direction)
+    validate_single_line!(raw_multiline)
+    kerning = resolve_boolean!(:kerning, raw_kerning)
+    ligatures = resolve_boolean!(:ligatures, raw_ligatures)
 
-    line_height = resolve_default(raw.line_height, size * 1.2)
-    validate_positive_number!(:line_height, line_height)
+    color = if raw_color == :missing, do: @default_color, else: raw_color
+    font_instance = if raw_font_instance == :missing, do: nil, else: raw_font_instance
+    overflow = if raw_overflow == :missing, do: :clip, else: raw_overflow
+    prewrapped_lines = if raw_prewrapped == :missing, do: nil, else: raw_prewrapped
 
-    height = resolve_default(raw.height, nil)
-    validate_optional_positive_number!(:height, height)
-
-    align = resolve_default(raw.align, @default_align)
-    validate_alignment!(align)
-
-    direction = resolve_default(raw.direction, @default_direction)
-    validate_direction!(direction)
-
-    validate_single_line!(raw.multiline)
-
-    kerning = resolve_default(raw.kerning, false)
-    validate_boolean!(:kerning, kerning)
-
-    ligatures = resolve_default(raw.ligatures, false)
-    validate_boolean!(:ligatures, ligatures)
-
-    %{
-      raw
-      | size: size,
-        line_height: line_height,
-        height: height,
-        align: align,
-        direction: direction,
-        color: resolve_default(raw.color, @default_color),
-        font_instance: resolve_default(raw.font_instance, nil),
-        overflow: resolve_default(raw.overflow, :clip),
-        prewrapped_lines: resolve_default(raw.prewrapped_lines, nil),
-        kerning: kerning,
-        ligatures: ligatures
-    }
+    {{x, y, width, height, line_height}, {font, font_instance, resource_name},
+     {size, align, color, direction, overflow, prewrapped_lines, kerning, ligatures}}
   end
-
-  defp resolve_default(:missing, default), do: default
-  defp resolve_default(value, _default), do: value
 
   defp parse_options([], acc), do: acc
 
-  defp parse_options([{key, value} | rest], acc) when is_map_key(acc, key) do
-    if Map.fetch!(acc, key) == :missing do
-      parse_options(rest, Map.put(acc, key, value))
-    else
-      parse_options(rest, acc)
-    end
+  defp parse_options([{key, value} | rest], acc) do
+    parse_options(rest, put_opt(key, value, acc))
   end
 
   defp parse_options([_other | rest], acc), do: parse_options(rest, acc)
+
+  defp put_opt(:x, v, {:missing, y, w, f, r, s, lh, h, fi, o, a, c, d, m, p, k, l}),
+    do: {v, y, w, f, r, s, lh, h, fi, o, a, c, d, m, p, k, l}
+
+  defp put_opt(:y, v, {x, :missing, w, f, r, s, lh, h, fi, o, a, c, d, m, p, k, l}),
+    do: {x, v, w, f, r, s, lh, h, fi, o, a, c, d, m, p, k, l}
+
+  defp put_opt(:width, v, {x, y, :missing, f, r, s, lh, h, fi, o, a, c, d, m, p, k, l}),
+    do: {x, y, v, f, r, s, lh, h, fi, o, a, c, d, m, p, k, l}
+
+  defp put_opt(:font, v, {x, y, w, :missing, r, s, lh, h, fi, o, a, c, d, m, p, k, l}),
+    do: {x, y, w, v, r, s, lh, h, fi, o, a, c, d, m, p, k, l}
+
+  defp put_opt(:resource_name, v, {x, y, w, f, :missing, s, lh, h, fi, o, a, c, d, m, p, k, l}),
+    do: {x, y, w, f, v, s, lh, h, fi, o, a, c, d, m, p, k, l}
+
+  defp put_opt(:size, v, {x, y, w, f, r, :missing, lh, h, fi, o, a, c, d, m, p, k, l}),
+    do: {x, y, w, f, r, v, lh, h, fi, o, a, c, d, m, p, k, l}
+
+  defp put_opt(:line_height, v, {x, y, w, f, r, s, :missing, h, fi, o, a, c, d, m, p, k, l}),
+    do: {x, y, w, f, r, s, v, h, fi, o, a, c, d, m, p, k, l}
+
+  defp put_opt(:height, v, {x, y, w, f, r, s, lh, :missing, fi, o, a, c, d, m, p, k, l}),
+    do: {x, y, w, f, r, s, lh, v, fi, o, a, c, d, m, p, k, l}
+
+  defp put_opt(key, v, acc), do: put_style_opt(key, v, acc)
+
+  defp put_style_opt(
+         :font_instance,
+         v,
+         {x, y, w, f, r, s, lh, h, :missing, o, a, c, d, m, p, k, l}
+       ),
+       do: {x, y, w, f, r, s, lh, h, v, o, a, c, d, m, p, k, l}
+
+  defp put_style_opt(:overflow, v, {x, y, w, f, r, s, lh, h, fi, :missing, a, c, d, m, p, k, l}),
+    do: {x, y, w, f, r, s, lh, h, fi, v, a, c, d, m, p, k, l}
+
+  defp put_style_opt(:align, v, {x, y, w, f, r, s, lh, h, fi, o, :missing, c, d, m, p, k, l}),
+    do: {x, y, w, f, r, s, lh, h, fi, o, v, c, d, m, p, k, l}
+
+  defp put_style_opt(:color, v, {x, y, w, f, r, s, lh, h, fi, o, a, :missing, d, m, p, k, l}),
+    do: {x, y, w, f, r, s, lh, h, fi, o, a, v, d, m, p, k, l}
+
+  defp put_style_opt(:direction, v, {x, y, w, f, r, s, lh, h, fi, o, a, c, :missing, m, p, k, l}),
+    do: {x, y, w, f, r, s, lh, h, fi, o, a, c, v, m, p, k, l}
+
+  defp put_style_opt(:multiline, v, {x, y, w, f, r, s, lh, h, fi, o, a, c, d, :missing, p, k, l}),
+    do: {x, y, w, f, r, s, lh, h, fi, o, a, c, d, v, p, k, l}
+
+  defp put_style_opt(
+         :prewrapped_lines,
+         v,
+         {x, y, w, f, r, s, lh, h, fi, o, a, c, d, m, :missing, k, l}
+       ),
+       do: {x, y, w, f, r, s, lh, h, fi, o, a, c, d, m, v, k, l}
+
+  defp put_style_opt(:kerning, v, {x, y, w, f, r, s, lh, h, fi, o, a, c, d, m, p, :missing, l}),
+    do: {x, y, w, f, r, s, lh, h, fi, o, a, c, d, m, p, v, l}
+
+  defp put_style_opt(:ligatures, v, {x, y, w, f, r, s, lh, h, fi, o, a, c, d, m, p, k, :missing}),
+    do: {x, y, w, f, r, s, lh, h, fi, o, a, c, d, m, p, k, v}
+
+  defp put_style_opt(_key, _v, acc), do: acc
 
   defp validate_required_value!(:missing, option) do
     raise ArgumentError, "missing required text box option #{inspect(option)}"
@@ -345,25 +407,48 @@ defmodule PaperForge.Graphics.TextBox do
 
   defp validate_required_value!(_value, _option), do: :ok
 
-  defp validate_positive_number!(
-         _name,
-         value
-       )
-       when is_number(value) and value > 0 do
-    :ok
-  end
+  defp validate_positive_number!(_name, value) when is_number(value) and value > 0, do: :ok
 
-  defp validate_positive_number!(
-         name,
-         value
-       ) do
+  defp validate_positive_number!(name, value) do
     raise ArgumentError,
           "#{name} must be greater than zero, received: " <>
             inspect(value)
   end
 
-  defp validate_optional_positive_number!(_name, nil), do: :ok
-  defp validate_optional_positive_number!(name, value), do: validate_positive_number!(name, value)
+  defp resolve_positive_number!(_name, :missing, default), do: default
+
+  defp resolve_positive_number!(_name, value, _default)
+       when is_number(value) and value > 0,
+       do: value
+
+  defp resolve_positive_number!(name, value, _default) do
+    raise ArgumentError,
+          "#{name} must be greater than zero, received: " <>
+            inspect(value)
+  end
+
+  defp resolve_line_height!(:missing, size), do: size * 1.2
+
+  defp resolve_line_height!(value, _size) when is_number(value) and value > 0, do: value
+
+  defp resolve_line_height!(value, _size) do
+    raise ArgumentError,
+          "line_height must be greater than zero, received: " <>
+            inspect(value)
+  end
+
+  defp resolve_optional_positive_number!(_name, :missing), do: nil
+  defp resolve_optional_positive_number!(_name, nil), do: nil
+
+  defp resolve_optional_positive_number!(_name, value)
+       when is_number(value) and value > 0,
+       do: value
+
+  defp resolve_optional_positive_number!(name, value) do
+    raise ArgumentError,
+          "#{name} must be greater than zero, received: " <>
+            inspect(value)
+  end
 
   defp validate_number!(_name, value) when is_number(value), do: :ok
 
@@ -381,21 +466,25 @@ defmodule PaperForge.Graphics.TextBox do
             inspect(resource_name)
   end
 
-  defp validate_alignment!(alignment)
-       when alignment in [:left, :center, :right, :justify],
-       do: :ok
+  defp resolve_alignment!(:missing), do: @default_align
 
-  defp validate_alignment!(alignment) do
+  defp resolve_alignment!(alignment)
+       when alignment in [:left, :center, :right, :justify],
+       do: alignment
+
+  defp resolve_alignment!(alignment) do
     raise ArgumentError,
           "unsupported text alignment #{inspect(alignment)}. " <>
             "Expected :left, :center, :right, or :justify"
   end
 
-  defp validate_direction!(direction)
-       when direction in [:ltr, :rtl, :auto],
-       do: :ok
+  defp resolve_direction!(:missing), do: @default_direction
 
-  defp validate_direction!(direction) do
+  defp resolve_direction!(direction)
+       when direction in [:ltr, :rtl, :auto],
+       do: direction
+
+  defp resolve_direction!(direction) do
     raise ArgumentError,
           "unsupported text direction #{inspect(direction)}. " <>
             "Expected :ltr, :rtl, or :auto"
@@ -408,9 +497,10 @@ defmodule PaperForge.Graphics.TextBox do
     raise ArgumentError, "use PaperForge.Graphics.TextBox for multiline text"
   end
 
-  defp validate_boolean!(_name, value) when is_boolean(value), do: :ok
+  defp resolve_boolean!(_name, :missing), do: false
+  defp resolve_boolean!(_name, value) when is_boolean(value), do: value
 
-  defp validate_boolean!(name, value) do
+  defp resolve_boolean!(name, value) do
     raise ArgumentError, "#{name} must be a boolean, received: #{inspect(value)}"
   end
 end

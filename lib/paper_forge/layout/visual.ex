@@ -19,28 +19,47 @@ defmodule PaperForge.Layout.Visual do
 
   @justify_modes [:start, :center, :end, :space_between, :space_around, :space_evenly]
   @border_styles [:solid, :dashed, :dotted]
+  @nonnegative_style_keys [
+    :border_width,
+    :border_radius,
+    :space_after,
+    :space_before,
+    :margin_top,
+    :margin_bottom,
+    :row_gap
+  ]
+  @border_side_keys [:border_top, :border_right, :border_bottom, :border_left]
   @gradient_steps 24
 
   def measure(%Block{content: kind} = block, available, document) when kind in @kinds do
     opts = defaults(kind, block.options)
-    {pad_top, pad_right, pad_bottom, pad_left} = resolve_padding!(opts)
+    opts_map = opts_to_map(opts)
+    {pad_top, pad_right, pad_bottom, pad_left} = resolve_padding!(opts_map)
     pad_x = pad_left + pad_right
     pad_y = pad_top + pad_bottom
-    gap = nonnegative!(Keyword.get(opts, :gap, 12), :gap)
-    width = width!(kind, opts, block.children, available, document)
+    gap = nonnegative!(Map.get(opts_map, :gap, 12), :gap)
+    width = width!(kind, opts, opts_map, pad_x, block.children, available, document)
     inner = width - pad_x
     if inner <= 0, do: raise(ArgumentError, "visual padding consumes the available width")
-    validate_style!(opts)
-    children = inherit(kind, block.children, opts)
-    {items, natural} = contents(kind, children, inner, gap, opts, document)
-    min_height = Keyword.get(opts, :min_height, 0)
-    height = Keyword.get(opts, :height, max(min_height, natural + pad_y))
+    validate_style!(opts_map)
+    children = inherit(kind, block.children, opts_map)
+    {flow_children, anchored_children} = split_anchored_children(kind, children)
+    {items, natural} = contents(kind, flow_children, inner, gap, opts, opts_map, document)
+    min_height = Map.get(opts_map, :min_height, 0)
+    height = Map.get(opts_map, :height, max(min_height, natural + pad_y))
     positive!(height, :height)
 
     if height + 0.001 < natural + pad_y,
       do: raise(ArgumentError, "visual height is smaller than its content")
 
-    items = append_anchored_items(kind, items, children, {inner, height - pad_y}, opts, document)
+    items =
+      case anchored_children do
+        [] ->
+          items
+
+        anchored ->
+          items ++ Enum.map(anchored, &measure_anchored(&1, inner, height - pad_y, document))
+      end
 
     %{
       kind: kind,
@@ -49,9 +68,20 @@ defmodule PaperForge.Layout.Visual do
       padding: pad_left,
       padding_sides: {pad_top, pad_right, pad_bottom, pad_left},
       items: items,
-      options: opts
+      options: opts,
+      opts_map: opts_map,
+      extended_decoration: extended_decoration_map?(opts_map)
     }
   end
+
+  defp opts_to_map(opts), do: opts_to_map(opts, %{})
+  defp opts_to_map([], acc), do: acc
+
+  defp opts_to_map([{key, _value} | rest], acc) when is_map_key(acc, key),
+    do: opts_to_map(rest, acc)
+
+  defp opts_to_map([{key, value} | rest], acc),
+    do: opts_to_map(rest, Map.put(acc, key, value))
 
   defp defaults(kind, opts) when kind in [:badge, :button] do
     Keyword.merge(
@@ -69,32 +99,36 @@ defmodule PaperForge.Layout.Visual do
   defp defaults(:box, opts), do: Keyword.put_new(opts, :padding, 14)
   defp defaults(_, opts), do: opts
 
-  defp width!(kind, opts, children, available, document) do
-    default = default_visual_width(kind, opts, children, available, document)
-
+  defp width!(kind, opts, opts_map, pad_x, children, available, document) do
     width =
-      case Keyword.get(opts, :width, default) do
-        :intrinsic -> intrinsic_box_width(opts, children, available, document)
-        other -> resolve_width_option(other, available)
+      case Map.fetch(opts_map, :width) do
+        :error ->
+          default_visual_width(kind, opts, opts_map, pad_x, children, available, document)
+
+        {:ok, :intrinsic} ->
+          intrinsic_box_width(opts, opts_map, pad_x, children, available, document)
+
+        {:ok, other} ->
+          resolve_width_option(other, available)
       end
 
     if width > available + 0.001, do: raise(ArgumentError, "visual width exceeds available width")
     width
   end
 
-  defp default_visual_width(:icon, opts, _children, _available, _document),
-    do: Keyword.get(opts, :size, 24)
+  defp default_visual_width(:icon, _opts, opts_map, _pad_x, _children, _available, _document),
+    do: Map.get(opts_map, :size, 24)
 
-  defp default_visual_width(kind, opts, children, available, document)
+  defp default_visual_width(kind, opts, opts_map, pad_x, children, available, document)
        when kind in [:badge, :button],
-       do: intrinsic_box_width(opts, children, available, document)
+       do: intrinsic_box_width(opts, opts_map, pad_x, children, available, document)
 
-  defp default_visual_width(_kind, _opts, _children, available, _document), do: available
+  defp default_visual_width(_kind, _opts, _opts_map, _pad_x, _children, available, _document),
+    do: available
 
-  defp intrinsic_box_width(opts, children, available, document) do
-    {_pt, pad_r, _pb, pad_l} = resolve_padding!(opts)
+  defp intrinsic_box_width(opts, opts_map, pad_x, children, available, document) do
     content_w = children_intrinsic_width(children, opts, document)
-    min(available, max(1.0, content_w + pad_l + pad_r + 2 + icon_width(opts)))
+    min(available, max(1.0, content_w + pad_x + 2 + icon_width(opts_map)))
   end
 
   defp children_intrinsic_width([], _opts, _document), do: 0.0
@@ -162,35 +196,30 @@ defmodule PaperForge.Layout.Visual do
     end
   end
 
-  defp contents(kind, children, width, gap, opts, doc)
+  defp contents(kind, children, width, gap, _opts, opts_map, doc)
        when kind in [:box, :column, :badge, :button] do
-    if kind in [:badge, :button] and Keyword.has_key?(opts, :icon) do
-      inline_icon(children, width, opts, doc)
+    if kind in [:badge, :button] and is_map_key(opts_map, :icon) do
+      inline_icon(children, width, opts_map, doc)
     else
-      flow_children =
-        if kind in [:box, :column],
-          do: Enum.reject(children, &anchored_child?/1),
-          else: children
-
-      flow_children = Enum.intersperse(flow_children, Block.new(:spacer, gap))
+      flow_children = Enum.intersperse(children, Block.new(:spacer, gap))
       {placements, height} = Engine.measure_fragment(flow_children, width, doc)
       {[%{x: 0, y: 0, width: width, height: height, placements: placements}], height}
     end
   end
 
-  defp contents(:row, children, width, gap, opts, doc) do
-    if Keyword.get(opts, :flex_wrap, false) do
-      contents_flex_wrap(children, width, gap, opts, doc)
+  defp contents(:row, children, width, gap, _opts, opts_map, doc) do
+    if Map.get(opts_map, :flex_wrap, false) do
+      contents_flex_wrap(children, width, gap, opts_map, doc)
     else
-      contents_grid(:row, children, width, gap, opts, doc)
+      contents_grid(:row, children, width, gap, opts_map, doc)
     end
   end
 
-  defp contents(:block_grid, children, width, gap, opts, doc) do
-    contents_grid(:block_grid, children, width, gap, opts, doc)
+  defp contents(:block_grid, children, width, gap, _opts, opts_map, doc) do
+    contents_grid(:block_grid, children, width, gap, opts_map, doc)
   end
 
-  defp contents(:overlay, children, width, _gap, _opts, doc) do
+  defp contents(:overlay, children, width, _gap, _opts, _opts_map, doc) do
     items =
       Enum.map(children, fn child ->
         x = nonnegative!(Keyword.get(child.options, :offset_x, 0), :offset_x)
@@ -203,11 +232,11 @@ defmodule PaperForge.Layout.Visual do
     {items, items |> Enum.map(&(&1.y + &1.height)) |> Enum.max(fn -> 0 end)}
   end
 
-  defp contents(kind, children, width, _gap, opts, _doc)
+  defp contents(kind, children, width, _gap, _opts, opts_map, _doc)
        when kind in [:shape, :icon, :framed_image] do
-    height = Keyword.get(opts, :height, if(kind == :icon, do: width, else: 100))
+    height = Map.get(opts_map, :height, if(kind == :icon, do: width, else: 100))
     positive!(height, :height)
-    caption = Keyword.get(opts, :caption)
+    caption = Map.get(opts_map, :caption)
     # Captions are ordinary measured children appended by the declarative compiler.
     if caption && kind == :framed_image,
       do: raise(ArgumentError, "use a column with a caption paragraph around framed_image")
@@ -215,16 +244,16 @@ defmodule PaperForge.Layout.Visual do
     {children, height}
   end
 
-  defp contents_grid(kind, children, width, gap, opts, doc) do
-    count = if kind == :row, do: max(length(children), 1), else: Keyword.get(opts, :columns, 2)
+  defp contents_grid(kind, children, width, gap, opts_map, doc) do
+    count = if kind == :row, do: max(length(children), 1), else: Map.get(opts_map, :columns, 2)
 
     unless is_integer(count) and count > 0 and count <= 64,
       do: raise(ArgumentError, "columns must be an integer from 1 to 64")
 
-    widths = resolve_column_widths!(opts, width, gap, count)
-    justify = if kind == :row, do: Keyword.get(opts, :justify, :start), else: :start
+    widths = resolve_column_widths!(opts_map, width, gap, count)
+    justify = if kind == :row, do: Map.get(opts_map, :justify, :start), else: :start
     {start_x, step_gap} = row_x_and_gap(justify, width, widths, gap, count)
-    alignment = Keyword.get(opts, :valign, :top)
+    alignment = Map.get(opts_map, :valign, :top)
 
     grid_rows =
       if kind == :block_grid and Enum.any?(children, &has_grid_col_span?/1) do
@@ -316,25 +345,25 @@ defmodule PaperForge.Layout.Visual do
 
   defp normalize_grid_col_span(_span, _count), do: 1
 
-  defp icon_width(opts) do
-    if Keyword.has_key?(opts, :icon),
+  defp icon_width(opts_map) do
+    if is_map_key(opts_map, :icon),
       do:
-        positive!(Keyword.get(opts, :icon_size, 14), :icon_size) +
-          nonnegative!(Keyword.get(opts, :icon_gap, 6), :icon_gap),
+        positive!(Map.get(opts_map, :icon_size, 14), :icon_size) +
+          nonnegative!(Map.get(opts_map, :icon_gap, 6), :icon_gap),
       else: 0
   end
 
-  defp inline_icon(children, width, opts, doc) do
-    size = positive!(Keyword.get(opts, :icon_size, 14), :icon_size)
-    occupied = icon_width(opts)
+  defp inline_icon(children, width, opts_map, doc) do
+    size = positive!(Map.get(opts_map, :icon_size, 14), :icon_size)
+    occupied = icon_width(opts_map)
     if width <= occupied, do: raise(ArgumentError, "button is too narrow for its icon")
 
     icon =
       Block.new(:visual, :icon,
-        source: Keyword.fetch!(opts, :icon),
+        source: Map.fetch!(opts_map, :icon),
         width: size,
         height: size,
-        color: Keyword.get(opts, :color, Color.black()),
+        color: Map.get(opts_map, :color, Color.black()),
         space_after: 0
       )
 
@@ -360,15 +389,37 @@ defmodule PaperForge.Layout.Visual do
      ], height}
   end
 
-  defp inherit(kind, children, opts) do
-    defaults = Keyword.take(opts, [:font, :size, :color, :line_height])
+  defp inherit(_kind, [], _opts_map), do: []
+
+  defp inherit(kind, children, opts_map) do
+    defaults =
+      []
+      |> maybe_put_inherited(opts_map, :line_height)
+      |> maybe_put_inherited(opts_map, :color)
+      |> maybe_put_inherited(opts_map, :size)
+      |> maybe_put_inherited(opts_map, :font)
 
     defaults =
       if kind in [:badge, :button],
-        do: Keyword.merge([space_before: 0, space_after: 0], defaults),
+        do: [{:space_before, 0}, {:space_after, 0} | defaults],
         else: defaults
 
-    Enum.map(children, fn block -> %{block | options: Keyword.merge(defaults, block.options)} end)
+    case defaults do
+      [] ->
+        children
+
+      _ ->
+        Enum.map(children, fn block ->
+          %{block | options: Keyword.merge(defaults, block.options)}
+        end)
+    end
+  end
+
+  defp maybe_put_inherited(acc, opts_map, key) do
+    case opts_map do
+      %{^key => value} -> [{key, value} | acc]
+      _ -> acc
+    end
   end
 
   defp align_cell(cell, :stretch, y, row_height) do
@@ -390,63 +441,72 @@ defmodule PaperForge.Layout.Visual do
   end
 
   def render(page, plan, x, y, document) do
-    opts = plan.options
+    opts_map =
+      case plan do
+        %{opts_map: map} -> map
+        _ -> opts_to_map(plan.options)
+      end
+
+    extended? =
+      case plan do
+        %{extended_decoration: flag} -> flag
+        _ -> extended_decoration_map?(opts_map)
+      end
 
     page =
       if plan.kind in [:shape, :framed_image],
         do: page,
-        else: decoration(page, x, y, plan.width, plan.height, opts)
+        else: decoration_map(page, x, y, plan.width, plan.height, opts_map, extended?)
 
-    page =
-      case plan.kind do
-        :shape ->
-          shape(page, x, y, plan.width, plan.height, opts)
+    page = render_plan_body(page, plan, x, y, opts_map, document)
 
-        :icon ->
-          icon(page, x, y, plan.width, plan.height, opts)
-
-        :framed_image ->
-          framed_image(page, plan, x, y)
-
-        _ ->
-          {pad_top, _pad_right, _pad_bottom, pad_left} =
-            Map.get(
-              plan,
-              :padding_sides,
-              {plan.padding, plan.padding, plan.padding, plan.padding}
-            )
-
-          Enum.reduce(plan.items, page, fn item, current ->
-            Engine.render_fragment(
-              current,
-              item.placements,
-              x + pad_left + item.x,
-              y + pad_top + item.y,
-              item.width,
-              document
-            )
-          end)
-      end
-
-    case Keyword.get(opts, :link) do
+    case Map.get(opts_map, :link) do
       nil -> page
       uri -> Page.link(page, uri, x: x, y: y, width: plan.width, height: plan.height)
     end
   end
 
-  defp framed_image(page, plan, x, y) do
-    opts = plan.options
+  defp render_plan_body(page, %{kind: :shape} = plan, x, y, opts_map, _document),
+    do: shape(page, x, y, plan.width, plan.height, opts_map)
+
+  defp render_plan_body(page, %{kind: :icon} = plan, x, y, opts_map, _document),
+    do: icon(page, x, y, plan.width, plan.height, opts_map)
+
+  defp render_plan_body(page, %{kind: :framed_image} = plan, x, y, opts_map, _document),
+    do: framed_image(page, plan, x, y, opts_map)
+
+  defp render_plan_body(page, plan, x, y, _opts_map, document) do
+    {pad_top, _pad_right, _pad_bottom, pad_left} =
+      case plan do
+        %{padding_sides: sides} -> sides
+        _ -> {plan.padding, plan.padding, plan.padding, plan.padding}
+      end
+
+    Enum.reduce(plan.items, page, fn item, current ->
+      Engine.render_fragment(
+        current,
+        item.placements,
+        x + pad_left + item.x,
+        y + pad_top + item.y,
+        item.width,
+        document
+      )
+    end)
+  end
+
+  defp framed_image(page, plan, x, y, opts_map) do
+    shape_kind = Map.get(opts_map, :shape)
 
     radius =
-      if Keyword.get(opts, :shape) == :circle,
+      if shape_kind == :circle,
         do: min(plan.width, plan.height) / 2,
-        else: Keyword.get(opts, :border_radius, 0)
+        else: Map.get(opts_map, :border_radius, 0)
 
-    if Keyword.get(opts, :shape) == :circle and plan.width != plan.height,
+    if shape_kind == :circle and plan.width != plan.height,
       do: raise(ArgumentError, "circular image requires equal width and height")
 
     path = rounded_path(x, y, plan.width, plan.height, radius)
-    source = Keyword.fetch!(opts, :source)
+    source = Map.fetch!(opts_map, :source)
 
     page =
       Page.clip(page, path, fn clipped ->
@@ -455,53 +515,58 @@ defmodule PaperForge.Layout.Visual do
           y: y,
           width: plan.width,
           height: plan.height,
-          fit: Keyword.get(opts, :fit, :cover),
-          focal_point: Keyword.get(opts, :focal_point, {0.5, 0.5})
+          fit: Map.get(opts_map, :fit, :cover),
+          focal_point: Map.get(opts_map, :focal_point, {0.5, 0.5})
         )
       end)
 
-    decoration(
+    chrome_map = opts_map |> Map.delete(:background_color) |> Map.put(:border_radius, radius)
+
+    decoration_map(
       page,
       x,
       y,
       plan.width,
       plan.height,
-      opts |> Keyword.delete(:background_color) |> Keyword.put(:border_radius, radius)
+      chrome_map,
+      extended_decoration_map?(chrome_map)
     )
   end
 
   @doc false
-  def draw_box_chrome(page, x, y, width, height, opts),
-    do: decoration(page, x, y, width, height, opts)
+  def draw_box_chrome(page, x, y, width, height, opts) do
+    opts_map = opts_to_map(opts)
+    decoration_map(page, x, y, width, height, opts_map, extended_decoration_map?(opts_map))
+  end
 
-  defp decoration(page, x, y, width, height, opts) do
-    if extended_decoration?(opts) do
-      extended_decoration(page, x, y, width, height, opts)
+  defp decoration_map(page, x, y, width, height, opts_map, true) do
+    extended_decoration(page, x, y, width, height, opts_map)
+  end
+
+  defp decoration_map(page, x, y, width, height, opts_map, false) do
+    color = Map.get(opts_map, :background_color)
+    border = Map.get(opts_map, :border_width, 0)
+
+    if color || border > 0 do
+      Page.path(page, rounded_path(x, y, width, height, Map.get(opts_map, :border_radius, 0)),
+        fill: not is_nil(color),
+        fill_color: color || Color.white(),
+        stroke: border > 0,
+        stroke_color: Map.get(opts_map, :border_color, Color.gray(0.8)),
+        line_width: border
+      )
     else
-      color = Keyword.get(opts, :background_color)
-      border = Keyword.get(opts, :border_width, 0)
-
-      if color || border > 0 do
-        Page.path(page, rounded_path(x, y, width, height, Keyword.get(opts, :border_radius, 0)),
-          fill: not is_nil(color),
-          fill_color: color || Color.white(),
-          stroke: border > 0,
-          stroke_color: Keyword.get(opts, :border_color, Color.gray(0.8)),
-          line_width: border
-        )
-      else
-        page
-      end
+      page
     end
   end
 
-  defp shape(page, x, y, w, h, opts) do
-    kind = Keyword.get(opts, :shape, :rectangle)
+  defp shape(page, x, y, w, h, opts_map) do
+    kind = Map.get(opts_map, :shape, :rectangle)
 
     path =
       case kind do
         :rectangle ->
-          rounded_path(x, y, w, h, Keyword.get(opts, :border_radius, 0))
+          rounded_path(x, y, w, h, Map.get(opts_map, :border_radius, 0))
 
         :circle ->
           diameter = min(w, h)
@@ -514,22 +579,20 @@ defmodule PaperForge.Layout.Visual do
           [{:move_to, x, y + h / 2}, {:line_to, x + w, y + h / 2}]
 
         :polygon ->
-          polygon_path(Keyword.get(opts, :points, []), x, y, w, h)
+          polygon_path(Map.get(opts_map, :points, []), x, y, w, h)
 
         _ ->
           raise ArgumentError, "unsupported shape"
       end
 
+    border_width = Map.get(opts_map, :border_width, 0)
+
     Page.path(page, path,
       fill: kind != :line,
-      fill_color: Keyword.get(opts, :color, Color.rgb(0.05, 0.45, 0.48)),
-      stroke: kind == :line or Keyword.get(opts, :border_width, 0) > 0,
-      stroke_color: Keyword.get(opts, :border_color, Keyword.get(opts, :color, Color.black())),
-      line_width:
-        if(kind == :line,
-          do: Keyword.get(opts, :line_width, 1),
-          else: Keyword.get(opts, :border_width, 0)
-        )
+      fill_color: Map.get(opts_map, :color, Color.rgb(0.05, 0.45, 0.48)),
+      stroke: kind == :line or border_width > 0,
+      stroke_color: Map.get(opts_map, :border_color, Map.get(opts_map, :color, Color.black())),
+      line_width: if(kind == :line, do: Map.get(opts_map, :line_width, 1), else: border_width)
     )
   end
 
@@ -553,13 +616,13 @@ defmodule PaperForge.Layout.Visual do
   defp polygon_path(_, _, _, _, _),
     do: raise(ArgumentError, "polygon requires at least three points")
 
-  defp icon(page, x, y, w, h, opts) do
-    source = Keyword.fetch!(opts, :source)
+  defp icon(page, x, y, w, h, opts_map) do
+    source = Map.fetch!(opts_map, :source)
 
     svg =
       if String.starts_with?(String.trim_leading(source), "<"),
         do: source,
-        else: icon_svg(source, Keyword.get(opts, :color, Color.rgb(0.05, 0.45, 0.48)))
+        else: icon_svg(source, Map.get(opts_map, :color, Color.rgb(0.05, 0.45, 0.48)))
 
     PaperForge.SVG.render(page, svg, x: x, y: y, width: w, height: h)
   end
@@ -632,113 +695,128 @@ defmodule PaperForge.Layout.Visual do
     ]
   end
 
-  defp validate_style!(opts) do
-    case Keyword.get(opts, :link) do
-      nil ->
-        :ok
-
-      uri when is_binary(uri) and byte_size(uri) > 0 ->
-        unless URI.parse(uri).scheme in ["https", "http", "mailto", "tel"],
-          do: raise(ArgumentError, "unsupported visual link scheme")
-
-      _ ->
-        raise ArgumentError, "visual link must be a nonempty URI"
-    end
-
-    for key <- [
-          :border_width,
-          :border_radius,
-          :space_after,
-          :space_before,
-          :margin_top,
-          :margin_bottom
-        ],
-        do: nonnegative!(Keyword.get(opts, key, 0), key)
-
-    validate_alignments!(opts)
-    validate_extended_style!(opts)
-    validate_layout_flags!(opts)
+  defp validate_style!(opts_map) do
+    Enum.each(opts_map, &validate_style_entry!/1)
   end
 
-  defp validate_layout_flags!(opts) do
-    unless is_boolean(Keyword.get(opts, :flex_wrap, false)),
-      do: raise(ArgumentError, "flex_wrap must be a boolean")
+  defp validate_style_entry!({:link, nil}), do: :ok
 
-    unless is_boolean(Keyword.get(opts, :breakable, false)),
-      do: raise(ArgumentError, "breakable must be a boolean")
-
-    if Keyword.has_key?(opts, :row_gap),
-      do: nonnegative!(Keyword.get(opts, :row_gap), :row_gap)
+  defp validate_style_entry!({:link, uri}) when is_binary(uri) and byte_size(uri) > 0 do
+    unless URI.parse(uri).scheme in ["https", "http", "mailto", "tel"],
+      do: raise(ArgumentError, "unsupported visual link scheme")
   end
 
-  defp validate_alignments!(opts) do
-    unless Keyword.get(opts, :align, :left) in [:left, :center, :right],
-      do: raise(ArgumentError, "invalid visual alignment")
+  defp validate_style_entry!({:link, _}),
+    do: raise(ArgumentError, "visual link must be a nonempty URI")
 
-    unless Keyword.get(opts, :valign, :top) in [:top, :middle, :bottom, :stretch],
-      do: raise(ArgumentError, "invalid visual vertical alignment")
+  defp validate_style_entry!({key, value}) when key in @nonnegative_style_keys,
+    do: nonnegative!(value, key)
 
-    unless Keyword.get(opts, :justify, :start) in @justify_modes,
-      do: raise(ArgumentError, "invalid visual justify")
-  end
+  defp validate_style_entry!({:align, value}) when value in [:left, :center, :right], do: :ok
+  defp validate_style_entry!({:align, _}), do: raise(ArgumentError, "invalid visual alignment")
 
-  defp validate_extended_style!(opts) do
-    unless Keyword.get(opts, :border_style, :solid) in @border_styles,
-      do: raise(ArgumentError, "invalid visual border_style")
+  defp validate_style_entry!({:valign, value}) when value in [:top, :middle, :bottom, :stretch],
+    do: :ok
 
-    validate_opacity!(Keyword.get(opts, :opacity, 1.0))
-    validate_shadow!(Keyword.get(opts, :shadow))
-    validate_gradient!(Keyword.get(opts, :background_gradient))
+  defp validate_style_entry!({:valign, _}),
+    do: raise(ArgumentError, "invalid visual vertical alignment")
 
-    for side <- [:border_top, :border_right, :border_bottom, :border_left] do
-      validate_border_side!(Keyword.get(opts, side), side)
+  defp validate_style_entry!({:justify, value}) when value in @justify_modes, do: :ok
+  defp validate_style_entry!({:justify, _}), do: raise(ArgumentError, "invalid visual justify")
+
+  defp validate_style_entry!({:border_style, value}) when value in @border_styles, do: :ok
+
+  defp validate_style_entry!({:border_style, _}),
+    do: raise(ArgumentError, "invalid visual border_style")
+
+  defp validate_style_entry!({:opacity, value}), do: validate_opacity!(value)
+  defp validate_style_entry!({:shadow, value}), do: validate_shadow!(value)
+  defp validate_style_entry!({:background_gradient, value}), do: validate_gradient!(value)
+
+  defp validate_style_entry!({side, value}) when side in @border_side_keys,
+    do: validate_border_side!(value, side)
+
+  defp validate_style_entry!({:flex_wrap, value}) when is_boolean(value), do: :ok
+
+  defp validate_style_entry!({:flex_wrap, _}),
+    do: raise(ArgumentError, "flex_wrap must be a boolean")
+
+  defp validate_style_entry!({:breakable, value}) when is_boolean(value), do: :ok
+
+  defp validate_style_entry!({:breakable, _}),
+    do: raise(ArgumentError, "breakable must be a boolean")
+
+  defp validate_style_entry!(_other), do: :ok
+
+  defp resolve_padding!(opts_map) do
+    if has_padding_override?(opts_map) do
+      resolve_overridden_padding!(opts_map)
+    else
+      fast_base_padding!(Map.get(opts_map, :padding, 0))
     end
   end
 
-  defp resolve_padding!(opts) do
+  defp has_padding_override?(opts_map) do
+    is_map_key(opts_map, :padding_x) or is_map_key(opts_map, :padding_y) or
+      is_map_key(opts_map, :padding_top) or is_map_key(opts_map, :padding_right) or
+      is_map_key(opts_map, :padding_bottom) or is_map_key(opts_map, :padding_left)
+  end
+
+  defp fast_base_padding!(n) when is_number(n) and n >= 0, do: {n, n, n, n}
+
+  defp fast_base_padding!({v, h}) when is_number(v) and v >= 0 and is_number(h) and h >= 0,
+    do: {v, h, v, h}
+
+  defp fast_base_padding!([v, h]) when is_number(v) and v >= 0 and is_number(h) and h >= 0,
+    do: {v, h, v, h}
+
+  defp fast_base_padding!(other), do: validate_padding_sides!(base_padding_value!(other))
+
+  defp resolve_overridden_padding!(opts_map) do
     {t, r, b, l} =
-      opts
-      |> base_padding!()
-      |> apply_axis_padding(opts)
+      opts_map
+      |> Map.get(:padding, 0)
+      |> base_padding_value!()
+      |> apply_axis_padding(opts_map)
 
-    t = Keyword.get(opts, :padding_top, t)
-    r = Keyword.get(opts, :padding_right, r)
-    b = Keyword.get(opts, :padding_bottom, b)
-    l = Keyword.get(opts, :padding_left, l)
+    t = Map.get(opts_map, :padding_top, t)
+    r = Map.get(opts_map, :padding_right, r)
+    b = Map.get(opts_map, :padding_bottom, b)
+    l = Map.get(opts_map, :padding_left, l)
 
+    validate_padding_sides!({t, r, b, l})
+  end
+
+  defp validate_padding_sides!({t, r, b, l}) do
     {nonnegative!(t, :padding_top), nonnegative!(r, :padding_right),
      nonnegative!(b, :padding_bottom), nonnegative!(l, :padding_left)}
   end
 
-  defp base_padding!(opts) do
-    case Keyword.get(opts, :padding, 0) do
-      n when is_number(n) -> {n, n, n, n}
-      {v, h} -> {v, h, v, h}
-      [v, h] -> {v, h, v, h}
-      {t, r, b, l} -> {t, r, b, l}
-      [t, r, b, l] -> {t, r, b, l}
-      _ -> raise(ArgumentError, "invalid padding")
-    end
-  end
+  defp base_padding_value!(n) when is_number(n), do: {n, n, n, n}
+  defp base_padding_value!({v, h}), do: {v, h, v, h}
+  defp base_padding_value!([v, h]), do: {v, h, v, h}
+  defp base_padding_value!({t, r, b, l}), do: {t, r, b, l}
+  defp base_padding_value!([t, r, b, l]), do: {t, r, b, l}
+  defp base_padding_value!(_), do: raise(ArgumentError, "invalid padding")
 
-  defp apply_axis_padding({t, r, b, l}, opts) do
+  defp apply_axis_padding({t, r, b, l}, opts_map) do
     {t, b} =
-      case Keyword.fetch(opts, :padding_y) do
-        {:ok, py} -> {py, py}
-        :error -> {t, b}
+      case opts_map do
+        %{padding_y: py} -> {py, py}
+        _ -> {t, b}
       end
 
     {l, r} =
-      case Keyword.fetch(opts, :padding_x) do
-        {:ok, px} -> {px, px}
-        :error -> {l, r}
+      case opts_map do
+        %{padding_x: px} -> {px, px}
+        _ -> {l, r}
       end
 
     {t, r, b, l}
   end
 
-  defp resolve_column_widths!(opts, width, gap, count) do
-    case Keyword.fetch(opts, :column_widths) do
+  defp resolve_column_widths!(opts_map, width, gap, count) do
+    case Map.fetch(opts_map, :column_widths) do
       :error ->
         List.duplicate((width - gap * (count - 1)) / count, count)
 
@@ -818,27 +896,29 @@ defmodule PaperForge.Layout.Visual do
     end
   end
 
-  defp extended_decoration?(opts) do
-    Keyword.get(opts, :border_style, :solid) != :solid or
-      Keyword.get(opts, :opacity, 1.0) < 1.0 or
-      Enum.any?(
-        [:shadow, :background_gradient, :border_top, :border_right, :border_bottom, :border_left],
-        &(not is_nil(Keyword.get(opts, &1)))
-      )
+  defp extended_decoration_map?(opts_map) do
+    Map.get(opts_map, :border_style, :solid) != :solid or
+      Map.get(opts_map, :opacity, 1.0) < 1.0 or
+      not is_nil(Map.get(opts_map, :shadow)) or
+      not is_nil(Map.get(opts_map, :background_gradient)) or
+      not is_nil(Map.get(opts_map, :border_top)) or
+      not is_nil(Map.get(opts_map, :border_right)) or
+      not is_nil(Map.get(opts_map, :border_bottom)) or
+      not is_nil(Map.get(opts_map, :border_left))
   end
 
-  defp extended_decoration(page, x, y, width, height, opts) do
-    radius = Keyword.get(opts, :border_radius, 0)
-    opacity = Keyword.get(opts, :opacity, 1.0)
+  defp extended_decoration(page, x, y, width, height, opts_map) do
+    radius = Map.get(opts_map, :border_radius, 0)
+    opacity = Map.get(opts_map, :opacity, 1.0)
 
     page
-    |> maybe_draw_shadow(x, y, width, height, radius, opts)
-    |> draw_box_background(x, y, width, height, radius, opacity, opts)
-    |> draw_box_borders(x, y, width, height, radius, opacity, opts)
+    |> maybe_draw_shadow(x, y, width, height, radius, opts_map)
+    |> draw_box_background(x, y, width, height, radius, opacity, opts_map)
+    |> draw_box_borders(x, y, width, height, radius, opacity, opts_map)
   end
 
-  defp maybe_draw_shadow(page, x, y, width, height, radius, opts) do
-    case Keyword.get(opts, :shadow) do
+  defp maybe_draw_shadow(page, x, y, width, height, radius, opts_map) do
+    case Map.get(opts_map, :shadow) do
       nil ->
         page
 
@@ -857,10 +937,10 @@ defmodule PaperForge.Layout.Visual do
     end
   end
 
-  defp draw_box_background(page, x, y, width, height, radius, opacity, opts) do
-    case Keyword.get(opts, :background_gradient) do
+  defp draw_box_background(page, x, y, width, height, radius, opacity, opts_map) do
+    case Map.get(opts_map, :background_gradient) do
       nil ->
-        case Keyword.get(opts, :background_color) do
+        case Map.get(opts_map, :background_color) do
           nil ->
             page
 
@@ -917,16 +997,16 @@ defmodule PaperForge.Layout.Visual do
     {x + i * step_w, y, step_w + 0.5, height}
   end
 
-  defp draw_box_borders(page, x, y, width, height, radius, opacity, opts) do
+  defp draw_box_borders(page, x, y, width, height, radius, opacity, opts_map) do
     per_side? =
-      Enum.any?(
-        [:border_top, :border_right, :border_bottom, :border_left],
-        &(not is_nil(Keyword.get(opts, &1)))
-      )
+      not is_nil(Map.get(opts_map, :border_top)) or
+        not is_nil(Map.get(opts_map, :border_right)) or
+        not is_nil(Map.get(opts_map, :border_bottom)) or
+        not is_nil(Map.get(opts_map, :border_left))
 
-    default_w = Keyword.get(opts, :border_width, 0)
-    default_c = opts |> Keyword.get(:border_color, Color.gray(0.8)) |> apply_opacity(opacity)
-    default_s = Keyword.get(opts, :border_style, :solid)
+    default_w = Map.get(opts_map, :border_width, 0)
+    default_c = opts_map |> Map.get(:border_color, Color.gray(0.8)) |> apply_opacity(opacity)
+    default_s = Map.get(opts_map, :border_style, :solid)
 
     if per_side? do
       sides = [
@@ -939,7 +1019,7 @@ defmodule PaperForge.Layout.Visual do
       Enum.reduce(sides, page, fn {key, coords}, acc ->
         draw_side_border(
           acc,
-          Keyword.get(opts, key),
+          Map.get(opts_map, key),
           coords,
           default_w,
           default_c,
@@ -1144,12 +1224,12 @@ defmodule PaperForge.Layout.Visual do
 
   defp validate_border_side!(_, side), do: raise(ArgumentError, "invalid #{side} option")
 
-  defp contents_flex_wrap([], _width, _gap, _opts, _doc), do: {[], 0}
+  defp contents_flex_wrap([], _width, _gap, _opts_map, _doc), do: {[], 0}
 
-  defp contents_flex_wrap(children, width, gap, opts, doc) do
-    row_gap = nonnegative!(Keyword.get(opts, :row_gap, gap), :row_gap)
-    justify = Keyword.get(opts, :justify, :start)
-    alignment = Keyword.get(opts, :valign, :top)
+  defp contents_flex_wrap(children, width, gap, opts_map, doc) do
+    row_gap = nonnegative!(Map.get(opts_map, :row_gap, gap), :row_gap)
+    justify = Map.get(opts_map, :justify, :start)
+    alignment = Map.get(opts_map, :valign, :top)
 
     measured =
       Enum.map(children, fn child ->
@@ -1291,25 +1371,55 @@ defmodule PaperForge.Layout.Visual do
     end)
   end
 
-  defp anchored_child?(%Block{options: opts}) do
-    pos = Keyword.get(opts, :position, :static)
-    unless pos in [:static, :absolute], do: raise(ArgumentError, "invalid visual position")
-    pos == :absolute or not is_nil(Keyword.get(opts, :anchor))
-  end
-
-  defp append_anchored_items(kind, items, children, {inner_w, inner_h}, _opts, doc)
-       when kind in [:box, :column] do
-    case Enum.filter(children, &anchored_child?/1) do
-      [] ->
-        items
-
-      anchored ->
-        anchored_items = Enum.map(anchored, &measure_anchored(&1, inner_w, inner_h, doc))
-        items ++ anchored_items
+  defp split_anchored_children(kind, children) when kind in [:box, :column] and children != [] do
+    if any_anchored_child?(children) do
+      partition_anchored_children(children, [], [])
+    else
+      {children, []}
     end
   end
 
-  defp append_anchored_items(_kind, items, _children, _dims, _opts, _doc), do: items
+  defp split_anchored_children(_kind, children), do: {children, []}
+
+  defp any_anchored_child?([]), do: false
+
+  defp any_anchored_child?([child | rest]) do
+    if anchored_child?(child), do: true, else: any_anchored_child?(rest)
+  end
+
+  defp partition_anchored_children([], flow_acc, anchored_acc) do
+    {Enum.reverse(flow_acc), Enum.reverse(anchored_acc)}
+  end
+
+  defp partition_anchored_children([child | rest], flow_acc, anchored_acc) do
+    if anchored_child?(child) do
+      partition_anchored_children(rest, flow_acc, [child | anchored_acc])
+    else
+      partition_anchored_children(rest, [child | flow_acc], anchored_acc)
+    end
+  end
+
+  defp anchored_child?(%Block{options: opts}), do: scan_anchored_opts(opts, :unset, :unset)
+
+  defp scan_anchored_opts([], pos, anchor) do
+    pos = if pos == :unset, do: :static, else: pos
+    unless pos in [:static, :absolute], do: raise(ArgumentError, "invalid visual position")
+    pos == :absolute or (anchor != :unset and not is_nil(anchor))
+  end
+
+  defp scan_anchored_opts(_rest, pos, anchor) when pos != :unset and anchor != :unset do
+    unless pos in [:static, :absolute], do: raise(ArgumentError, "invalid visual position")
+    pos == :absolute or not is_nil(anchor)
+  end
+
+  defp scan_anchored_opts([{:position, val} | rest], :unset, anchor),
+    do: scan_anchored_opts(rest, val, anchor)
+
+  defp scan_anchored_opts([{:anchor, val} | rest], pos, :unset),
+    do: scan_anchored_opts(rest, pos, val)
+
+  defp scan_anchored_opts([_other | rest], pos, anchor),
+    do: scan_anchored_opts(rest, pos, anchor)
 
   defp measure_anchored(child, inner_w, inner_h, doc) do
     validate_anchored_opts!(child.options)

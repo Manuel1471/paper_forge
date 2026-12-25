@@ -19,6 +19,13 @@ defmodule PaperForge.Serializer do
   alias PaperForge.Reference
   alias PaperForge.Stream
 
+  defguardp is_literal_escape_byte(byte)
+            when byte in [?\\, ?(, ?), ?\r, ?\n, ?\t, ?\b, ?\f]
+
+  defguardp is_regular_name_byte(byte)
+            when byte >= 33 and byte <= 126 and
+                   byte not in [?#, ?%, ?(, ?), ?/, ?<, ?>, ?[, ?], ?{, ?}]
+
   @doc false
   @spec prepare_stream(Stream.t()) :: {map(), binary()}
   def prepare_stream(%Stream{} = stream) do
@@ -51,27 +58,11 @@ defmodule PaperForge.Serializer do
       #=> ["(", "Hello", ")"]
   """
   @spec encode(term()) :: iodata()
-  def encode(nil) do
-    "null"
-  end
-
-  def encode(true) do
-    "true"
-  end
-
-  def encode(false) do
-    "false"
-  end
-
-  def encode(value)
-      when is_integer(value) do
-    Integer.to_string(value)
-  end
-
-  def encode(value)
-      when is_float(value) do
-    encode_float(value)
-  end
+  def encode(value) when is_integer(value), do: Integer.to_string(value)
+  def encode(value) when is_float(value), do: encode_float(value)
+  def encode(nil), do: "null"
+  def encode(true), do: "true"
+  def encode(false), do: "false"
 
   def encode({:name, value})
       when is_binary(value) do
@@ -142,26 +133,17 @@ defmodule PaperForge.Serializer do
       Integer.to_string(int)
     else
       bin = :erlang.float_to_binary(value, [:compact, decimals: 6])
-      strip_dot_zero(bin, byte_size(bin))
+      if :binary.last(bin) == ?0, do: strip_dot_zero(bin), else: bin
     end
   end
 
   def encode_float(value) when is_float(value) do
     bin = :erlang.float_to_binary(value, [:compact, decimals: 6])
-    strip_dot_zero(bin, byte_size(bin))
+    if :binary.last(bin) == ?0, do: strip_dot_zero(bin), else: bin
   end
 
-  defp strip_dot_zero("-0.0", _size), do: "0"
-
-  defp strip_dot_zero(bin, size) when size >= 2 do
-    if :binary.at(bin, size - 1) == ?0 and :binary.at(bin, size - 2) == ?. do
-      binary_part(bin, 0, size - 2)
-    else
-      bin
-    end
-  end
-
-  defp strip_dot_zero(bin, _size), do: bin
+  defp strip_dot_zero("-0.0"), do: "0"
+  defp strip_dot_zero(bin), do: binary_part(bin, 0, byte_size(bin) - 2)
 
   defp encode_literal_string(value) do
     [
@@ -344,13 +326,17 @@ defmodule PaperForge.Serializer do
     end
   end
 
-  defp needs_literal_escape?(<<>>), do: false
+  defp needs_literal_escape?(<<a, b, c, d, rest::binary>>)
+       when not is_literal_escape_byte(a) and not is_literal_escape_byte(b) and
+              not is_literal_escape_byte(c) and not is_literal_escape_byte(d),
+       do: needs_literal_escape?(rest)
 
   defp needs_literal_escape?(<<byte, _rest::binary>>)
-       when byte in [?\\, ?(, ?), ?\r, ?\n, ?\t, ?\b, ?\f],
+       when is_literal_escape_byte(byte),
        do: true
 
   defp needs_literal_escape?(<<_byte, rest::binary>>), do: needs_literal_escape?(rest)
+  defp needs_literal_escape?(<<>>), do: false
 
   defp escape_literal_bytes(<<>>, acc), do: acc
 
@@ -397,33 +383,20 @@ defmodule PaperForge.Serializer do
     end
   end
 
-  defp regular_name?(<<>>), do: true
-
-  defp regular_name?(<<byte, rest::binary>>)
-       when byte >= 33 and byte <= 126 and
-              byte not in [?#, ?%, ?(, ?), ?/, ?<, ?>, ?[, ?], ?{, ?}],
+  defp regular_name?(<<a, b, c, d, rest::binary>>)
+       when is_regular_name_byte(a) and is_regular_name_byte(b) and
+              is_regular_name_byte(c) and is_regular_name_byte(d),
        do: regular_name?(rest)
 
+  defp regular_name?(<<byte, rest::binary>>)
+       when is_regular_name_byte(byte),
+       do: regular_name?(rest)
+
+  defp regular_name?(<<>>), do: true
   defp regular_name?(_), do: false
 
   defp hex_digit(nibble) when nibble < 10, do: ?0 + nibble
   defp hex_digit(nibble), do: ?A + nibble - 10
 
-  defp regular_name_byte?(byte) do
-    byte >= 33 and
-      byte <= 126 and
-      byte not in [
-        ?#,
-        ?%,
-        ?(,
-        ?),
-        ?/,
-        ?<,
-        ?>,
-        ?[,
-        ?],
-        ?{,
-        ?}
-      ]
-  end
+  defp regular_name_byte?(byte), do: is_regular_name_byte(byte)
 end

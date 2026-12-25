@@ -2619,7 +2619,7 @@ defmodule PaperForge.Layout.Engine do
 
     page
     |> emit_table_borders(borders, layout)
-    |> emit_table_texts(Enum.reverse(text_ops))
+    |> Page.prepend_operations(text_ops)
   end
 
   defp render_table_rows([], _row_index, page, borders, texts, _layout) do
@@ -2690,7 +2690,7 @@ defmodule PaperForge.Layout.Engine do
       box_h,
       base_opts,
       layout,
-      [{cell_text, options} | acc]
+      [{:text_box, cell_text, options} | acc]
     )
   end
 
@@ -2724,7 +2724,7 @@ defmodule PaperForge.Layout.Engine do
       row_ctx,
       layout,
       page,
-      [{cell_text, options} | acc]
+      [{:text_box, cell_text, options} | acc]
     )
   end
 
@@ -3226,7 +3226,7 @@ defmodule PaperForge.Layout.Engine do
 
     options = if row_style.font, do: [{:font, row_style.font} | options], else: options
     options = if cell.weight, do: [{:weight, cell.weight} | options], else: options
-    {cell_text, options}
+    {:text_box, cell_text, options}
   end
 
   defp table_cell_text_y(cell, row_y, cell_height, text_height, row_style, layout) do
@@ -3245,12 +3245,6 @@ defmodule PaperForge.Layout.Engine do
     do: max(cell_height - text_height - padding, padding)
 
   defp table_cell_top_offset(_cell_height, _text_height, padding, _valign), do: padding
-
-  defp emit_table_texts(page, text_ops) do
-    Enum.reduce(text_ops, page, fn {text, options}, current ->
-      Page.text_box(current, text, options)
-    end)
-  end
 
   defp render_text_background(page, block, placement, y, height) do
     fill_color =

@@ -26,7 +26,7 @@ defmodule PaperForge.Compression do
   def flate(data, level \\ 6)
 
   def flate(data, 6) do
-    binary = IO.iodata_to_binary(data)
+    binary = if is_binary(data), do: data, else: IO.iodata_to_binary(data)
 
     if byte_size(binary) <= @cacheable_input_bytes do
       PerformanceCache.fetch(:flate, binary, fn -> :zlib.compress(binary) end, 512)
@@ -36,7 +36,7 @@ defmodule PaperForge.Compression do
   end
 
   def flate(data, level) when is_integer(level) and level in 0..9 do
-    binary = IO.iodata_to_binary(data)
+    binary = if is_binary(data), do: data, else: IO.iodata_to_binary(data)
 
     if byte_size(binary) <= @cacheable_input_bytes do
       PerformanceCache.fetch(
@@ -75,7 +75,11 @@ defmodule PaperForge.Compression do
       :ok = :zlib.deflateInit(z, level)
       compressed = :zlib.deflate(z, binary, :finish)
       :ok = :zlib.deflateEnd(z)
-      IO.iodata_to_binary(compressed)
+
+      case compressed do
+        [single] -> single
+        chunks -> IO.iodata_to_binary(chunks)
+      end
     after
       :zlib.close(z)
     end

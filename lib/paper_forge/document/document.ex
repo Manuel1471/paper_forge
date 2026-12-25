@@ -36,6 +36,14 @@ defmodule PaperForge.Document do
   @default_compression_level 6
   @default_pdf_version "1.7"
   @font_option_unset :__paper_forge_font_option_unset__
+  @supported_options MapSet.new([
+                       :compress,
+                       :compression_level,
+                       :pdf_version,
+                       :default_font,
+                       :limits,
+                       :theme
+                     ])
   @supported_pdf_versions MapSet.new([
                             "1.0",
                             "1.1",
@@ -522,13 +530,13 @@ defmodule PaperForge.Document do
       when is_list(options) and is_binary(text) do
     primary = resolve_font_key(document, options)
 
-    case Map.get(document.font_fallbacks, primary, []) do
-      [] ->
-        primary
-
-      fallbacks ->
+    case document.font_fallbacks do
+      %{^primary => [_ | _] = fallbacks} ->
         [primary | fallbacks]
         |> Enum.find(primary, &font_supports_text?(document, &1, text))
+
+      _ ->
+        primary
     end
   end
 
@@ -556,6 +564,12 @@ defmodule PaperForge.Document do
       unset_default(weight, :regular),
       unset_default(style, :regular)
     )
+  end
+
+  defp resolve_builtin_font_options(_rest, font, weight, style, _default_font)
+       when font != @font_option_unset and weight != @font_option_unset and
+              style != @font_option_unset do
+    builtin_font_variant(font, weight, style)
   end
 
   defp resolve_builtin_font_options(
@@ -600,6 +614,12 @@ defmodule PaperForge.Document do
     }
   end
 
+  defp extract_font_options(_rest, font, weight, style, _default_font)
+       when font != @font_option_unset and weight != @font_option_unset and
+              style != @font_option_unset do
+    {font, weight, style}
+  end
+
   defp extract_font_options(
          [{:font, value} | rest],
          @font_option_unset,
@@ -637,15 +657,19 @@ defmodule PaperForge.Document do
   defp unset_default(@font_option_unset, default), do: default
   defp unset_default(value, _default), do: value
 
-  defp font_supports_text?(document, font_key, text) do
-    case FontRegistry.fetch(document.font_registry, font_key) do
-      {:ok, %{kind: :truetype} = font} ->
+  defp font_supports_text?(
+         %__MODULE__{font_registry: %FontRegistry{fonts: fonts}},
+         font_key,
+         text
+       ) do
+    case fonts do
+      %{^font_key => %Font{kind: :truetype} = font} ->
         true_type_supports_text?(text, font)
 
-      {:ok, %{kind: :builtin}} ->
+      %{^font_key => %Font{kind: :builtin}} ->
         true
 
-      :error ->
+      _ ->
         false
     end
   end
@@ -806,15 +830,15 @@ defmodule PaperForge.Document do
   """
   @spec register_font(t(), atom()) :: {t(), Font.t()}
   def register_font(
-        %__MODULE__{} = document,
+        %__MODULE__{font_registry: %FontRegistry{fonts: fonts}} = document,
         font_key
       )
       when is_atom(font_key) do
-    case FontRegistry.fetch(document.font_registry, font_key) do
-      {:ok, font} ->
+    case fonts do
+      %{^font_key => font} ->
         {document, font}
 
-      :error ->
+      _ ->
         if Builtin.valid?(font_key) do
           create_and_register_font(document, font_key)
         else
@@ -831,38 +855,40 @@ defmodule PaperForge.Document do
   been used so far.
   """
   @spec use_font_text(t(), atom(), binary()) :: {t(), Font.t()}
-  def use_font_text(%__MODULE__{} = document, font_key, text)
-      when is_atom(font_key) and is_binary(text) do
-    font =
-      FontRegistry.fetch!(
-        document.font_registry,
-        font_key
+  def use_font_text(
+        %__MODULE__{font_registry: %FontRegistry{fonts: fonts}} = document,
+        font_key,
+        text
       )
+      when is_atom(font_key) and is_binary(text) do
+    case fonts do
+      %{^font_key => %Font{kind: :builtin} = font} ->
+        {document, font}
 
-    case font.kind do
-      :truetype ->
-        case collect_used_glyphs(text, font, font_key, font.used_glyphs, false) do
-          {_used_glyphs, false} ->
-            # Repeated text is common in tables and page templates. The subset,
-            # widths, and ToUnicode map are already current in this case.
-            {document, font}
+      %{^font_key => %Font{kind: :truetype} = font} ->
+        use_true_type_font_text(document, font_key, font, text)
 
-          {used_glyphs, true} ->
-            font = %{font | used_glyphs: used_glyphs}
+      _ ->
+        raise ArgumentError, "font #{inspect(font_key)} has not been registered"
+    end
+  end
 
-            document =
-              document
-              |> put_font(font)
-              |> maybe_update_true_type_subset(font)
+  defp use_true_type_font_text(document, font_key, font, text) do
+    case collect_used_glyphs(text, font, font_key, font.used_glyphs, false) do
+      {_used_glyphs, false} ->
+        # Repeated text is common in tables and page templates. The subset,
+        # widths, and ToUnicode map are already current in this case.
+        {document, font}
 
-            {document, font}
-        end
+      {used_glyphs, true} ->
+        font = %{font | used_glyphs: used_glyphs}
 
-      :builtin ->
-        {
-          document,
-          font
-        }
+        document =
+          document
+          |> put_font(font)
+          |> maybe_update_true_type_subset(font)
+
+        {document, font}
     end
   end
 
@@ -905,16 +931,16 @@ defmodule PaperForge.Document do
   """
   @spec register_font(t(), atom(), keyword()) :: t()
   def register_font(
-        %__MODULE__{} = document,
+        %__MODULE__{font_registry: %FontRegistry{fonts: fonts}} = document,
         font_key,
         options
       )
       when is_atom(font_key) and is_list(options) do
-    case FontRegistry.fetch(document.font_registry, font_key) do
-      {:ok, _font} ->
+    case fonts do
+      %{^font_key => _font} ->
         document
 
-      :error ->
+      _ ->
         create_and_register_true_type_font(
           document,
           font_key,
@@ -926,17 +952,17 @@ defmodule PaperForge.Document do
   @doc false
   @spec register_parsed_font(t(), atom(), map(), keyword()) :: t()
   def register_parsed_font(
-        %__MODULE__{} = document,
+        %__MODULE__{font_registry: %FontRegistry{fonts: fonts}} = document,
         font_key,
         parsed_font,
         options \\ []
       )
       when is_atom(font_key) and is_map(parsed_font) and is_list(options) do
-    case FontRegistry.fetch(document.font_registry, font_key) do
-      {:ok, _font} ->
+    case fonts do
+      %{^font_key => _font} ->
         document
 
-      :error ->
+      _ ->
         subset = validate_subset_option!(options)
         data = Map.get(parsed_font, :data) || Map.get(parsed_font, :cff_data) || <<>>
         font_hash = Map.get(parsed_font, :data_hash) || :crypto.hash(:sha256, data)
@@ -1158,19 +1184,25 @@ defmodule PaperForge.Document do
   """
   @spec fetch_object(t(), Reference.t()) ::
           {:ok, Object.t()} | :error
-  def fetch_object(%__MODULE__{} = document, %Reference{object_id: id, generation: generation}) do
-    case Map.fetch(document.objects, id) do
-      {:ok, %Object{generation: ^generation} = object} -> {:ok, object}
+  def fetch_object(
+        %__MODULE__{objects: objects},
+        %Reference{object_id: id, generation: generation}
+      ) do
+    case objects do
+      %{^id => %Object{generation: ^generation} = object} -> {:ok, object}
       _ -> :error
     end
   end
 
   @doc "Fetches an object by reference and raises when missing or its generation differs."
   @spec fetch_object!(t(), Reference.t()) :: Object.t()
-  def fetch_object!(%__MODULE__{} = document, %Reference{} = reference) do
-    case fetch_object(document, reference) do
-      {:ok, object} -> object
-      :error -> raise KeyError, key: reference, term: document.objects
+  def fetch_object!(
+        %__MODULE__{objects: objects},
+        %Reference{object_id: id, generation: generation} = reference
+      ) do
+    case objects do
+      %{^id => %Object{generation: ^generation} = object} -> object
+      _ -> raise KeyError, key: reference, term: objects
     end
   end
 
@@ -2149,14 +2181,11 @@ defmodule PaperForge.Document do
     dictionary
   end
 
-  defp validate_options!(options) do
-    supported_options =
-      MapSet.new([:compress, :compression_level, :pdf_version, :default_font, :limits, :theme])
+  defp validate_options!([]), do: :ok
 
+  defp validate_options!(options) do
     invalid_options =
-      options
-      |> Keyword.keys()
-      |> Enum.reject(&MapSet.member?(supported_options, &1))
+      for {key, _value} <- options, not MapSet.member?(@supported_options, key), do: key
 
     case invalid_options do
       [] ->
