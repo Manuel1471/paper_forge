@@ -11,6 +11,13 @@ Welcome to PaperForge v1.8.0. This guide provides practical rules and patterns f
 - **`PaperForge.Page`**: Precise low-level vector drawing, coordinates, and custom positioning.
 - **`PaperForge.open/2` & `PaperForge.PDF.Editor`**: Unified interoperability to inspect, audit, extract, optimize, and modify existing PDFs.
 
+### Facade Return-Contract Convention
+
+- Every fallible `PaperForge` facade operation exposes `{:ok, result} | {:error, reason}` (or `:ok | {:error, reason}`) paired with a bang `!` variant that raises `ArgumentError`.
+- For `1.x` backwards compatibility, `extract_text/2`, `extract_tables/2`, and `extract_attachments/1` retain their direct return values and `redact/2` remains unchanged; use `fetch_text/2` / `extract_text!/2` and `redact_safe/2` / `redact!/2` for explicit uniform tuple/bang contracts.
+- Prefer `audit/2` / `audit!/2` for deep PDF analysis and `inspect_document/1` / `fetch_inspection/2` for structural inventory instead of the legacy `analyze/1` vs `analyze/2` arity split.
+- All read, extract, audit, redact, split, and `extract_pages` facade functions accept either `%PaperForge.Document{}` or a raw PDF binary.
+
 ## 2. Deprecation Warnings
 
 > [!CAUTION]
