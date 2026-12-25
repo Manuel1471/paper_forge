@@ -736,5 +736,98 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert extracted =~ "Wide Header Span 2"
       assert extracted =~ "Row 4 Wrapped Span 2"
     end
+
+    test "parses counter-reset / counter-increment ops and resolves counter() styles without dynamic atoms" do
+      assert CSS.parse_counter_ops("section", 0) == [{"section", 0}]
+      assert CSS.parse_counter_ops("clause 1 sub 0", 0) == [{"clause", 1}, {"sub", 0}]
+      assert CSS.parse_counter_ops("section", 1) == [{"section", 1}]
+      assert CSS.parse_counter_ops("step 2", 1) == [{"step", 2}]
+      assert CSS.parse_counter_ops("countdown -1", 1) == [{"countdown", -1}]
+      assert CSS.parse_counter_ops("none", 0) == []
+      assert CSS.parse_counter_ops(nil, 0) == []
+
+      counters = %{"clause" => 1, "sub" => 2, "article" => 4, "item" => 27}
+
+      assert CSS.resolve_content(~s["Clause " counter(clause) "." counter(sub) " — "], counters) ==
+               "Clause 1.2 — "
+
+      assert CSS.resolve_content(~s["Article " counter(article, upper-roman) ". "], counters) ==
+               "Article IV. "
+
+      assert CSS.resolve_content(~s["(" counter(article, lower-roman) ") "], counters) == "(iv) "
+      assert CSS.resolve_content(~s[counter(article, upper-alpha) "."], counters) == "D."
+      assert CSS.resolve_content(~s[counter(item, lower-alpha) ")"], counters) == "aa)"
+      assert CSS.resolve_content(~s[counter(missing, decimal)], counters) == "0"
+      assert CSS.resolve_content("none", counters) == ""
+    end
+
+    test "renders CSS custom counters for legal articles and nested subsections to PDF" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          body {
+            counter-reset: clause;
+            font-family: Helvetica, sans-serif;
+            font-size: 10pt;
+          }
+          .article {
+            counter-increment: clause;
+            counter-reset: sub;
+            margin-bottom: 10px;
+          }
+          .article > h2::before {
+            content: "Article " counter(clause, upper-roman) ". ";
+          }
+          .subclause {
+            counter-increment: sub;
+            counter-reset: item;
+          }
+          .subclause::before {
+            content: counter(clause) "." counter(sub) " ";
+          }
+          .subclause::after {
+            content: " [Ref " counter(clause, upper-alpha) "-" counter(sub, lower-roman) "]";
+          }
+          .point {
+            counter-increment: item;
+          }
+          .point::before {
+            content: "(" counter(item, lower-alpha) ") ";
+          }
+        </style>
+      </head>
+      <body>
+        <section class="article">
+          <h2>Definitions</h2>
+          <p class="subclause">Agreement scope and parties.</p>
+          <p class="point">Provider obligations.</p>
+          <p class="point">Customer obligations.</p>
+          <p class="subclause">Effective date and term.</p>
+        </section>
+        <section class="article">
+          <h2>Confidentiality</h2>
+          <p class="subclause">Non-disclosure covenant.</p>
+        </section>
+      </body>
+      </html>
+      """
+
+      assert {:ok, rendered_doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(rendered_doc)
+      assert String.starts_with?(pdf, "%PDF-")
+
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      normalized = String.replace(extracted, ~r/\s+/, " ")
+
+      assert normalized =~ "Article I. Definitions"
+      assert normalized =~ "1.1 Agreement scope and parties. [Ref A-i]"
+      assert normalized =~ "(a) Provider obligations."
+      assert normalized =~ "(b) Customer obligations."
+      assert normalized =~ "1.2 Effective date and term. [Ref A-ii]"
+      assert normalized =~ "Article II. Confidentiality"
+      assert normalized =~ "2.1 Non-disclosure covenant. [Ref B-i]"
+    end
   end
 end

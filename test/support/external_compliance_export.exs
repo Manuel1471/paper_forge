@@ -150,4 +150,76 @@ File.write!(Path.join(out_dir, "pades_signed.pdf"), signed_pdf)
 
 File.write!(Path.join(out_dir, "pades_multi_signed.pdf"), multi_signed_pdf)
 
-IO.puts("Exported 5 external compliance & signature PDFs to #{out_dir}")
+# 6. CFDI 4.0 (México SAT) printable invoice with embedded SAT QR verification code
+cfdi_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<cfdi:Comprobante
+    xmlns:cfdi="http://www.sat.gob.mx/cfd/4"
+    xmlns:tfd="http://www.sat.gob.mx/TimbreFiscalDigital"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    Version="4.0"
+    Serie="A"
+    Folio="1042"
+    Fecha="2026-06-15T14:32:10"
+    FormaPago="03"
+    MetodoPago="PUE"
+    TipoDeComprobante="I"
+    Moneda="MXN"
+    SubTotal="12500.00"
+    Descuento="500.00"
+    Total="13920.00"
+    LugarExpedicion="06600"
+    NoCertificado="00001000000504465028"
+    Sello="MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7V2x9K1pL4mN8qR0tY3uW6zB5cD8eF1gH2iJ3kL4mN5oP6qR7sT8uV9wX0yZ1aB2cD3eF4gH5iJ6kL7mN8oP9qR0sT1uV2wX3yZ4aB5cD6eF7gH8iJ9kL0mN1oP2qR3sT4uV5wX6yZ7aB8cD9eF0gH1iJ2kL3mN4oP5qR6sT7uV8wX9yZ0ABCD1234">
+  <cfdi:Emisor
+      Rfc="EKU9003173C9"
+      Nombre="ESCUELA KEMPER URGATE S.A. DE C.V."
+      RegimenFiscal="601"/>
+  <cfdi:Receptor
+      Rfc="XAXX010101000"
+      Nombre="COMERCIALIZADORA DEL CENTRO S.A. DE C.V."
+      DomicilioFiscalReceptor="44100"
+      RegimenFiscalReceptor="601"
+      UsoCFDI="G03"/>
+  <cfdi:Conceptos>
+    <cfdi:Concepto
+        ClaveProdServ="43232408"
+        Cantidad="2"
+        ClaveUnidad="E48"
+        Unidad="Servicio"
+        Descripcion="Licencia anual de plataforma de facturación electrónica"
+        ValorUnitario="5000.00"
+        Importe="10000.00">
+      <cfdi:Impuestos>
+        <cfdi:Traslados>
+          <cfdi:Traslado Base="10000.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.160000" Importe="1600.00"/>
+        </cfdi:Traslados>
+      </cfdi:Impuestos>
+    </cfdi:Concepto>
+    <cfdi:Concepto
+        ClaveProdServ="81112200"
+        Cantidad="1"
+        ClaveUnidad="E48"
+        Unidad="Servicio"
+        Descripcion="Soporte técnico y timbrado CFDI 4.0"
+        ValorUnitario="2500.00"
+        Importe="2500.00"/>
+  </cfdi:Conceptos>
+  <cfdi:Impuestos TotalImpuestosTrasladados="1920.00"/>
+  <cfdi:Complemento>
+    <tfd:TimbreFiscalDigital
+        Version="1.1"
+        UUID="550E8400-E29B-41D4-A716-446655440000"
+        FechaTimbrado="2026-06-15T14:32:15"
+        RfcProvCertif="SAT970701NN3"
+        SelloCFD="MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7V2x9K1pL4mN8qR0tY3uW6zB5cD8eF1gH2iJ3kL4mN5oP6qR7sT8uV9wX0yZ1aB2cD3eF4gH5iJ6kL7mN8oP9qR0sT1uV2wX3yZ4aB5cD6eF7gH8iJ9kL0mN1oP2qR3sT4uV5wX6yZ7aB8cD9eF0gH1iJ2kL3mN4oP5qR6sT7uV8wX9yZ0ABCD1234"
+        NoCertificadoSAT="00001000000509846663"
+        SelloSAT="QWER9876TYUI5432OPAS1098DFGH7654JKLZ3210XCVB6543NMAS2109QWER8765TYUI4321OPAS0987DFGH6543JKLZ2109XCVB5432NMAS1098QWER7654TYUI3210OPAS9876DFGH5432JKLZ1098XCVB4321NMAS0987SAT98765"/>
+  </cfdi:Complemento>
+</cfdi:Comprobante>
+"""
+
+cfdi_doc = PaperForge.cfdi_invoice!(cfdi_xml)
+File.write!(Path.join(out_dir, "cfdi_4_0.pdf"), PaperForge.to_binary(cfdi_doc))
+
+IO.puts("Exported 6 external compliance & signature PDFs to #{out_dir}")

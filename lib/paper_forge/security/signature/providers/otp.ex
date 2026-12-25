@@ -52,6 +52,9 @@ defmodule PaperForge.Signature.Providers.OTP do
   @oid_ecdsa_sha384 <<0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03>>
   @oid_ecdsa_sha512 <<0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04>>
 
+  @oid_curve_p384 {1, 3, 132, 0, 34}
+  @oid_curve_p521 {1, 3, 132, 0, 35}
+
   @alg_specs %{
     RS256: %{
       key_type: :rsa,
@@ -130,7 +133,7 @@ defmodule PaperForge.Signature.Providers.OTP do
   def sign(pdf, options) when is_binary(pdf) and is_list(options) do
     with :ok <- validate_options(options),
          {:ok, material} <- load_signing_material(options),
-         {:ok, alg_spec} <- resolve_algorithm(options, material.key_type),
+         {:ok, alg_spec} <- resolve_algorithm(options, material),
          {:ok, signed_pdf} <- sign_with_parsed_or_encrypted(pdf, options, material, alg_spec) do
       maybe_apply_auto_ltv(signed_pdf, material, options)
     end
@@ -213,9 +216,8 @@ defmodule PaperForge.Signature.Providers.OTP do
     end
   end
 
-  defp resolve_algorithm(options, key_type) do
-    default_alg = if key_type == :ec, do: :ES256, else: :RS256
-    alg = Keyword.get(options, :alg, default_alg)
+  defp resolve_algorithm(options, %{key_type: key_type, private_key: private_key}) do
+    alg = Keyword.get(options, :alg, default_algorithm(key_type, private_key))
 
     case Map.fetch(@alg_specs, alg) do
       {:ok, %{key_type: ^key_type} = spec} -> {:ok, spec}
@@ -223,6 +225,17 @@ defmodule PaperForge.Signature.Providers.OTP do
       :error -> {:error, {:unsupported_algorithm, alg}}
     end
   end
+
+  defp default_algorithm(:ec, key) when elem(key, 0) == :ECPrivateKey and tuple_size(key) >= 4 do
+    case elem(key, 3) do
+      {:namedCurve, @oid_curve_p384} -> :ES384
+      {:namedCurve, @oid_curve_p521} -> :ES512
+      _ -> :ES256
+    end
+  end
+
+  defp default_algorithm(:ec, _key), do: :ES256
+  defp default_algorithm(:rsa, _key), do: :RS256
 
   # --- PEM Key & Certificate Loading ---
 

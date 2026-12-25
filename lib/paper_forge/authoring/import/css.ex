@@ -290,6 +290,7 @@ defmodule PaperForge.Import.CSS do
       root_vars: %{},
       has_non_root_vars?: false,
       needs_context?: false,
+      has_counters?: false,
       by_id: %{},
       by_class: %{},
       by_tag: %{},
@@ -313,6 +314,7 @@ defmodule PaperForge.Import.CSS do
       has_vars?: acc.has_non_root_vars? or has_root_vars?,
       has_non_root_vars?: acc.has_non_root_vars?,
       needs_context?: acc.needs_context?,
+      has_counters?: acc.has_counters?,
       preresolved?: preresolve?,
       by_id: finalize_bucket_map(acc.by_id, preresolve?, acc.root_vars),
       by_class: finalize_bucket_map(acc.by_class, preresolve?, acc.root_vars),
@@ -347,6 +349,8 @@ defmodule PaperForge.Import.CSS do
     needs_context? =
       acc.needs_context? or chain != [] or compound_needs_context?(subject)
 
+    has_counters? = acc.has_counters? or rule_has_counters?(rule.normal, rule.important)
+
     merged_raw = fast_merge(rule.normal, rule.important)
     by_raw = Map.update(acc.by_raw, raw, merged_raw, &fast_merge(&1, merged_raw))
 
@@ -354,6 +358,7 @@ defmodule PaperForge.Import.CSS do
       acc
       | has_non_root_vars?: has_non_root_vars?,
         needs_context?: needs_context?,
+        has_counters?: has_counters?,
         by_raw: by_raw
     }
 
@@ -386,6 +391,7 @@ defmodule PaperForge.Import.CSS do
         needs_context? =
           acc.needs_context? or chain != [] or compound_needs_context?(subject)
 
+        has_counters? = acc.has_counters? or has_counter_props?(decls)
         by_raw = Map.update(acc.by_raw, trimmed, decls, &fast_merge(&1, decls))
         compact = {:rule, ast, selector_specificity(ast), decls, %{}, idx}
 
@@ -394,6 +400,7 @@ defmodule PaperForge.Import.CSS do
             acc
             | has_non_root_vars?: has_non_root_vars?,
               needs_context?: needs_context?,
+              has_counters?: has_counters?,
               by_raw: by_raw
           },
           subject,
@@ -404,6 +411,14 @@ defmodule PaperForge.Import.CSS do
         acc
     end
   end
+
+  defp rule_has_counters?(normal, important),
+    do: has_counter_props?(normal) or has_counter_props?(important)
+
+  defp has_counter_props?(decls) when map_size(decls) == 0, do: false
+
+  defp has_counter_props?(decls),
+    do: Map.has_key?(decls, "counter-reset") or Map.has_key?(decls, "counter-increment")
 
   defp compound_needs_context?(%{pseudos: pseudos}) do
     Enum.any?(pseudos, &pseudo_needs_context?/1)
@@ -631,6 +646,168 @@ defmodule PaperForge.Import.CSS do
     merged
     |> resolve_style_vars(vars)
     |> normalize_pseudo_content()
+  end
+
+  @doc false
+  @spec parse_counter_ops(binary() | nil, integer()) :: [{binary(), integer()}]
+  def parse_counter_ops(nil, _default_num), do: []
+
+  def parse_counter_ops(value, default_num) when is_binary(value) and is_integer(default_num) do
+    trimmed = String.trim(value)
+
+    if trimmed == "" or String.downcase(trimmed) == "none" do
+      []
+    else
+      trimmed
+      |> String.split(~r/\s+/, trim: true)
+      |> do_parse_counter_ops(default_num, [])
+      |> Enum.reverse()
+    end
+  end
+
+  defp do_parse_counter_ops([], _default_num, acc), do: acc
+
+  defp do_parse_counter_ops([token | rest], default_num, acc) do
+    case Integer.parse(token) do
+      {_num, ""} ->
+        do_parse_counter_ops(rest, default_num, acc)
+
+      _ ->
+        consume_counter_pair(token, rest, default_num, acc)
+    end
+  end
+
+  defp consume_counter_pair(name, [next | rest], default_num, acc) do
+    case Integer.parse(next) do
+      {num, ""} -> do_parse_counter_ops(rest, default_num, [{name, num} | acc])
+      _ -> do_parse_counter_ops([next | rest], default_num, [{name, default_num} | acc])
+    end
+  end
+
+  defp consume_counter_pair(name, [], default_num, acc) do
+    [{name, default_num} | acc]
+  end
+
+  @doc false
+  @spec contains_counter_expr?(binary()) :: boolean()
+  def contains_counter_expr?(value) when is_binary(value) do
+    :binary.match(value, "(") != :nomatch and
+      :binary.match(String.downcase(value), "counter(") != :nomatch
+  end
+
+  @doc false
+  @spec resolve_content(binary() | nil, map()) :: binary()
+  def resolve_content(value, counters \\ %{})
+  def resolve_content(nil, _counters), do: ""
+  def resolve_content("", _counters), do: ""
+
+  def resolve_content(value, counters) when is_binary(value) and is_map(counters) do
+    trimmed = String.trim(value)
+
+    cond do
+      trimmed == "" or String.downcase(trimmed) in ["none", "normal"] ->
+        ""
+
+      contains_counter_expr?(trimmed) ->
+        trimmed
+        |> scan_resolved_content(counters, [])
+        |> Enum.reverse()
+        |> IO.iodata_to_binary()
+
+      true ->
+        strip_quotes(trimmed)
+    end
+  end
+
+  defp scan_resolved_content("", _counters, acc), do: acc
+
+  defp scan_resolved_content(<<ch, rest::binary>>, counters, acc)
+       when ch in [?\s, ?\t, ?\n, ?\r] do
+    scan_resolved_content(rest, counters, acc)
+  end
+
+  defp scan_resolved_content(<<ch, rest::binary>>, counters, acc) when ch in [?", ?'] do
+    {str, remaining} = read_quoted_string(rest, ch, [])
+    scan_resolved_content(remaining, counters, [str | acc])
+  end
+
+  defp scan_resolved_content(bin, counters, acc) do
+    case Regex.run(
+           ~r/^counter\(\s*([a-zA-Z0-9_-]+)(?:\s*,\s*([a-zA-Z0-9_-]+))?\s*\)(.*)$/is,
+           bin
+         ) do
+      [_, name, style, rest] ->
+        val = Map.get(counters, name, 0)
+        formatted = format_counter_value(val, style)
+        scan_resolved_content(rest, counters, [formatted | acc])
+
+      _ ->
+        skip_to_next_resolved_token(bin, counters, acc)
+    end
+  end
+
+  defp skip_to_next_resolved_token(bin, counters, acc) do
+    case String.split(bin, ~r/\s+/, parts: 2) do
+      [_, rest] -> scan_resolved_content(rest, counters, acc)
+      _ -> acc
+    end
+  end
+
+  defp format_counter_value(val, style) when is_binary(style) do
+    case String.downcase(String.trim(style)) do
+      "upper-roman" -> to_roman(val)
+      "lower-roman" -> val |> to_roman() |> String.downcase()
+      "upper-alpha" -> to_alpha(val, ?A)
+      "upper-latin" -> to_alpha(val, ?A)
+      "lower-alpha" -> to_alpha(val, ?a)
+      "lower-latin" -> to_alpha(val, ?a)
+      _ -> Integer.to_string(val)
+    end
+  end
+
+  defp format_counter_value(val, _style), do: Integer.to_string(val)
+
+  @roman_numerals [
+    {1000, "M"},
+    {900, "CM"},
+    {500, "D"},
+    {400, "CD"},
+    {100, "C"},
+    {90, "XC"},
+    {50, "L"},
+    {40, "XL"},
+    {10, "X"},
+    {9, "IX"},
+    {5, "V"},
+    {4, "IV"},
+    {1, "I"}
+  ]
+
+  defp to_roman(n) when is_integer(n) and n >= 1 and n <= 3999 do
+    do_to_roman(n, @roman_numerals, []) |> IO.iodata_to_binary()
+  end
+
+  defp to_roman(n), do: Integer.to_string(n)
+
+  defp do_to_roman(0, _table, acc), do: Enum.reverse(acc)
+
+  defp do_to_roman(n, [{val, sym} | _rest] = table, acc) when n >= val do
+    do_to_roman(n - val, table, [sym | acc])
+  end
+
+  defp do_to_roman(n, [_ | rest], acc), do: do_to_roman(n, rest, acc)
+
+  defp to_alpha(n, base) when is_integer(n) and n >= 1 do
+    do_to_alpha(n, base, []) |> IO.iodata_to_binary()
+  end
+
+  defp to_alpha(n, _base), do: Integer.to_string(n)
+
+  defp do_to_alpha(0, _base, acc), do: acc
+
+  defp do_to_alpha(n, base, acc) do
+    rem_val = rem(n - 1, 26)
+    do_to_alpha(div(n - 1, 26), base, [<<base + rem_val>> | acc])
   end
 
   defp fast_merge(a, b) when map_size(a) == 0, do: b
@@ -2257,8 +2434,20 @@ defmodule PaperForge.Import.CSS do
 
   defp normalize_pseudo_content(styles) do
     case Map.fetch(styles, "content") do
-      {:ok, raw} -> Map.put(styles, "content", strip_quotes(String.trim(raw)))
-      :error -> styles
+      {:ok, raw} ->
+        trimmed = String.trim(raw)
+
+        normalized =
+          cond do
+            String.downcase(trimmed) in ["none", "normal"] -> ""
+            contains_counter_expr?(trimmed) -> trimmed
+            true -> strip_quotes(trimmed)
+          end
+
+        Map.put(styles, "content", normalized)
+
+      :error ->
+        styles
     end
   end
 

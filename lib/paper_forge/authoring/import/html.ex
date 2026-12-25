@@ -435,24 +435,30 @@ defmodule PaperForge.Import.HTML do
   # -- Flow compilation --
 
   defp compile_flow(nodes, indexed, page_options, css_opts) do
-    ctx = %{rules: indexed, css_opts: css_opts}
-    flow = render_nodes(Flow.new(), nodes, ctx, %{})
+    ctx = %{
+      rules: indexed,
+      css_opts: css_opts,
+      counters: %{},
+      has_counters?: Map.get(indexed, :has_counters?, false)
+    }
+
+    {flow, _ctx} = render_nodes(Flow.new(), nodes, ctx, %{})
     {:ok, flow, page_options}
   rescue
     exception in [ArgumentError] -> {:error, Exception.message(exception)}
   end
 
   defp render_nodes(flow, nodes, ctx, inherited) do
-    Enum.reduce(nodes, flow, fn node, current ->
-      render_node(current, node, ctx, inherited, {false, false})
+    Enum.reduce(nodes, {flow, ctx}, fn node, {current, current_ctx} ->
+      render_node(current, node, current_ctx, inherited, {false, false})
     end)
   end
 
   defp render_item_nodes(flow, nodes, ctx, inherited, strip_width?) do
     nodes
     |> Enum.reject(&whitespace_text?/1)
-    |> Enum.reduce(flow, fn node, current ->
-      render_node(current, node, ctx, inherited, {true, strip_width?})
+    |> Enum.reduce({flow, ctx}, fn node, {current, current_ctx} ->
+      render_node(current, node, current_ctx, inherited, {true, strip_width?})
     end)
   end
 
@@ -460,32 +466,61 @@ defmodule PaperForge.Import.HTML do
     trimmed = collapse_and_trim(value)
 
     if trimmed == "" do
-      flow
+      {flow, ctx}
     else
-      Flow.paragraph(
-        flow,
-        trimmed,
-        CSS.to_options(inherited, ctx.css_opts) |> Keyword.put_new(:space_after, 0)
-      )
+      opts = CSS.to_options(inherited, ctx.css_opts) |> Keyword.put_new(:space_after, 0)
+      {Flow.paragraph(flow, trimmed, opts), ctx}
     end
   end
 
-  defp render_node(flow, %{tag: tag}, _ctx, _inherited, _item_mode?)
+  defp render_node(flow, %{tag: tag}, ctx, _inherited, _item_mode?)
        when tag in @ignored_tags,
-       do: flow
+       do: {flow, ctx}
 
   defp render_node(flow, node, ctx, inherited, item_mode?) do
     styles = CSS.styles_for(node, ctx.rules, inherited)
     hidden? = styles["display"] == "none" or styles["visibility"] == "hidden"
 
     if hidden? do
-      flow
+      {flow, ctx}
     else
-      flow
-      |> maybe_page_break(break_before?(styles))
-      |> render_visible_node(node, ctx, styles, item_mode?)
-      |> maybe_page_break(break_after?(styles))
+      ctx = apply_node_counters(ctx, styles)
+
+      {flow, next_ctx} =
+        flow
+        |> maybe_page_break(break_before?(styles))
+        |> render_visible_node(node, ctx, styles, item_mode?)
+
+      {maybe_page_break(flow, break_after?(styles)), next_ctx}
     end
+  end
+
+  defp apply_node_counters(ctx, styles)
+       when is_map_key(styles, "counter-reset") or is_map_key(styles, "counter-increment") do
+    counters =
+      ctx.counters
+      |> apply_counter_reset(styles["counter-reset"])
+      |> apply_counter_increment(styles["counter-increment"])
+
+    %{ctx | counters: counters, has_counters?: true}
+  end
+
+  defp apply_node_counters(ctx, _styles), do: ctx
+
+  defp apply_counter_reset(counters, nil), do: counters
+
+  defp apply_counter_reset(counters, value) do
+    Enum.reduce(CSS.parse_counter_ops(value, 0), counters, fn {name, num}, acc ->
+      Map.put(acc, name, num)
+    end)
+  end
+
+  defp apply_counter_increment(counters, nil), do: counters
+
+  defp apply_counter_increment(counters, value) do
+    Enum.reduce(CSS.parse_counter_ops(value, 1), counters, fn {name, delta}, acc ->
+      Map.update(acc, name, delta, &(&1 + delta))
+    end)
   end
 
   defp maybe_page_break(flow, true), do: Flow.page_break(flow)
@@ -496,43 +531,46 @@ defmodule PaperForge.Import.HTML do
     level_int = String.to_integer(level)
     options = CSS.to_options(styles, ctx.css_opts) |> Keyword.put(:level, level_int)
 
-    if needs_visual_wrapper?(styles) do
-      box_opts =
-        styles
-        |> CSS.to_box_options(ctx.css_opts)
-        |> maybe_put_absolute_intrinsic(styles)
-        |> Keyword.put_new(:padding, 0)
-        |> Keyword.put_new(:gap, 0)
+    rendered =
+      if needs_visual_wrapper?(styles) do
+        box_opts =
+          styles
+          |> CSS.to_box_options(ctx.css_opts)
+          |> maybe_put_absolute_intrinsic(styles)
+          |> Keyword.put_new(:padding, 0)
+          |> Keyword.put_new(:gap, 0)
 
-      inner_opts =
-        Keyword.drop(options, [:space_before, :space_after]) |> Keyword.put(:space_after, 0)
+        inner_opts =
+          Keyword.drop(options, [:space_before, :space_after]) |> Keyword.put(:space_after, 0)
 
-      Flow.box(flow, box_opts, fn inner ->
-        render_heading_body(inner, node, level_int, ctx, styles, inner_opts)
-      end)
-    else
-      render_heading_body(flow, node, level_int, ctx, styles, options)
-    end
+        Flow.box(flow, box_opts, fn inner ->
+          render_heading_body(inner, node, level_int, ctx, styles, inner_opts)
+        end)
+      else
+        render_heading_body(flow, node, level_int, ctx, styles, options)
+      end
+
+    {rendered, ctx}
   end
 
   defp render_visible_node(flow, %{tag: "p"} = node, ctx, styles, _item_mode?) do
-    render_paragraph_node(flow, node, ctx, styles, [])
+    {render_paragraph_node(flow, node, ctx, styles, []), ctx}
   end
 
   defp render_visible_node(flow, %{tag: "figcaption"} = node, ctx, styles, _item_mode?) do
-    render_paragraph_node(flow, node, ctx, styles, size: 9, color: Color.gray(0.35))
+    {render_paragraph_node(flow, node, ctx, styles, size: 9, color: Color.gray(0.35)), ctx}
   end
 
   defp render_visible_node(flow, %{tag: "dt"} = node, ctx, styles, _item_mode?) do
-    render_paragraph_node(flow, node, ctx, styles, weight: :bold, space_after: 2)
+    {render_paragraph_node(flow, node, ctx, styles, weight: :bold, space_after: 2), ctx}
   end
 
   defp render_visible_node(flow, %{tag: "dd"} = node, ctx, styles, _item_mode?) do
-    render_paragraph_node(flow, node, ctx, styles, indent: 18)
+    {render_paragraph_node(flow, node, ctx, styles, indent: 18), ctx}
   end
 
   defp render_visible_node(flow, %{tag: "summary"} = node, ctx, styles, _item_mode?) do
-    render_paragraph_node(flow, node, ctx, styles, weight: :bold, space_after: 4)
+    {render_paragraph_node(flow, node, ctx, styles, weight: :bold, space_after: 4), ctx}
   end
 
   defp render_visible_node(flow, %{tag: "address"} = node, ctx, styles, item_mode?) do
@@ -543,26 +581,27 @@ defmodule PaperForge.Import.HTML do
     options =
       Keyword.merge([indent: 20, color: Color.gray(0.35)], CSS.to_options(styles, ctx.css_opts))
 
-    Flow.paragraph(flow, styled_text(node, styles), options)
+    {Flow.paragraph(flow, styled_text(node, styles), options), ctx}
   end
 
   defp render_visible_node(flow, %{tag: "pre"} = node, ctx, styles, _item_mode?) do
     options = Keyword.merge([font: :courier, size: 8.5], CSS.to_options(styles, ctx.css_opts))
-    Flow.paragraph(flow, styled_text(node, styles), options)
+    {Flow.paragraph(flow, styled_text(node, styles), options), ctx}
   end
 
   defp render_visible_node(flow, %{tag: "hr"}, ctx, styles, _item_mode?) do
-    Flow.divider(flow, divider_options(styles, ctx.css_opts))
+    {Flow.divider(flow, divider_options(styles, ctx.css_opts)), ctx}
   end
 
   defp render_visible_node(flow, %{tag: tag} = node, ctx, styles, _item_mode?)
        when tag in ["ul", "ol"] do
-    items =
+    {items_rev, next_ctx} =
       node.children
       |> Enum.filter(&(&1.tag == "li"))
-      |> Enum.map(fn item ->
-        item_styles = CSS.styles_for(item, ctx.rules, styles)
-        list_item_text(item, ctx, item_styles)
+      |> Enum.reduce({[], ctx}, fn item, {acc, item_ctx} ->
+        item_styles = CSS.styles_for(item, item_ctx.rules, styles)
+        item_ctx = apply_node_counters(item_ctx, item_styles)
+        {[list_item_text(item, item_ctx, item_styles) | acc], item_ctx}
       end)
 
     options =
@@ -570,34 +609,37 @@ defmodule PaperForge.Import.HTML do
       |> CSS.to_options(ctx.css_opts)
       |> Keyword.put(:type, list_type(styles["list-style-type"], tag))
 
-    Flow.list(flow, items, options)
+    {Flow.list(flow, Enum.reverse(items_rev), options), next_ctx}
   end
 
   defp render_visible_node(flow, %{tag: "table"} = node, ctx, styles, _item_mode?) do
     flow = maybe_render_table_caption(flow, node, ctx, styles)
     {columns, rows, css_options} = compile_table(node, ctx, styles)
 
-    Flow.table(
-      flow,
-      columns,
-      rows,
-      imported_table_options(Keyword.merge(CSS.to_options(styles, ctx.css_opts), css_options))
-    )
+    rendered =
+      Flow.table(
+        flow,
+        columns,
+        rows,
+        imported_table_options(Keyword.merge(CSS.to_options(styles, ctx.css_opts), css_options))
+      )
+
+    {rendered, ctx}
   end
 
   defp render_visible_node(flow, %{tag: "img", attrs: %{"src" => src}}, ctx, styles, _item?)
        when is_binary(src) and src != "" do
-    Flow.image(flow, src, CSS.to_options(styles, ctx.css_opts))
+    {Flow.image(flow, src, CSS.to_options(styles, ctx.css_opts)), ctx}
   end
 
-  defp render_visible_node(flow, %{tag: "img"}, _ctx, _styles, _item_mode?), do: flow
+  defp render_visible_node(flow, %{tag: "img"}, ctx, _styles, _item_mode?), do: {flow, ctx}
 
   defp render_visible_node(flow, %{tag: "svg", raw: source}, ctx, styles, _item_mode?)
        when is_binary(source) do
-    Flow.svg(flow, source, CSS.to_options(styles, ctx.css_opts))
+    {Flow.svg(flow, source, CSS.to_options(styles, ctx.css_opts)), ctx}
   end
 
-  defp render_visible_node(flow, %{tag: "svg"}, _ctx, _styles, _item_mode?), do: flow
+  defp render_visible_node(flow, %{tag: "svg"}, ctx, _styles, _item_mode?), do: {flow, ctx}
 
   defp render_visible_node(flow, %{tag: tag} = node, ctx, styles, item_mode?)
        when tag in @container_tags do
@@ -606,20 +648,23 @@ defmodule PaperForge.Import.HTML do
 
   defp render_visible_node(flow, %{tag: tag} = node, ctx, styles, _item_mode?)
        when tag in @inline_tags do
-    if position_absolute?(styles) do
-      box_opts =
-        styles
-        |> CSS.to_box_options(ctx.css_opts)
-        |> maybe_put_absolute_intrinsic(styles)
-        |> Keyword.put_new(:padding, 0)
-        |> Keyword.put_new(:gap, 0)
+    rendered =
+      if position_absolute?(styles) do
+        box_opts =
+          styles
+          |> CSS.to_box_options(ctx.css_opts)
+          |> maybe_put_absolute_intrinsic(styles)
+          |> Keyword.put_new(:padding, 0)
+          |> Keyword.put_new(:gap, 0)
 
-      Flow.box(flow, box_opts, fn inner ->
-        render_inline_group(inner, [node], ctx, styles, {nil, nil})
-      end)
-    else
-      render_inline_group(flow, [node], ctx, styles, {nil, nil})
-    end
+        Flow.box(flow, box_opts, fn inner ->
+          render_inline_group(inner, [node], ctx, styles, {nil, nil})
+        end)
+      else
+        render_inline_group(flow, [node], ctx, styles, {nil, nil})
+      end
+
+    {rendered, ctx}
   end
 
   defp render_visible_node(flow, node, ctx, styles, _item_mode?) do
@@ -740,9 +785,8 @@ defmodule PaperForge.Import.HTML do
       |> Keyword.put_new(:gap, 0)
 
     if styles["flex-direction"] == "column" do
-      Flow.column(flow, box_opts, fn inner ->
-        render_container_children(inner, node, ctx, styles)
-      end)
+      {children_flow, next_ctx} = render_container_children(Flow.new(), node, ctx, styles)
+      {Flow.visual(flow, :column, children_flow, box_opts), next_ctx}
     else
       wrap? = Keyword.get(box_opts, :flex_wrap, false)
 
@@ -752,9 +796,10 @@ defmodule PaperForge.Import.HTML do
       row_opts = maybe_put(box_opts, :column_widths, col_widths)
       strip_child_width? = not is_nil(col_widths)
 
-      Flow.row(flow, row_opts, fn inner ->
-        render_item_nodes(inner, node.children, ctx, styles, strip_child_width?)
-      end)
+      {children_flow, next_ctx} =
+        render_item_nodes(Flow.new(), node.children, ctx, styles, strip_child_width?)
+
+      {Flow.visual(flow, :row, children_flow, row_opts), next_ctx}
     end
   end
 
@@ -770,8 +815,8 @@ defmodule PaperForge.Import.HTML do
       |> Keyword.put_new(:gap, 0)
       |> maybe_put(:column_widths, col_widths)
 
-    children_flow = render_item_nodes(Flow.new(), node.children, ctx, styles, true)
-    Flow.visual(flow, :block_grid, children_flow, grid_opts)
+    {children_flow, next_ctx} = render_item_nodes(Flow.new(), node.children, ctx, styles, true)
+    {Flow.visual(flow, :block_grid, children_flow, grid_opts), next_ctx}
   end
 
   defp render_block_container(flow, node, ctx, styles, {item_mode?, strip_width?}) do
@@ -786,9 +831,8 @@ defmodule PaperForge.Import.HTML do
           |> Keyword.put_new(:padding, 0)
           |> Keyword.put_new(:gap, 0)
 
-        Flow.box(flow, box_opts, fn inner ->
-          render_container_children(inner, node, ctx, styles)
-        end)
+        {children_flow, next_ctx} = render_container_children(Flow.new(), node, ctx, styles)
+        {Flow.visual(flow, :box, children_flow, box_opts), next_ctx}
 
       item_mode? ->
         col_opts =
@@ -798,17 +842,18 @@ defmodule PaperForge.Import.HTML do
           |> Keyword.put_new(:padding, 0)
           |> Keyword.put_new(:gap, 2)
 
-        Flow.column(flow, col_opts, fn inner ->
-          render_container_children(inner, node, ctx, styles)
-        end)
+        {children_flow, next_ctx} = render_container_children(Flow.new(), node, ctx, styles)
+        {Flow.visual(flow, :column, children_flow, col_opts), next_ctx}
 
       true ->
         {margin_top, margin_bottom} = CSS.vertical_margins(styles, ctx.css_opts)
 
-        flow
-        |> maybe_spacer(margin_top)
-        |> render_container_children(node, ctx, styles)
-        |> maybe_spacer(margin_bottom)
+        {flow, next_ctx} =
+          flow
+          |> maybe_spacer(margin_top)
+          |> render_container_children(node, ctx, styles)
+
+        {maybe_spacer(flow, margin_bottom), next_ctx}
     end
   end
 
@@ -826,20 +871,30 @@ defmodule PaperForge.Import.HTML do
     children = node.children
     non_empty = Enum.reject(children, &whitespace_text?/1)
     before_p = pseudo_content(node, :before, ctx, styles)
-    after_p = pseudo_content(node, :after, ctx, styles)
 
     cond do
-      non_empty == [] and is_nil(before_p) and is_nil(after_p) ->
-        flow
+      non_empty == [] ->
+        after_p = pseudo_content(node, :after, ctx, styles)
 
-      non_empty != [] and Enum.all?(non_empty, &inline_or_text?/1) ->
-        render_inline_group(flow, children, ctx, styles, {before_p, after_p})
+        flow =
+          flow
+          |> maybe_render_pseudo_block(before_p, ctx.css_opts)
+          |> maybe_render_pseudo_block(after_p, ctx.css_opts)
+
+        {flow, ctx}
+
+      Enum.all?(non_empty, &inline_or_text?/1) ->
+        after_p = pseudo_content(node, :after, ctx, styles)
+        {render_inline_group(flow, children, ctx, styles, {before_p, after_p}), ctx}
 
       true ->
-        flow
-        |> maybe_render_pseudo_block(before_p, ctx.css_opts)
-        |> render_nodes(children, ctx, styles)
-        |> maybe_render_pseudo_block(after_p, ctx.css_opts)
+        {flow, next_ctx} =
+          flow
+          |> maybe_render_pseudo_block(before_p, ctx.css_opts)
+          |> render_nodes(children, ctx, styles)
+
+        after_p = pseudo_content(node, :after, next_ctx, styles)
+        {maybe_render_pseudo_block(flow, after_p, next_ctx.css_opts), next_ctx}
     end
   end
 
@@ -873,12 +928,23 @@ defmodule PaperForge.Import.HTML do
   defp pseudo_content(node, pseudo, ctx, styles) do
     case CSS.pseudo_styles_for(node, pseudo, ctx.rules, styles) do
       %{"content" => content} = p_styles when is_binary(content) and content != "" ->
-        if p_styles["display"] == "none" or p_styles["visibility"] == "hidden",
-          do: nil,
-          else: p_styles
+        resolve_visible_pseudo(p_styles, content, ctx)
 
       _ ->
         nil
+    end
+  end
+
+  defp resolve_visible_pseudo(p_styles, content, ctx) do
+    if p_styles["display"] == "none" or p_styles["visibility"] == "hidden" do
+      nil
+    else
+      resolved =
+        if CSS.contains_counter_expr?(content),
+          do: CSS.resolve_content(content, ctx.counters),
+          else: content
+
+      if resolved == "", do: nil, else: Map.put(p_styles, "content", resolved)
     end
   end
 

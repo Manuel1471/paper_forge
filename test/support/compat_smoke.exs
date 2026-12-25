@@ -4,6 +4,7 @@
 
 alias PaperForge.{Color, Declarative, Flow, Signature}
 alias PaperForge.Layout.Hyphenation
+alias PaperForge.Signature.Providers.OTP
 
 IO.puts(
   "Running PaperForge compatibility smoke suite on Elixir #{System.version()} / OTP #{System.otp_release()}"
@@ -208,6 +209,7 @@ true = PaperForge.analyze!(reopened).page_count == audit.page_count
 # 8. Pure-OTP PAdES Signing (unencrypted + encrypted PDFs) + Cryptographic Verification + X.509 Trust Store
 {:ok, signed_pdf} =
   Signature.sign(pdf,
+    provider: OTP,
     certificate: {:pkcs8, key_path: key_path, cert_path: cert_path},
     alg: :RS256,
     reason: "CI Compatibility Approval"
@@ -222,6 +224,7 @@ true = sig_res.covers_whole_document?
 
 {:ok, signed_enc_pdf} =
   Signature.sign(enc_pdf,
+    provider: OTP,
     certificate: {:pkcs8, key_path: key_path, cert_path: cert_path},
     alg: :RS256
   )
@@ -294,6 +297,7 @@ true = String.starts_with?(lv_preview.data_uri, "data:application/pdf;base64,")
 # Visible + multiple incremental signatures in pure OTP
 {:ok, vis_signed} =
   Signature.sign(pdf,
+    provider: OTP,
     certificate: {:pkcs8, key_path: key_path, cert_path: cert_path},
     visible: true,
     rect: [36, 36, 236, 96],
@@ -302,6 +306,7 @@ true = String.starts_with?(lv_preview.data_uri, "data:application/pdf;base64,")
 
 {:ok, multi_signed} =
   Signature.sign(vis_signed,
+    provider: OTP,
     certificate: {:pkcs8, key_path: key_path, cert_path: cert_path},
     multiple: true,
     reason: "Second Approval"
@@ -309,6 +314,63 @@ true = String.starts_with?(lv_preview.data_uri, "data:application/pdf;base64,")
 
 {:ok, [s1, s2]} = PaperForge.verify_signatures(multi_signed)
 true = s1.valid? and s2.valid?
+
+# 10. v1.8.0 Runtime Supervision, HTML/CSS Grid + px ratio, Unified Facade & Parallel TextExtractor
+css_cache_pid = Process.whereis(PaperForge.Runtime.CSSCache)
+true = is_pid(css_cache_pid) and Process.alive?(css_cache_pid)
+^css_cache_pid = :ets.info(:paper_forge_css_cache, :owner)
+
+grid_html = """
+<style>
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .banner { grid-column: span 2; padding: 12px; background: #0f172a; color: #ffffff; }
+  .cell { padding: 8px; border: 1px solid #cbd5e1; }
+</style>
+<div class="grid">
+  <div class="banner">Span Banner</div>
+  <div class="cell">Left Column</div>
+  <div class="cell">Right Column</div>
+</div>
+"""
+
+{:ok, rendered_html_doc} = PaperForge.render_html(grid_html, css_px_ratio: 0.75)
+rendered_html_pdf = PaperForge.to_binary(rendered_html_doc)
+true = String.starts_with?(rendered_html_pdf, "%PDF-")
+{:ok, rendered_html_text} = PaperForge.fetch_text(rendered_html_pdf, format: :text)
+true = rendered_html_text =~ "Span Banner"
+true = rendered_html_text =~ "Left Column"
+true = rendered_html_text =~ "Right Column"
+
+{:ok, fetched_text} = PaperForge.fetch_text(pdf, format: :text)
+true = fetched_text =~ "Solstice"
+bang_text = PaperForge.extract_text!(pdf, format: :text)
+true = bang_text == fetched_text
+
+{:ok, inspection} = PaperForge.fetch_inspection(pdf)
+true = inspection.pages == audit.page_count
+
+{:ok, safe_redacted_doc} =
+  PaperForge.redact_safe(pdf, patterns: [:emails], scrub_metadata: true)
+
+safe_redacted_text = PaperForge.extract_text!(safe_redacted_doc, format: :text)
+true = not (safe_redacted_text =~ "ops@solsticegrid.io")
+
+audited = PaperForge.audit!(pdf)
+true = audited.page_count == audit.page_count
+
+streamed_bang_pdf = PaperForge.stream_to_binary!(pages, compression_level: 1)
+true = streamed_bang_pdf == streamed_pdf
+
+optimized_bang = PaperForge.optimize!(edited)
+true = String.starts_with?(PaperForge.to_binary(optimized_bang), "%PDF-")
+
+{:ok, parsed_streamed} = PaperForge.Interoperability.parse_pdf(streamed_pdf)
+seq_default_pages = PaperForge.PDF.TextExtractor.extract(parsed_streamed)
+seq_explicit_pages = PaperForge.PDF.TextExtractor.extract(parsed_streamed, concurrency: 1)
+par_auto_pages = PaperForge.PDF.TextExtractor.extract(parsed_streamed, concurrency: :auto)
+100 = length(seq_default_pages)
+true = seq_default_pages == seq_explicit_pages
+true = seq_default_pages == par_auto_pages
 
 IO.puts(
   "ALL COMPATIBILITY SMOKE CHECKS PASSED on Elixir #{System.version()} / OTP #{System.otp_release()}!"

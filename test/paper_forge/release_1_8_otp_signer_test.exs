@@ -393,4 +393,212 @@ defmodule PaperForge.Release18OTPSignerTest do
       assert result.covers_whole_document? == true
     end
   end
+
+  describe "pure-OTP ECDSA PAdES signing and verification" do
+    for {curve, alg, expected_hash} <- [
+          {:secp256r1, :ES256, :sha256},
+          {:secp384r1, :ES384, :sha384},
+          {:secp521r1, :ES512, :sha512}
+        ] do
+      test "signs and verifies #{alg} (#{curve}) with pure-OTP PKCS#8 and SEC 1 keys" do
+        pdf = sample_pdf()
+
+        {pkcs8_pem, sec1_pem, cert_pem} =
+          generate_self_signed_ec(unquote(curve), "PaperForge #{unquote(alg)}")
+
+        assert {:ok, signed} =
+                 Signature.sign(pdf,
+                   provider: OTP,
+                   certificate: {:pkcs8, key_pem: pkcs8_pem, cert_pem: cert_pem},
+                   alg: unquote(alg),
+                   reason: "Pure OTP #{unquote(alg)} approval",
+                   location: "Monterrey, Mexico"
+                 )
+
+        assert String.starts_with?(signed, pdf)
+        assert signed =~ "/SubFilter /ETSI.CAdES.detached"
+
+        assert {:ok, [result]} = PaperForge.verify_signatures(signed, trust_store: [cert_pem])
+        assert result.valid? == true
+        assert result.digest_valid? == true
+        assert result.signature_valid? == true
+        assert result.covers_whole_document? == true
+        assert result.hash_algorithm == unquote(expected_hash)
+        assert result.signer_subject == "CN=PaperForge #{unquote(alg)}"
+        assert result.reason == "Pure OTP #{unquote(alg)} approval"
+        assert result.trust_status == :trusted
+
+        assert {:ok, [otp_verified]} = OTP.verify(signed, trust_store: [cert_pem])
+        assert otp_verified.valid? == true
+        assert otp_verified.trust_status == :trusted
+
+        # SEC 1 PEM encoding and curve-matched default algorithm (no :alg option)
+        assert {:ok, signed_sec1} =
+                 Signature.sign(pdf,
+                   provider: OTP,
+                   certificate: {:pkcs8, key_pem: sec1_pem, cert_pem: cert_pem}
+                 )
+
+        assert {:ok, [sec1_res]} =
+                 PaperForge.verify_signatures(signed_sec1, trust_store: [cert_pem])
+
+        assert sec1_res.valid? == true
+        assert sec1_res.hash_algorithm == unquote(expected_hash)
+        assert sec1_res.trust_status == :trusted
+      end
+    end
+
+    test "detects tampering on an ES256 signed PDF" do
+      pdf = sample_pdf()
+
+      {key_pem, _sec1_pem, cert_pem} =
+        generate_self_signed_ec(:secp256r1, "PaperForge EC Tamper")
+
+      assert {:ok, signed} =
+               Signature.sign(pdf,
+                 provider: OTP,
+                 certificate: {:pkcs8, key_pem: key_pem, cert_pem: cert_pem},
+                 alg: :ES256,
+                 reason: "ECDSA tamper target"
+               )
+
+      assert {:ok, [valid_res]} = PaperForge.verify_signatures(signed, trust_store: [cert_pem])
+      assert valid_res.valid? == true
+
+      tampered =
+        String.replace(signed, "ECDSA tamper target", "ECDSA Xamper target", global: false)
+
+      assert byte_size(tampered) == byte_size(signed)
+
+      assert {:ok, [tampered_res]} =
+               PaperForge.verify_signatures(tampered, trust_store: [cert_pem])
+
+      assert tampered_res.valid? == false
+      assert tampered_res.digest_valid? == false
+    end
+
+    test "verifies ECDSA CA-to-leaf X.509 trust chain and rejects untrusted CA" do
+      pdf = sample_pdf()
+      {ca_pem, leaf_key_pem, leaf_pem} = generate_ec_ca_and_leaf(:secp256r1)
+
+      {_other_key, _other_sec1, untrusted_ca_pem} =
+        generate_self_signed_ec(:secp256r1, "Untrusted EC CA")
+
+      assert {:ok, signed} =
+               Signature.sign(pdf,
+                 provider: OTP,
+                 certificate: {:pkcs8, key_pem: leaf_key_pem, cert_pem: leaf_pem <> ca_pem},
+                 alg: :ES256,
+                 reason: "CA-chained ECDSA approval"
+               )
+
+      assert {:ok, [trusted]} = PaperForge.verify_signatures(signed, trust_store: [ca_pem])
+      assert trusted.valid? == true
+      assert trusted.digest_valid? == true
+      assert trusted.signature_valid? == true
+      assert trusted.signer_subject == "CN=PaperForge EC Leaf"
+      assert trusted.trust_status == :trusted
+
+      assert {:ok, [untrusted]} =
+               PaperForge.verify_signatures(signed, trust_store: [untrusted_ca_pem])
+
+      assert untrusted.valid? == true
+      assert untrusted.trust_status == :untrusted
+    end
+
+    test "rejects incompatible RSA/EC algorithm combinations" do
+      pdf = sample_pdf()
+
+      {ec_key_pem, _sec1_pem, ec_cert_pem} =
+        generate_self_signed_ec(:secp256r1, "PaperForge EC Key")
+
+      assert {:error, {:incompatible_algorithm, :RS256, :ec}} =
+               Signature.sign(pdf,
+                 provider: OTP,
+                 certificate: {:pkcs8, key_pem: ec_key_pem, cert_pem: ec_cert_pem},
+                 alg: :RS256
+               )
+
+      assert {:error, {:incompatible_algorithm, :ES256, :rsa}} =
+               Signature.sign(pdf,
+                 provider: OTP,
+                 certificate: {:pkcs8, key_path: @key_path, cert_path: @cert_path},
+                 alg: :ES256
+               )
+    end
+  end
+
+  defp ec_sig_oid(:secp256r1), do: {1, 2, 840, 10_045, 4, 3, 2}
+  defp ec_sig_oid(:secp384r1), do: {1, 2, 840, 10_045, 4, 3, 3}
+  defp ec_sig_oid(:secp521r1), do: {1, 2, 840, 10_045, 4, 3, 4}
+
+  defp generate_self_signed_ec(curve, cn) do
+    key = :public_key.generate_key({:namedCurve, curve})
+    {:ECPrivateKey, _ver, _priv, named_curve, pub_point, _attrs} = key
+
+    subject = rdn_cn(cn)
+    sig_alg = {:SignatureAlgorithm, ec_sig_oid(curve), :asn1_NOVALUE}
+
+    spki =
+      {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 10_045, 2, 1}, named_curve},
+       {:ECPoint, pub_point}}
+
+    validity = {:Validity, {:utcTime, ~c"250101000000Z"}, {:utcTime, ~c"350101000000Z"}}
+
+    tbs =
+      {:OTPTBSCertificate, :v3, 2001, sig_alg, subject, validity, subject, spki, :asn1_NOVALUE,
+       :asn1_NOVALUE, :asn1_NOVALUE}
+
+    cert_der = :public_key.pkix_sign(tbs, key)
+    pkcs8_pem = :public_key.pem_encode([:public_key.pem_entry_encode(:PrivateKeyInfo, key)])
+    sec1_pem = :public_key.pem_encode([:public_key.pem_entry_encode(:ECPrivateKey, key)])
+    cert_pem = :public_key.pem_encode([{:Certificate, cert_der, :not_encrypted}])
+    {pkcs8_pem, sec1_pem, cert_pem}
+  end
+
+  defp generate_ec_ca_and_leaf(curve) do
+    sig_alg = {:SignatureAlgorithm, {1, 2, 840, 10_045, 4, 3, 2}, :asn1_NOVALUE}
+    validity = {:Validity, {:utcTime, ~c"250101000000Z"}, {:utcTime, ~c"350101000000Z"}}
+
+    ca_key = :public_key.generate_key({:namedCurve, curve})
+    {:ECPrivateKey, _, _, ca_curve, ca_pub, _} = ca_key
+    ca_subject = rdn_cn("PaperForge EC Root CA")
+
+    ca_spki =
+      {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 10_045, 2, 1}, ca_curve},
+       {:ECPoint, ca_pub}}
+
+    ca_bc = {:Extension, {2, 5, 29, 19}, true, {:BasicConstraints, true, :asn1_NOVALUE}}
+
+    ca_tbs =
+      {:OTPTBSCertificate, :v3, 1, sig_alg, ca_subject, validity, ca_subject, ca_spki,
+       :asn1_NOVALUE, :asn1_NOVALUE, [ca_bc]}
+
+    ca_der = :public_key.pkix_sign(ca_tbs, ca_key)
+    ca_pem = :public_key.pem_encode([{:Certificate, ca_der, :not_encrypted}])
+
+    leaf_key = :public_key.generate_key({:namedCurve, curve})
+    {:ECPrivateKey, _, _, leaf_curve, leaf_pub, _} = leaf_key
+    leaf_subject = rdn_cn("PaperForge EC Leaf")
+
+    leaf_spki =
+      {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, {1, 2, 840, 10_045, 2, 1}, leaf_curve},
+       {:ECPoint, leaf_pub}}
+
+    leaf_tbs =
+      {:OTPTBSCertificate, :v3, 2, sig_alg, ca_subject, validity, leaf_subject, leaf_spki,
+       :asn1_NOVALUE, :asn1_NOVALUE, :asn1_NOVALUE}
+
+    leaf_der = :public_key.pkix_sign(leaf_tbs, ca_key)
+    leaf_pem = :public_key.pem_encode([{:Certificate, leaf_der, :not_encrypted}])
+
+    leaf_key_pem =
+      :public_key.pem_encode([:public_key.pem_entry_encode(:PrivateKeyInfo, leaf_key)])
+
+    {ca_pem, leaf_key_pem, leaf_pem}
+  end
+
+  defp rdn_cn(cn) do
+    {:rdnSequence, [[{:AttributeTypeAndValue, {2, 5, 4, 3}, {:utf8String, cn}}]]}
+  end
 end

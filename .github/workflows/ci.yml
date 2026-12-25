@@ -188,14 +188,14 @@ jobs:
 
       - name: Validate PDF structure with qpdf
         run: |
-          for f in pdf_a_3b.pdf pdf_ua_1.pdf factur_x.pdf pades_signed.pdf pades_multi_signed.pdf; do
+          for f in pdf_a_3b.pdf pdf_ua_1.pdf factur_x.pdf pades_signed.pdf pades_multi_signed.pdf cfdi_4_0.pdf; do
             echo "=== qpdf --check $f ==="
             qpdf --check "/tmp/pf_ext/$f"
           done
 
       - name: Verify Poppler readability (pdfinfo & pdftotext)
         run: |
-          for f in pdf_a_3b.pdf pdf_ua_1.pdf factur_x.pdf pades_signed.pdf pades_multi_signed.pdf; do
+          for f in pdf_a_3b.pdf pdf_ua_1.pdf factur_x.pdf pades_signed.pdf pades_multi_signed.pdf cfdi_4_0.pdf; do
             echo "=== pdfinfo $f ==="
             pdfinfo "/tmp/pf_ext/$f"
             echo "=== pdftotext $f ==="
