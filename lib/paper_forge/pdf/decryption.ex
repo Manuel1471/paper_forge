@@ -24,6 +24,12 @@ defmodule PaperForge.PDF.Decryption do
       {{:name, "Standard"}, 4, 4} ->
         authenticate_v4(dictionary, trailer, password)
 
+      {{:name, "Standard"}, 1, 2} ->
+        authenticate_rc4(dictionary, trailer, password, 1, 2)
+
+      {{:name, "Standard"}, 2, revision} when revision in [2, 3] ->
+        authenticate_rc4(dictionary, trailer, password, 2, revision)
+
       _ ->
         Syntax.fail({:unsupported_encryption, Map.take(dictionary, ["Filter", "V", "R"])})
     end
@@ -98,6 +104,38 @@ defmodule PaperForge.PDF.Decryption do
       authentication,
       dictionary
     )
+  end
+
+  defp authenticate_rc4(dictionary, trailer, password, version, revision) do
+    key_len = rc4_key_length(dictionary, version)
+    user = bytes(dictionary["U"])
+    owner = bytes(dictionary["O"])
+    permissions = dictionary["P"]
+
+    unless byte_size(user) == 32 and byte_size(owner) == 32 and is_integer(permissions),
+      do: Syntax.fail(:invalid_encryption_dictionary)
+
+    file_id = extract_file_id(trailer)
+
+    {key, authentication} =
+      rc4_authenticate_passwords(password, user, owner, permissions, file_id, key_len, revision)
+
+    build_context(:rc4, key, revision, permissions, true, authentication, dictionary)
+  end
+
+  defp rc4_key_length(dictionary, 1) do
+    bits = Map.get(dictionary, "Length", 40)
+    unless bits == 40, do: Syntax.fail(:invalid_encryption_dictionary)
+    5
+  end
+
+  defp rc4_key_length(dictionary, 2) do
+    bits = Map.get(dictionary, "Length", 40)
+
+    unless is_integer(bits) and bits in 40..128 and rem(bits, 8) == 0,
+      do: Syntax.fail(:invalid_encryption_dictionary)
+
+    div(bits, 8)
   end
 
   defp build_context(
@@ -253,6 +291,63 @@ defmodule PaperForge.PDF.Decryption do
     :crypto.hash_equals(computed, binary_part(user, 0, 16))
   end
 
+  defp rc4_authenticate_passwords(password, user, owner, permissions, file_id, key_len, revision) do
+    case rc4_owner_key(password, owner, permissions, file_id, key_len, user, revision) do
+      {:ok, key} ->
+        {key, :owner}
+
+      :error ->
+        key = rc4_file_key(password, owner, permissions, file_id, key_len, revision)
+
+        if valid_rc4_user?(key, user, file_id, revision),
+          do: {key, :user},
+          else: Syntax.fail(:invalid_password)
+    end
+  end
+
+  defp rc4_owner_key(password, owner, permissions, file_id, key_len, user, revision) do
+    digest = password |> pad_r4() |> then(&:crypto.hash(:md5, &1))
+
+    owner_rc4_key =
+      if revision >= 3 do
+        digest |> md5_rounds(50, 16) |> binary_part(0, key_len)
+      else
+        binary_part(digest, 0, key_len)
+      end
+
+    recovered_user =
+      if revision >= 3 do
+        Enum.reduce(19..0//-1, owner, fn i, acc ->
+          rc4(xor_bytes(owner_rc4_key, i), acc)
+        end)
+      else
+        rc4(owner_rc4_key, owner)
+      end
+
+    file_key = rc4_file_key(recovered_user, owner, permissions, file_id, key_len, revision)
+
+    if valid_rc4_user?(file_key, user, file_id, revision), do: {:ok, file_key}, else: :error
+  end
+
+  defp rc4_file_key(password, owner, permissions, file_id, key_len, revision) do
+    payload = pad_r4(password) <> owner <> <<permissions::signed-little-32>> <> file_id
+    digest = :crypto.hash(:md5, payload)
+
+    if revision >= 3 do
+      md5_rounds(digest, 50, key_len)
+    else
+      binary_part(digest, 0, key_len)
+    end
+  end
+
+  defp valid_rc4_user?(file_key, user, _file_id, 2) do
+    :crypto.hash_equals(rc4(file_key, @r4_padding), user)
+  end
+
+  defp valid_rc4_user?(file_key, user, file_id, 3) do
+    valid_v4_user?(file_key, user, file_id)
+  end
+
   defp pad_r4(password) do
     len = min(byte_size(password), 32)
     binary_part(password, 0, len) <> binary_part(@r4_padding, 0, 32 - len)
@@ -349,6 +444,12 @@ defmodule PaperForge.PDF.Decryption do
     end)
   end
 
+  defp decrypt_binary(data, %{cipher: :rc4} = context, object_id, generation)
+       when is_binary(data) do
+    {:rc4, obj_key} = object_cipher_key(context, object_id, generation)
+    rc4(obj_key, data)
+  end
+
   defp decrypt_binary(<<iv::binary-size(16), encrypted::binary>>, context, object_id, generation)
        when byte_size(encrypted) > 0 and rem(byte_size(encrypted), 16) == 0 do
     {cipher, key} = object_cipher_key(context, object_id, generation)
@@ -362,6 +463,11 @@ defmodule PaperForge.PDF.Decryption do
   end
 
   defp decrypt_binary(_, _, _, _), do: Syntax.fail(:invalid_encrypted_stream)
+
+  defp object_cipher_key(%{cipher: :rc4, key: key}, object_id, generation) do
+    digest = :crypto.hash(:md5, key <> <<object_id::little-24, generation::little-16>>)
+    {:rc4, binary_part(digest, 0, min(byte_size(key) + 5, 16))}
+  end
 
   defp object_cipher_key(%{cipher: :aes_128_cbc, key: key}, object_id, generation) do
     obj_key = :crypto.hash(:md5, key <> <<object_id::little-24, generation::little-16>> <> "sAlT")

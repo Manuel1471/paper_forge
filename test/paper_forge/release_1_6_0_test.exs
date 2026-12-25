@@ -35,7 +35,7 @@ defmodule PaperForge.Release160Test do
     project = PaperForge.MixProject.project()
     package_files = project[:package][:files]
 
-    assert project[:version] == "1.6.0"
+    assert Version.compare(project[:version], "1.6.0") in [:eq, :gt]
     assert "usage-rules.md" in package_files
     assert "skills" in package_files
 

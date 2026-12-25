@@ -49,15 +49,18 @@ defmodule PaperForge.TextMetrics do
         @default_size
       )
 
+    kerning = Keyword.get(options, :kerning, false)
+
     validate_font!(font)
     validate_size!(size)
+    validate_kerning!(kerning)
 
     if :binary.match(text, "\n") == :nomatch do
-      line_width_validated(text, font, size)
+      line_width_validated(text, font, size, kerning)
     else
       text
       |> :binary.split("\n", [:global])
-      |> Enum.map(&line_width_validated(&1, font, size))
+      |> Enum.map(&line_width_validated(&1, font, size, kerning))
       |> Enum.max(fn -> 0.0 end)
     end
   end
@@ -77,10 +80,13 @@ defmodule PaperForge.TextMetrics do
         @default_size
       )
 
+    kerning = Keyword.get(options, :kerning, false)
+
     validate_font!(font)
     validate_size!(size)
+    validate_kerning!(kerning)
 
-    line_width_validated(text, font, size)
+    line_width_validated(text, font, size, kerning)
   end
 
   @doc """
@@ -129,8 +135,10 @@ defmodule PaperForge.TextMetrics do
       :left ->
         font = font_option(options)
         size = Keyword.get(options, :size, @default_size)
+        kerning = Keyword.get(options, :kerning, false)
         validate_font!(font)
         validate_size!(size)
+        validate_kerning!(kerning)
         x * 1.0
 
       :center ->
@@ -171,14 +179,21 @@ defmodule PaperForge.TextMetrics do
     measure_utf8(text, font)
   end
 
-  defp line_width_validated(text, font, size) do
+  defp line_width_validated(text, font, size, kerning) do
     if text == "" or byte_size(text) > 4_096 do
-      measured_width(text, font, size)
+      measured_width(text, font, size, kerning)
     else
+      cache_key =
+        if kerning do
+          {font_cache_id(font), size, :kern, text}
+        else
+          {font_cache_id(font), size, text}
+        end
+
       PerformanceCache.fetch(
         :text_width,
-        {font_cache_id(font), size, text},
-        fn -> measured_width(text, font, size) end,
+        cache_key,
+        fn -> measured_width(text, font, size, kerning) end,
         2_048
       )
     end
@@ -238,6 +253,19 @@ defmodule PaperForge.TextMetrics do
   defp font_cache_id(%PaperForge.Font{metrics_id: metrics_id}), do: metrics_id
   defp font_cache_id(font), do: {:builtin, font}
 
+  defp measure_utf8(text, font, true) do
+    case font do
+      %PaperForge.Font{kind: :truetype, kerning_pairs: pairs}
+      when is_map(pairs) and map_size(pairs) > 0 ->
+        measure_utf8_truetype_kerned(text, font, nil, 0)
+
+      _ ->
+        measure_utf8(text, font)
+    end
+  end
+
+  defp measure_utf8(text, font, false), do: measure_utf8(text, font)
+
   defp measure_utf8(text, font) do
     case resolve_width_table(font) do
       {:ok, table, fallback} ->
@@ -266,8 +294,21 @@ defmodule PaperForge.TextMetrics do
     measure_utf8_truetype(rest, font, total + truetype_glyph_width(font, codepoint))
   end
 
-  defp measured_width(text, font, size) do
-    measure_utf8(text, font) * size / 1000
+  defp measure_utf8_truetype_kerned(<<>>, _font, _prev_cp, total), do: total
+
+  defp measure_utf8_truetype_kerned(<<codepoint::utf8, rest::binary>>, font, nil, total) do
+    width = truetype_glyph_width(font, codepoint)
+    measure_utf8_truetype_kerned(rest, font, codepoint, total + width)
+  end
+
+  defp measure_utf8_truetype_kerned(<<codepoint::utf8, rest::binary>>, font, prev_cp, total) do
+    width = truetype_glyph_width(font, codepoint)
+    kern = TrueType.kerning_adjustment(font, prev_cp, codepoint)
+    measure_utf8_truetype_kerned(rest, font, codepoint, total + width + kern)
+  end
+
+  defp measured_width(text, font, size, kerning) do
+    measure_utf8(text, font, kerning) * size / 1000
   end
 
   defp validate_size!(size)
@@ -299,5 +340,12 @@ defmodule PaperForge.TextMetrics do
     raise ArgumentError,
           "unsupported text alignment #{inspect(alignment)}. " <>
             "Expected :left, :center, or :right"
+  end
+
+  defp validate_kerning!(kerning) when is_boolean(kerning), do: :ok
+
+  defp validate_kerning!(kerning) do
+    raise ArgumentError,
+          "kerning must be a boolean, received: #{inspect(kerning)}"
   end
 end

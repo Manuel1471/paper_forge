@@ -75,6 +75,7 @@ defmodule PaperForge.AcroForm do
     |> configure_field_font(field_reference, appearance, options)
     |> append_page_annotation(page_reference, field_reference)
     |> append_form_field(field_reference)
+    |> maybe_draw_field_label(type, page_reference, rect, options)
   end
 
   @doc "Adds a radio-button group and its widget children."
@@ -124,7 +125,16 @@ defmodule PaperForge.AcroForm do
         }
 
         {current, reference} = Document.add_object(current, widget)
-        {append_page_annotation(current, page_reference, reference), references ++ [reference]}
+
+        label =
+          Keyword.get(choice, :label) || Keyword.get(Keyword.get(choice, :options, []), :label)
+
+        current =
+          current
+          |> append_page_annotation(page_reference, reference)
+          |> maybe_draw_widget_label(page_reference, rect, label, appearance_options)
+
+        {current, references ++ [reference]}
       end)
 
     parent =
@@ -442,6 +452,124 @@ defmodule PaperForge.AcroForm do
     Document.update_object(document, page_reference, fn page ->
       Map.update(page, "Annots", [annotation_reference], &(&1 ++ [annotation_reference]))
     end)
+  end
+
+  defp maybe_draw_field_label(document, :checkbox, page_reference, rect, options) do
+    maybe_draw_widget_label(document, page_reference, rect, Keyword.get(options, :label), options)
+  end
+
+  defp maybe_draw_field_label(document, _type, _page_reference, _rect, _options), do: document
+
+  defp maybe_draw_widget_label(document, page_reference, [_, y1, x2, y2], label, options)
+       when is_binary(label) and label != "" do
+    font = Keyword.get(options, :font, :helvetica)
+    size = positive_option!(options, :font_size, 10)
+    color = parse_rgb_color(Keyword.get(options, :text_color, "0 0 0"))
+    [_mx1, _my1, media_w, media_h] = page_media_box(document, page_reference)
+    baseline_y = y1 + (y2 - y1 - size) / 2 + size * 0.2
+
+    label_page =
+      Page.new(size: {media_w, media_h})
+      |> Page.text(label,
+        x: x2 + 6,
+        y: baseline_y,
+        size: size,
+        font: font,
+        color: color
+      )
+
+    {document, text_content, resources} = PageCompiler.compile(label_page, document)
+
+    append_page_content(
+      document,
+      page_reference,
+      text_content,
+      PageResources.to_dictionary(resources)
+    )
+  end
+
+  defp maybe_draw_widget_label(document, _page_reference, _rect, _label, _options), do: document
+
+  defp append_page_content(document, page_reference, content, compiled_resources) do
+    page_dict = Graph.resolve!(document, page_reference)
+    existing_resources = Graph.resolve!(document, page_dict["Resources"]) || %{}
+    existing_fonts = Graph.resolve!(document, existing_resources["Font"]) || %{}
+
+    {merged_fonts, renamed_content} =
+      merge_label_fonts(existing_fonts, Map.get(compiled_resources, "Font", %{}), content)
+
+    contents = Graph.resolve!(document, page_dict["Contents"])
+    original = if is_list(contents), do: contents, else: List.wrap(page_dict["Contents"])
+
+    {document, updated_contents} =
+      if original == [] do
+        {document, stream_ref} =
+          Document.add_object(document, Stream.new(["q\n", renamed_content, "\nQ\n"]))
+
+        {document, [stream_ref]}
+      else
+        {document, before_ref} = Document.add_object(document, Stream.new("q\n"))
+
+        {document, after_ref} =
+          Document.add_object(document, Stream.new(["Q\nq\n", renamed_content, "\nQ\n"]))
+
+        {document, [before_ref | original] ++ [after_ref]}
+      end
+
+    updated_resources =
+      if map_size(merged_fonts) > 0,
+        do: Map.put(existing_resources, "Font", merged_fonts),
+        else: existing_resources
+
+    Document.update_object(document, page_reference, fn dictionary ->
+      dictionary
+      |> Map.put("Contents", updated_contents)
+      |> Map.put("Resources", updated_resources)
+    end)
+  end
+
+  defp merge_label_fonts(existing_fonts, label_fonts, content) do
+    {merged, renames} =
+      label_fonts
+      |> Enum.sort_by(fn {name, _ref} -> name end)
+      |> Enum.reduce({existing_fonts, %{}}, &merge_label_font/2)
+
+    {merged, rename_label_fonts(content, renames)}
+  end
+
+  defp merge_label_font({name, ref}, {fonts, rename_map}) do
+    case Map.fetch(fonts, name) do
+      {:ok, ^ref} ->
+        {fonts, rename_map}
+
+      :error ->
+        {Map.put(fonts, name, ref), rename_map}
+
+      {:ok, _other} ->
+        new_name = unused_name(fonts, "PFLabel#{name}")
+        {Map.put(fonts, new_name, ref), Map.put(rename_map, name, new_name)}
+    end
+  end
+
+  defp rename_label_fonts(content, renames) when map_size(renames) == 0, do: content
+
+  defp rename_label_fonts(content, renames) do
+    Regex.replace(~r/\/([A-Za-z0-9_]+)(?=\s)/, content, fn full, name ->
+      case Map.fetch(renames, name) do
+        {:ok, new_name} -> "/" <> new_name
+        :error -> full
+      end
+    end)
+  end
+
+  defp parse_rgb_color(value) do
+    [red, green, blue] =
+      value
+      |> color_components()
+      |> String.split()
+      |> Enum.map(&String.to_float(if String.contains?(&1, "."), do: &1, else: &1 <> ".0"))
+
+    PaperForge.Color.rgb(red, green, blue)
   end
 
   defp appearance(document, :checkbox, rect, value, options, _font),

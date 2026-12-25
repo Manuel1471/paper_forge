@@ -19,6 +19,7 @@ defmodule PaperForge.Document do
   alias PaperForge.ImageRegistry
   alias PaperForge.Images.JPEG
   alias PaperForge.Images.PNG
+  alias PaperForge.Images.WebP
   alias PaperForge.Metadata
   alias PaperForge.Object
   alias PaperForge.PDF.{Graph, Inspection}
@@ -33,6 +34,7 @@ defmodule PaperForge.Document do
   @default_compression true
   @default_compression_level 6
   @default_pdf_version "1.7"
+  @font_option_unset :__paper_forge_font_option_unset__
   @supported_pdf_versions MapSet.new([
                             "1.0",
                             "1.1",
@@ -418,22 +420,36 @@ defmodule PaperForge.Document do
   registered font-family variants.
   """
   @spec resolve_font_key(t(), keyword()) :: atom()
+  def resolve_font_key(%__MODULE__{font_families: families, default_font: default_font}, [])
+      when map_size(families) == 0 do
+    default_font
+  end
+
+  def resolve_font_key(%__MODULE__{font_families: families, default_font: default_font}, options)
+      when map_size(families) == 0 and is_list(options) do
+    resolve_builtin_font_options(
+      options,
+      @font_option_unset,
+      @font_option_unset,
+      @font_option_unset,
+      default_font
+    )
+  end
+
   def resolve_font_key(%__MODULE__{} = document, options)
       when is_list(options) do
-    font_key =
-      Keyword.get(
+    {font_key, weight, style} =
+      extract_font_options(
         options,
-        :font,
+        @font_option_unset,
+        @font_option_unset,
+        @font_option_unset,
         document.default_font
       )
 
     case Map.fetch(document.font_families, font_key) do
       {:ok, variants} ->
-        variant =
-          font_variant(
-            Keyword.get(options, :weight, :regular),
-            Keyword.get(options, :style, :regular)
-          )
+        variant = font_variant(weight, style)
 
         Map.get(
           variants,
@@ -442,23 +458,168 @@ defmodule PaperForge.Document do
         )
 
       :error ->
-        builtin_font_variant(
-          font_key,
-          Keyword.get(options, :weight, :regular),
-          Keyword.get(options, :style, :regular)
-        )
+        builtin_font_variant(font_key, weight, style)
     end
   end
 
   @doc "Resolves a font for an entire text run, applying registered fallbacks when needed."
   @spec resolve_text_font_key(t(), keyword(), binary()) :: atom()
+  def resolve_text_font_key(
+        %__MODULE__{
+          font_families: families,
+          font_fallbacks: fallbacks,
+          default_font: default_font
+        },
+        [],
+        text
+      )
+      when map_size(families) == 0 and map_size(fallbacks) == 0 and is_binary(text) do
+    default_font
+  end
+
+  def resolve_text_font_key(
+        %__MODULE__{
+          font_families: families,
+          font_fallbacks: fallbacks,
+          default_font: default_font
+        },
+        options,
+        text
+      )
+      when map_size(families) == 0 and map_size(fallbacks) == 0 and is_list(options) and
+             is_binary(text) do
+    resolve_builtin_font_options(
+      options,
+      @font_option_unset,
+      @font_option_unset,
+      @font_option_unset,
+      default_font
+    )
+  end
+
+  def resolve_text_font_key(%__MODULE__{font_fallbacks: fallbacks} = document, options, text)
+      when map_size(fallbacks) == 0 and is_list(options) and is_binary(text) do
+    resolve_font_key(document, options)
+  end
+
   def resolve_text_font_key(%__MODULE__{} = document, options, text)
       when is_list(options) and is_binary(text) do
     primary = resolve_font_key(document, options)
 
-    [primary | Map.get(document.font_fallbacks, primary, [])]
-    |> Enum.find(primary, &font_supports_text?(document, &1, text))
+    case Map.get(document.font_fallbacks, primary, []) do
+      [] ->
+        primary
+
+      fallbacks ->
+        [primary | fallbacks]
+        |> Enum.find(primary, &font_supports_text?(document, &1, text))
+    end
   end
+
+  defp resolve_builtin_font_options(
+         [],
+         @font_option_unset,
+         @font_option_unset,
+         @font_option_unset,
+         default_font
+       ),
+       do: default_font
+
+  defp resolve_builtin_font_options(
+         [],
+         font,
+         @font_option_unset,
+         @font_option_unset,
+         _default_font
+       ),
+       do: font
+
+  defp resolve_builtin_font_options([], font, weight, style, default_font) do
+    builtin_font_variant(
+      unset_default(font, default_font),
+      unset_default(weight, :regular),
+      unset_default(style, :regular)
+    )
+  end
+
+  defp resolve_builtin_font_options(
+         [{:font, value} | rest],
+         @font_option_unset,
+         weight,
+         style,
+         default_font
+       ) do
+    resolve_builtin_font_options(rest, value, weight, style, default_font)
+  end
+
+  defp resolve_builtin_font_options(
+         [{:weight, value} | rest],
+         font,
+         @font_option_unset,
+         style,
+         default_font
+       ) do
+    resolve_builtin_font_options(rest, font, value, style, default_font)
+  end
+
+  defp resolve_builtin_font_options(
+         [{:style, value} | rest],
+         font,
+         weight,
+         @font_option_unset,
+         default_font
+       ) do
+    resolve_builtin_font_options(rest, font, weight, value, default_font)
+  end
+
+  defp resolve_builtin_font_options([_other | rest], font, weight, style, default_font) do
+    resolve_builtin_font_options(rest, font, weight, style, default_font)
+  end
+
+  defp extract_font_options([], font, weight, style, default_font) do
+    {
+      unset_default(font, default_font),
+      unset_default(weight, :regular),
+      unset_default(style, :regular)
+    }
+  end
+
+  defp extract_font_options(
+         [{:font, value} | rest],
+         @font_option_unset,
+         weight,
+         style,
+         default_font
+       ) do
+    extract_font_options(rest, value, weight, style, default_font)
+  end
+
+  defp extract_font_options(
+         [{:weight, value} | rest],
+         font,
+         @font_option_unset,
+         style,
+         default_font
+       ) do
+    extract_font_options(rest, font, value, style, default_font)
+  end
+
+  defp extract_font_options(
+         [{:style, value} | rest],
+         font,
+         weight,
+         @font_option_unset,
+         default_font
+       ) do
+    extract_font_options(rest, font, weight, value, default_font)
+  end
+
+  defp extract_font_options([_other | rest], font, weight, style, default_font) do
+    extract_font_options(rest, font, weight, style, default_font)
+  end
+
+  defp unset_default(@font_option_unset, default), do: default
+  defp unset_default(value, _default), do: value
 
   defp font_supports_text?(document, font_key, text) do
     case FontRegistry.fetch(document.font_registry, font_key) do
@@ -724,7 +885,7 @@ defmodule PaperForge.Document do
   end
 
   @doc """
-  Registers and reuses an embedded TrueType font.
+  Registers and reuses an embedded TrueType or OpenType CFF font.
   """
   @spec register_font(t(), atom(), keyword()) :: t()
   def register_font(
@@ -743,6 +904,28 @@ defmodule PaperForge.Document do
           font_key,
           options
         )
+    end
+  end
+
+  @doc false
+  @spec register_parsed_font(t(), atom(), map(), keyword()) :: t()
+  def register_parsed_font(
+        %__MODULE__{} = document,
+        font_key,
+        parsed_font,
+        options \\ []
+      )
+      when is_atom(font_key) and is_map(parsed_font) and is_list(options) do
+    case FontRegistry.fetch(document.font_registry, font_key) do
+      {:ok, _font} ->
+        document
+
+      :error ->
+        subset = validate_subset_option!(options)
+        data = Map.get(parsed_font, :data) || Map.get(parsed_font, :cff_data) || <<>>
+        font_hash = Map.get(parsed_font, :data_hash) || :crypto.hash(:sha256, data)
+        entry = build_cached_font_entry_from_parsed(data, font_hash, parsed_font)
+        embed_parsed_font(document, font_key, subset, entry)
     end
   end
 
@@ -775,7 +958,7 @@ defmodule PaperForge.Document do
   @doc """
   Registers and deduplicates a supported image.
 
-  JPEG and PNG binaries are currently supported.
+  JPEG, PNG, and lossless WebP (`VP8L`) binaries are supported.
   """
   @spec register_image(t(), binary()) :: {t(), Image.t()}
   def register_image(
@@ -796,9 +979,15 @@ defmodule PaperForge.Document do
           image_data
         )
 
+      WebP.webp?(image_data) ->
+        register_webp(
+          document,
+          image_data
+        )
+
       true ->
         raise ArgumentError,
-              "image data is not a valid JPEG or PNG binary"
+              "image data is not a valid JPEG or PNG (or WebP) binary"
     end
   end
 
@@ -901,7 +1090,7 @@ defmodule PaperForge.Document do
     compressed_to_unicode = font |> to_unicode_cmap() |> Compression.flate(level)
 
     subset_entry =
-      if font.subset do
+      if font.subset and not cff_font?(document, font) do
         parsed = Map.get(document.font_parsed_data, font.key) || TrueType.parse!(source_data)
         subset_data = Subsetter.subset_parsed(parsed, glyph_signature)
         {Compression.flate(subset_data, level), byte_size(subset_data)}
@@ -1080,35 +1269,23 @@ defmodule PaperForge.Document do
          options
        ) do
     subset = validate_subset_option!(options)
+    entry = load_true_type!(options)
+    embed_parsed_font(document, font_key, subset, entry)
+  end
 
-    {data, hex_hash, true_type, compressed_font_data, cid_map_binary, compressed_cid_map,
-     default_to_unicode} = load_true_type!(options)
-
-    resource_name =
-      FontRegistry.next_resource_name(document.font_registry)
-
-    base_font =
-      embedded_base_font_name(resource_name, true_type.postscript_name)
+  defp embed_parsed_font(
+         %__MODULE__{} = document,
+         font_key,
+         subset,
+         {data, hex_hash, true_type, compressed_font_data, cid_map_binary, compressed_cid_map,
+          default_to_unicode}
+       ) do
+    cff? = Map.get(true_type, :format, :truetype) == :cff
+    resource_name = FontRegistry.next_resource_name(document.font_registry)
+    base_font = embedded_base_font_name(resource_name, true_type.postscript_name)
 
     font_file_stream =
-      if document.compression_level == 6 do
-        Stream.new(
-          compressed_font_data,
-          dictionary: %{
-            "Length1" => byte_size(data),
-            "Filter" => {:name, "FlateDecode"}
-          },
-          filters: []
-        )
-      else
-        Stream.new(
-          data,
-          dictionary: %{
-            "Length1" => byte_size(data)
-          },
-          filters: [:flate]
-        )
-      end
+      build_font_file_stream(document, true_type, data, compressed_font_data)
 
     {document, font_file_reference} =
       register_font_program(
@@ -1127,7 +1304,7 @@ defmodule PaperForge.Document do
       "Descent" => true_type.descent,
       "CapHeight" => true_type.cap_height,
       "StemV" => 80,
-      "FontFile2" => font_file_reference
+      if(cff?, do: "FontFile3", else: "FontFile2") => font_file_reference
     }
 
     {document, descriptor_reference} =
@@ -1136,25 +1313,24 @@ defmodule PaperForge.Document do
         descriptor_dictionary
       )
 
-    cid_map_stream = Stream.new(cid_map_binary, filters: [:flate])
-
     {document, cid_map_reference} =
-      add_object(document, cid_map_stream)
+      maybe_add_cid_map(document, cff?, cid_map_binary)
 
-    cid_font_dictionary = %{
-      "Type" => {:name, "Font"},
-      "Subtype" => {:name, "CIDFontType2"},
-      "BaseFont" => {:name, base_font},
-      "CIDSystemInfo" => %{
-        "Registry" => "Adobe",
-        "Ordering" => "Identity",
-        "Supplement" => 0
-      },
-      "FontDescriptor" => descriptor_reference,
-      "CIDToGIDMap" => cid_map_reference,
-      "DW" => 1000,
-      "W" => []
-    }
+    cid_font_dictionary =
+      %{
+        "Type" => {:name, "Font"},
+        "Subtype" => {:name, if(cff?, do: "CIDFontType0", else: "CIDFontType2")},
+        "BaseFont" => {:name, base_font},
+        "CIDSystemInfo" => %{
+          "Registry" => "Adobe",
+          "Ordering" => "Identity",
+          "Supplement" => 0
+        },
+        "FontDescriptor" => descriptor_reference,
+        "DW" => 1000,
+        "W" => []
+      }
+      |> maybe_put_cid_to_gid_map(cid_map_reference)
 
     {document, cid_font_reference} =
       add_object(
@@ -1203,7 +1379,7 @@ defmodule PaperForge.Document do
           font_file_reference: font_file_reference,
           cid_map_reference: cid_map_reference,
           data_hash: hex_hash,
-          subset: subset
+          subset: if(cff?, do: false, else: subset)
         )
       )
 
@@ -1213,14 +1389,83 @@ defmodule PaperForge.Document do
         font
       )
 
+    font_compressed_cid_maps =
+      if is_binary(compressed_cid_map) do
+        Map.put(document.font_compressed_cid_maps, font_key, compressed_cid_map)
+      else
+        document.font_compressed_cid_maps
+      end
+
     %{
       document
       | font_registry: font_registry,
         font_source_data: Map.put(document.font_source_data, font_key, data),
         font_parsed_data: Map.put(document.font_parsed_data, font_key, true_type),
-        font_compressed_cid_maps:
-          Map.put(document.font_compressed_cid_maps, font_key, compressed_cid_map)
+        font_compressed_cid_maps: font_compressed_cid_maps
     }
+  end
+
+  defp build_font_file_stream(document, true_type, data, compressed_font_data) do
+    if Map.get(true_type, :format, :truetype) == :cff do
+      cff_data = Map.get(true_type, :cff_data) || data
+
+      if document.compression_level == 6 do
+        Stream.new(
+          compressed_font_data,
+          dictionary: %{
+            "Subtype" => {:name, "CIDFontType0C"},
+            "Filter" => {:name, "FlateDecode"}
+          },
+          filters: []
+        )
+      else
+        Stream.new(
+          cff_data,
+          dictionary: %{
+            "Subtype" => {:name, "CIDFontType0C"}
+          },
+          filters: [:flate]
+        )
+      end
+    else
+      if document.compression_level == 6 do
+        Stream.new(
+          compressed_font_data,
+          dictionary: %{
+            "Length1" => byte_size(data),
+            "Filter" => {:name, "FlateDecode"}
+          },
+          filters: []
+        )
+      else
+        Stream.new(
+          data,
+          dictionary: %{
+            "Length1" => byte_size(data)
+          },
+          filters: [:flate]
+        )
+      end
+    end
+  end
+
+  defp maybe_add_cid_map(document, true, _cid_map_binary), do: {document, nil}
+
+  defp maybe_add_cid_map(document, false, cid_map_binary) do
+    add_object(document, Stream.new(cid_map_binary, filters: [:flate]))
+  end
+
+  defp maybe_put_cid_to_gid_map(dictionary, nil), do: dictionary
+
+  defp maybe_put_cid_to_gid_map(dictionary, cid_map_reference) do
+    Map.put(dictionary, "CIDToGIDMap", cid_map_reference)
+  end
+
+  defp cff_font?(document, font) do
+    case Map.get(document.font_parsed_data, font.key) do
+      %{format: :cff} -> true
+      _ -> false
+    end
   end
 
   defp load_true_type!(options) do
@@ -1254,17 +1499,29 @@ defmodule PaperForge.Document do
 
   defp build_cached_font_entry(data, font_hash) do
     parsed = TrueType.parse!(data)
+    build_cached_font_entry_from_parsed(data, font_hash, parsed)
+  end
 
-    cid_map =
-      parsed.unicode_to_cid
-      |> Enum.sort_by(&elem(&1, 1))
-      |> Enum.map(fn {codepoint, _cid} ->
-        <<Map.fetch!(parsed.unicode_to_gid, codepoint)::16-big>>
-      end)
+  defp build_cached_font_entry_from_parsed(data, font_hash, parsed) do
+    cff? = Map.get(parsed, :format, :truetype) == :cff
+    program_data = if cff?, do: Map.get(parsed, :cff_data) || data, else: data
+    compressed_font_data = :zlib.compress(program_data)
 
-    compressed_font_data = :zlib.compress(data)
-    cid_map_binary = IO.iodata_to_binary([<<0, 0>> | cid_map])
-    compressed_cid_map = :zlib.compress(cid_map_binary)
+    {cid_map_binary, compressed_cid_map} =
+      if cff? do
+        {nil, nil}
+      else
+        cid_map =
+          parsed.unicode_to_cid
+          |> Enum.sort_by(&elem(&1, 1))
+          |> Enum.map(fn {codepoint, _cid} ->
+            <<Map.fetch!(parsed.unicode_to_gid, codepoint)::16-big>>
+          end)
+
+        binary = IO.iodata_to_binary([<<0, 0>> | cid_map])
+        {binary, :zlib.compress(binary)}
+      end
+
     default_to_unicode = to_unicode_cmap(parsed)
     hex_hash = Base.encode16(font_hash, case: :lower)
 
@@ -1343,7 +1600,7 @@ defmodule PaperForge.Document do
 
   defp update_true_type_subset(%__MODULE__{} = document, %Font{kind: :truetype} = font) do
     document =
-      if font.subset do
+      if font.subset and not cff_font?(document, font) do
         update_embedded_font_program(document, font)
       else
         document
@@ -1419,7 +1676,7 @@ defmodule PaperForge.Document do
     cid_font = document |> fetch_object!(font.cid_font_reference) |> Map.fetch!(:value)
     descriptor_reference = Map.fetch!(cid_font, "FontDescriptor")
     descriptor = document |> fetch_object!(descriptor_reference) |> Map.fetch!(:value)
-    Map.fetch!(descriptor, "FontFile2")
+    Map.get(descriptor, "FontFile2") || Map.fetch!(descriptor, "FontFile3")
   end
 
   defp font_source_hash(%Font{data_hash: hash}, _source_data) when is_binary(hash), do: hash
@@ -1536,7 +1793,8 @@ defmodule PaperForge.Document do
          hash,
          jpeg_data
        ) do
-    metadata = JPEG.parse!(jpeg_data)
+    metadata =
+      PerformanceCache.fetch(:jpeg_parse, hash, fn -> JPEG.parse!(jpeg_data) end, 64)
 
     resource_name =
       ImageRegistry.next_resource_name(document.image_registry)
@@ -1612,7 +1870,8 @@ defmodule PaperForge.Document do
          hash,
          png_data
        ) do
-    metadata = PNG.parse!(png_data)
+    metadata =
+      PerformanceCache.fetch(:png_decode, hash, fn -> PNG.parse!(png_data) end, 64)
 
     resource_name =
       ImageRegistry.next_resource_name(document.image_registry)
@@ -1669,6 +1928,110 @@ defmodule PaperForge.Document do
     {updated_document, registered_image}
   end
 
+  defp register_webp(
+         %__MODULE__{} = document,
+         webp_data
+       ) do
+    hash = Image.hash(webp_data)
+
+    case ImageRegistry.fetch(document.image_registry, hash) do
+      {:ok, image} ->
+        {document, image}
+
+      :error ->
+        create_and_register_webp(
+          document,
+          hash,
+          webp_data
+        )
+    end
+  end
+
+  defp create_and_register_webp(
+         %__MODULE__{} = document,
+         hash,
+         webp_data
+       ) do
+    metadata =
+      PerformanceCache.fetch(:webp_decode, hash, fn -> WebP.parse!(webp_data) end, 64)
+
+    resource_name =
+      ImageRegistry.next_resource_name(document.image_registry)
+
+    smask_metadata = %{
+      width: metadata.width,
+      height: metadata.height,
+      smask_compressed_data: compress_webp_alpha_for_smask(metadata.alpha_data, metadata.width)
+    }
+
+    {document, smask_reference} =
+      maybe_add_png_smask(
+        document,
+        smask_metadata
+      )
+
+    image_dictionary =
+      %{
+        "Type" => {:name, "XObject"},
+        "Subtype" => {:name, "Image"},
+        "Width" => metadata.width,
+        "Height" => metadata.height,
+        "ColorSpace" => Image.pdf_color_space(metadata.color_space),
+        "BitsPerComponent" => metadata.bits_per_component,
+        "Filter" => {:name, "FlateDecode"}
+      }
+      |> maybe_put_smask(smask_reference)
+
+    image_stream =
+      Stream.new(
+        :zlib.compress(metadata.rgb_data),
+        dictionary: image_dictionary
+      )
+
+    {document, image_reference} =
+      add_object(document, image_stream)
+
+    image =
+      Image.new(
+        hash,
+        :png,
+        metadata,
+        webp_data,
+        resource_name,
+        image_reference
+      )
+
+    {updated_registry, registered_image} =
+      ImageRegistry.register(
+        document.image_registry,
+        image
+      )
+
+    updated_document = %{
+      document
+      | image_registry: updated_registry
+    }
+
+    {updated_document, registered_image}
+  end
+
+  defp compress_webp_alpha_for_smask(nil, _width), do: nil
+
+  defp compress_webp_alpha_for_smask(alpha_data, width) do
+    alpha_data
+    |> prepend_png_filter_zero_rows(width, [])
+    |> :zlib.compress()
+  end
+
+  defp prepend_png_filter_zero_rows(<<>>, _width, acc) do
+    acc |> Enum.reverse() |> IO.iodata_to_binary()
+  end
+
+  defp prepend_png_filter_zero_rows(data, width, acc) do
+    <<row::binary-size(^width), rest::binary>> = data
+    prepend_png_filter_zero_rows(rest, width, [[0, row] | acc])
+  end
+
   defp maybe_add_png_smask(
          %__MODULE__{} = document,
          %{smask_compressed_data: nil}
@@ -1680,32 +2043,55 @@ defmodule PaperForge.Document do
          %__MODULE__{} = document,
          metadata
        ) do
-    smask_dictionary = %{
-      "Type" => {:name, "XObject"},
-      "Subtype" => {:name, "Image"},
-      "Width" => metadata.width,
-      "Height" => metadata.height,
-      "ColorSpace" => {:name, "DeviceGray"},
-      "BitsPerComponent" => 8,
-      "Filter" => {:name, "FlateDecode"},
-      "DecodeParms" => %{
-        "Predictor" => 15,
-        "Colors" => 1,
-        "BitsPerComponent" => 8,
-        "Columns" => metadata.width
-      }
-    }
-
-    smask_stream =
-      Stream.new(
-        metadata.smask_compressed_data,
-        dictionary: smask_dictionary
+    smask_hash =
+      :crypto.hash(
+        :sha256,
+        <<metadata.width::32-big, metadata.height::32-big,
+          metadata.smask_compressed_data::binary>>
       )
 
-    add_object(
-      document,
-      smask_stream
-    )
+    case ImageRegistry.fetch_smask(document.image_registry, smask_hash) do
+      {:ok, smask_reference} ->
+        {document, smask_reference}
+
+      :error ->
+        smask_dictionary = %{
+          "Type" => {:name, "XObject"},
+          "Subtype" => {:name, "Image"},
+          "Width" => metadata.width,
+          "Height" => metadata.height,
+          "ColorSpace" => {:name, "DeviceGray"},
+          "BitsPerComponent" => 8,
+          "Filter" => {:name, "FlateDecode"},
+          "DecodeParms" => %{
+            "Predictor" => 15,
+            "Colors" => 1,
+            "BitsPerComponent" => 8,
+            "Columns" => metadata.width
+          }
+        }
+
+        smask_stream =
+          Stream.new(
+            metadata.smask_compressed_data,
+            dictionary: smask_dictionary
+          )
+
+        {document, smask_reference} =
+          add_object(
+            document,
+            smask_stream
+          )
+
+        updated_registry =
+          ImageRegistry.put_smask(
+            document.image_registry,
+            smask_hash,
+            smask_reference
+          )
+
+        {%{document | image_registry: updated_registry}, smask_reference}
+    end
   end
 
   defp maybe_put_smask(dictionary, nil) do

@@ -439,14 +439,92 @@ defmodule PaperForge do
   @doc """
   Extracts readable text from a PDF document using `/ToUnicode` CMaps and standard encodings.
 
-  Options include `:pages` (`:all`, `Range.t()`, or list of 1-based page numbers)
-  and `:format` (`:pages` returning `[%{page: pos_integer(), text: binary()}]`,
-  or `:text` returning a single joined string).
+  Options include `:pages` (`:all`, `Range.t()`, or list of 1-based page numbers),
+  `:format` (`:pages` returning `[%{page: pos_integer(), text: binary()}]`,
+  or `:text` returning a single joined string), and `:layout` (`true` to include
+  positioned `spans` with `%{text, x, y, font_size}`).
   """
   defdelegate extract_text(document, options \\ []), to: PaperForge.PDF.Inspection
 
+  @doc """
+  Extracts structured tables from a PDF document by clustering positioned text spans
+  into visual rows and aligned columns (`[%{page: pos_integer(), rows: [[binary()]]}]`).
+  """
+  defdelegate extract_tables(document, options \\ []), to: PaperForge.PDF.Inspection
+
   @doc "Extracts and decodes all `/EmbeddedFiles` attachments from a document."
   defdelegate extract_attachments(document), to: PaperForge.PDF.Inspection
+
+  @doc """
+  Splits a PDF document, binary, or file path into multiple `%PaperForge.Document{}`
+  chunks (by 1-page default, `[chunk_size: n]`, or explicit page ranges).
+  """
+  defdelegate split(source, ranges_or_options \\ []), to: PaperForge.PDF.Composer
+
+  @doc "Splits a PDF document, binary, or file path and raises on error."
+  defdelegate split!(source, ranges_or_options \\ []), to: PaperForge.PDF.Composer
+
+  @doc """
+  Stamps a page from `overlay_source` onto pages of `base_source` as a PDF Form XObject
+  (`:foreground` or `:background`).
+  """
+  defdelegate overlay(base_source, overlay_source, options \\ []), to: PaperForge.PDF.Composer
+
+  @doc "Stamps a page from `overlay_source` onto `base_source` and raises on error."
+  defdelegate overlay!(base_source, overlay_source, options \\ []), to: PaperForge.PDF.Composer
+
+  @doc """
+  Physically redacts PII or custom regex/literal patterns from PDF page content
+  streams (and optionally `/Info` metadata), returning `{:ok, document}` or `{:error, reason}`.
+  """
+  defdelegate redact(source, options \\ []), to: PaperForge.PDF.Redactor
+
+  @doc "Physically redacts PII/patterns from a PDF and raises on error."
+  defdelegate redact!(source, options \\ []), to: PaperForge.PDF.Redactor
+
+  @doc """
+  Compares two PDFs (documents, binaries, or file paths) across page counts,
+  metadata, page-by-page text lines, attachments, and signatures.
+  """
+  defdelegate diff(left_source, right_source, options \\ []), to: PaperForge.PDF.Diff
+
+  @doc "Compares two PDFs and raises on error."
+  defdelegate diff!(left_source, right_source, options \\ []), to: PaperForge.PDF.Diff
+
+  @doc """
+  Streams a lazy `Enumerable` of `%PaperForge.Page{}` structs directly to `path`
+  in constant O(1) page memory (designed for 10,000+ page documents).
+  """
+  defdelegate stream_to_file(pages_enumerable, path, options \\ []),
+    to: PaperForge.PDF.StreamWriter
+
+  @doc "Streams a lazy `Enumerable` of `%PaperForge.Page{}` structs to a PDF binary."
+  defdelegate stream_to_binary(pages_enumerable, options \\ []), to: PaperForge.PDF.StreamWriter
+
+  @doc """
+  Cryptographically verifies PAdES / PKCS#7 digital signatures in a PDF binary or
+  file path by recomputing `/ByteRange` digests and validating signatures via `:public_key`.
+  """
+  defdelegate verify_signatures(pdf_or_path, options \\ []),
+    to: PaperForge.Signature,
+    as: :verify
+
+  @doc "Cryptographically verifies PDF digital signatures and raises on error."
+  defdelegate verify_signatures!(pdf_or_path, options \\ []),
+    to: PaperForge.Signature,
+    as: :verify!
+
+  @doc """
+  Prepares a PDF/A-3b document with an embedded Factur-X / ZUGFeRD structured XML
+  invoice, `/AFRelationship` metadata, sRGB ICC profile, and Factur-X 1.0 XMP schema.
+  """
+  defdelegate factur_x(document, xml_binary, options \\ []), to: PaperForge.Compliance
+
+  @doc """
+  Prepares a document for PDF/UA-1 accessibility compliance (`/Lang`, `/MarkInfo`,
+  `/StructTreeRoot`, `DisplayDocTitle`, and `pdfuaid:part` XMP metadata).
+  """
+  defdelegate prepare_pdf_ua(document, options \\ []), to: PaperForge.Compliance
 
   @doc """
   Appends an incremental (`append-only` / `/Prev`) revision to `base_pdf` containing

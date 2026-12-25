@@ -5,6 +5,32 @@ All notable changes to PaperForge will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-12
+
+### Added
+
+- **Live hot-reload preview CLI (`mix paper_forge.preview`)**: zero-dependency pure-OTP `:gen_tcp` preview server for `.paperforge` templates with automatic browser reload on save (`--port`, `--host`, `--data`, `--root`, `--theme`).
+- **Positioned text & table extraction (AI/RAG)**: `PaperForge.extract_text(pdf, layout: true)` returns positioned text spans (`%{text, x, y, font_size}`), and `PaperForge.extract_tables/2` clusters positioned spans into structured rows and aligned columns (`[%{page: n, rows: [[cell]]}]`).
+- **PDF Composer (`PaperForge.PDF.Composer`)**: pure-Elixir `merge/2`, `split/2`, `split!/2`, `extract_pages/3`, and `overlay/3` (`overlay!/3` for foreground/background Form XObject stamping) with deterministic indirect-object remapping and bookmark preservation, exposed via `PaperForge.split/2`, `PaperForge.split!/2`, `PaperForge.overlay/3`, and `PaperForge.overlay!/3`.
+- **OpenType CFF (`.otf`), TrueType Collections (`.ttc`), `kern`/`GPOS` `TJ` kerning, & `GSUB` ligatures**: `PaperForge.Fonts.TrueType` parses OpenType CFF (`OTTO` / `CFF `) fonts (embedding as `/CIDFontType0` + `/FontFile3`), TrueType Collection containers (`"ttcf"` via `font_index:`), Format-0 `kern` + OpenType `GPOS` (LookupType 2 Format 1/2 + Extension Type 9) kerning tables, and OpenType `GSUB` ligature tables (`PaperForge.Fonts.OpenTypeTables`, LookupType 4 `liga`/`clig`). `PaperForge.Graphics.Text` emits direct `TJ` kerning adjustments (`kerning: true`) and applies `GSUB` ligature substitution (`ligatures: true`).
+- **Editorial Typography — Knuth-Plass Line Breaking & TeX/Liang Hyphenation**: opt-in global optimal paragraph breaking (`line_breaking: :knuth_plass` in `PaperForge.TextWrapper` / `PaperForge.Layout.KnuthPlass`) paired with Frank Liang's TeX hyphenation (`PaperForge.Layout.Hyphenation`, built-in `:en`, `:es`, `:fr`, `:de` [1996 reform], and `:pt` pattern sets plus `compile_patterns/1` for custom TeX dictionaries, exposed in `.paperforge` and `priv/paperforge.schema.json`).
+- **RTL / BiDi visual reordering & Arabic shaping (`PaperForge.Fonts.Bidi`)**: pure-Elixir BiDi reordering (`direction: :ltr | :rtl | :auto` in `PaperForge.Graphics.Text`) supporting Hebrew/Arabic mixed with LTR text & digits, paired bracket mirroring, and Arabic contextual presentation-form shaping (`Lam-Alef` ligatures included).
+- **Factur-X / ZUGFeRD hybrid e-invoicing (`PaperForge.factur_x/3`) & Guide**: attaches structured invoice XML with `/AFRelationship`, embeds the Factur-X 1.0 XMP extension schema (`minimum`, `basic_wl`, `basic`, `en16931`, `extended`), applies the built-in sRGB ICC profile, passes PDF/A-3b validation, and ships [`INVOICING.md`](INVOICING.md) + `examples/factur_x_invoice.exs`.
+- **PDF/UA-1 accessibility compliance (`PaperForge.prepare_pdf_ua/2`)**: ensures `/Lang`, `/MarkInfo`, `/StructTreeRoot`, `DisplayDocTitle`, and `pdfuaid:part` XMP metadata, with full `PaperForge.Compliance.validate(doc, profile: :pdf_ua_1)` checking including `Figure` `/Alt` text verification.
+- **Declarative, Chart & AcroForm polish**: literal `$` values and `\$` escaping in `.paperforge` templates, auto-width Y-axis category labels on `:horizontal_bar` charts, and integrated `:label` text rendering for `PaperForge.AcroForm` checkboxes and radio buttons.
+- **Pure-Elixir WebP Lossless (`VP8L`) & Lossy (`VP8`) image support (`PaperForge.Images.WebP`)**: native decoding of RIFF `VP8L` lossless, RFC 6386 `VP8` lossy keyframes (boolean arithmetic decoder, intra 16x16 & 4x4 `B_PRED`, integer IDCT/IWHT, loop filter, BT.601 YUV->RGB), and `VP8X` `"ALPH"` alpha chunks (uncompressed & VP8L-compressed with all 4 filters), with RGB + RGBA `/SMask` deduplication.
+- **Cryptographic Signature Verification (`PaperForge.Signature.verify/2` / `PaperForge.verify_signatures/2`)**: recomputes `/ByteRange` digests and cryptographically verifies PKCS#7 / CMS `SignedData` signatures (RSA PKCS#1 v1.5, RSA-PSS, ECDSA) via `:public_key`, detecting single-byte tampering and supporting post-signature LTV `/DSS` incremental updates.
+- **Legacy RC4-128 (`V=2, R=3`) & RC4-40 (`V=1, R=2`) Decryption**: `PaperForge.open/2` now decrypts legacy RC4-encrypted PDFs alongside AES-128 (`R=4`) and AES-256 (`R=5/6`).
+- **PAdES-LTV (`PaperForge.Security.LTV`)**: pure-Elixir DER ASN.1 RFC 3161 `TimeStampReq` builder (`build_timestamp_request/2`), `/DSS` (Document Security Store: `/Certs`, `/OCSPs`, `/CRLs`, `/VRI`) incremental appender (`add_dss/3` preserving existing PAdES signatures), and `inspect_dss/1`.
+- **Real PII Content Redaction (`PaperForge.redact/2`)**: physically removes/replaces matched emails, credit cards, SSN, CURP, RFC, phones, or custom regex/literal patterns directly inside PDF page content streams and Form XObjects (with optional `scrub_metadata: true`), ensuring zero sensitive text remains extractable.
+- **PDF Structural & Text Diff (`PaperForge.diff/3`)**: deterministic comparison of page counts, metadata, page-by-page line diffs, attachments, and signature counts between two PDFs.
+- **Constant-Memory Streaming Writer (`PaperForge.stream_to_file/3`, `PaperForge.stream_to_binary/2`)**: streams lazy `Enumerable` / `Stream` page sequences directly to disk one page at a time for 10,000+ page documents with O(1) page memory.
+- **Phoenix LiveDashboard & Telemetry Observability (`PaperForge.Runtime.LiveDashboard`)**: zero-dependency `snapshot/0`, `metric_definitions/0` (ready for `Telemetry.Metrics` / LiveDashboard / Prometheus), and `format_report/0`.
+
+### Performance
+
+- **Image XObject & `/SMask` deduplication**: SHA-256 deduplication of PNG `/SMask` alpha channels in `PaperForge.ImageRegistry` alongside process-local PNG/JPEG decode caching, preventing redundant image and alpha stream embedding across multi-page documents.
+
 ## [1.6.0] - 2026-12-11
 
 ### Added

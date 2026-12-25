@@ -54,12 +54,14 @@ defmodule PaperForge.Declarative do
     cell_align cell_valign body_fill_color weight heading_options subtitle_size title_gap legend_size legend_gap legend_marker_size radial_size
     separator_height separator_length separator_width separator_color show_separator
     font_size text_color text_align border_width border_radius check_color check_width
+    line_breaking direction kerning ligatures
   )a
   @enum_values ~w(
     left center right justify top middle bottom stretch contain cover fill ordered unordered
     keep split error clip ellipsis continue portrait landscape all none a3 a4 a5 letter legal
     rectangle circle ellipse polygon italic oblique
     bar horizontal_bar line area scatter pie donut regular bold content l m q h
+    greedy knuth_plass en es fr de pt ltr rtl auto
   )a
   @declarative_font_slots for index <- 1..64,
                               do: String.to_atom("paperforge_declarative_font_#{index}")
@@ -1282,6 +1284,7 @@ defmodule PaperForge.Declarative do
       choices:
         Enum.map(choices, fn choice ->
           [page: choice["page"], rect: choice["rect"], value: to_text(choice["value"])]
+          |> maybe_put(:label, choice["label"])
         end)
     }
   end
@@ -1301,6 +1304,7 @@ defmodule PaperForge.Declarative do
       origin: form_origin(form["origin"]),
       default: form["default"],
       tooltip: form["tooltip"],
+      label: form["label"],
       font: if(form["font"], do: font_key(form["font"], font_keys)),
       font_size: form["font_size"],
       padding: form["padding"],
@@ -1497,6 +1501,8 @@ defmodule PaperForge.Declarative do
 
   defp resolve_tokens(value, tokens), do: resolve_tokens(value, tokens, MapSet.new())
 
+  defp resolve_tokens("\\$" <> rest, _tokens, _seen), do: "$" <> rest
+
   defp resolve_tokens("$" <> path, tokens, seen) do
     cond do
       MapSet.member?(seen, path) ->
@@ -1506,10 +1512,7 @@ defmodule PaperForge.Declarative do
         raise ArgumentError, "maximum token reference depth exceeded"
 
       true ->
-        case lookup(tokens, path) do
-          nil -> raise ArgumentError, "unknown design token $#{path}"
-          value -> resolve_tokens(value, tokens, MapSet.put(seen, path))
-        end
+        resolve_token_lookup(path, tokens, seen)
     end
   end
 
@@ -1520,6 +1523,23 @@ defmodule PaperForge.Declarative do
     do: Map.new(value, fn {key, item} -> {key, resolve_tokens(item, tokens, seen)} end)
 
   defp resolve_tokens(value, _tokens, _seen), do: value
+
+  defp resolve_token_lookup(path, tokens, seen) do
+    case lookup(tokens, path) do
+      nil ->
+        if dotted_token_path?(path) do
+          raise ArgumentError, "unknown design token $#{path}"
+        else
+          "$" <> path
+        end
+
+      value ->
+        resolve_tokens(value, tokens, MapSet.put(seen, path))
+    end
+  end
+
+  defp dotted_token_path?(path),
+    do: Regex.match?(~r/^[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z0-9_.-]+$/, path)
 
   defp compile_styles(system, context, font_keys) do
     styles = Map.new(system.styles, fn {name, _} -> {name, named_style!(system, name)} end)

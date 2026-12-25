@@ -4,6 +4,7 @@ defmodule PaperForge.Fonts.TrueType do
   """
 
   alias PaperForge.FontError
+  alias PaperForge.Fonts.OpenTypeTables
   alias PaperForge.Fonts.Subsetter
 
   @required_tables [
@@ -19,12 +20,28 @@ defmodule PaperForge.Fonts.TrueType do
     "glyf"
   ]
 
+  @cff_required_tables [
+    "head",
+    "hhea",
+    "maxp",
+    "hmtx",
+    "cmap",
+    "name",
+    "OS/2",
+    "post",
+    "CFF "
+  ]
+
   @type t :: %{
           optional(:data_hash) => binary(),
           optional(:gid_to_codepoints) => %{
             optional(non_neg_integer()) => [{non_neg_integer(), pos_integer()}]
           },
           optional(:static_table_checksums) => %{optional(binary()) => non_neg_integer()},
+          optional(:format) => :truetype | :cff,
+          optional(:cff_data) => binary() | nil,
+          optional(:kerning_pairs) => %{{non_neg_integer(), non_neg_integer()} => integer()},
+          optional(:ligatures) => %{optional([non_neg_integer()]) => non_neg_integer()},
           data: binary(),
           units_per_em: pos_integer(),
           number_of_glyphs: non_neg_integer(),
@@ -56,16 +73,28 @@ defmodule PaperForge.Fonts.TrueType do
     end)
   end
 
-  @spec parse(binary()) :: {:ok, t()} | {:error, term()}
-  def parse(data) when is_binary(data) do
-    with {:ok, tables} <- table_directory(data),
-         :ok <- require_tables(tables),
+  @doc """
+  Parses a TrueType (`.ttf`), OpenType/CFF (`.otf`), or TrueType Collection (`.ttc`) binary.
+
+  ## Options
+
+    * `:font_index` - zero-based font index to extract from a TrueType Collection (default `0`).
+  """
+  @spec parse(binary(), keyword()) :: {:ok, t()} | {:error, term()}
+  def parse(data, options \\ [])
+
+  def parse(data, options) when is_binary(data) and is_list(options) do
+    with {:ok, font_index} <- validate_parse_options(options),
+         {:ok, format, tables} <- table_directory(data, font_index),
+         :ok <- require_tables(tables, format),
          {:ok, head} <- parse_head(table(data, tables, "head")),
          {:ok, hhea} <- parse_hhea(table(data, tables, "hhea")),
          {:ok, maxp} <- parse_maxp(table(data, tables, "maxp")),
          {:ok, glyph_offsets} <-
-           parse_loca(
-             table(data, tables, "loca"),
+           parse_glyph_offsets(
+             format,
+             data,
+             tables,
              head.index_to_loc_format,
              maxp.number_of_glyphs
            ),
@@ -81,11 +110,21 @@ defmodule PaperForge.Fonts.TrueType do
          {:ok, post} <- parse_post(table(data, tables, "post")) do
       unicode_to_cid = character_ids(unicode_to_gid)
       tables_map = raw_tables(data, tables)
+      cff_data = if format == :cff, do: Map.get(tables_map, "CFF "), else: nil
+      kern_pairs = parse_optional_kern(tables_map)
+      gpos_pairs = OpenTypeTables.parse_gpos(Map.get(tables_map, "GPOS"))
+      kerning_pairs = Map.merge(kern_pairs, gpos_pairs)
+      ligatures = OpenTypeTables.parse_gsub(Map.get(tables_map, "GSUB"))
+      data_hash = font_data_hash(data, font_index)
 
       {:ok,
        %{
+         format: format,
+         cff_data: cff_data,
+         kerning_pairs: kerning_pairs,
+         ligatures: ligatures,
          data: data,
-         data_hash: :crypto.hash(:sha256, data),
+         data_hash: data_hash,
          units_per_em: head.units_per_em,
          number_of_glyphs: maxp.number_of_glyphs,
          unicode_to_gid: unicode_to_gid,
@@ -110,9 +149,9 @@ defmodule PaperForge.Fonts.TrueType do
       {:error, :invalid_font}
   end
 
-  @spec parse!(binary()) :: t()
-  def parse!(data) do
-    case parse(data) do
+  @spec parse!(binary(), keyword()) :: t()
+  def parse!(data, options \\ []) do
+    case parse(data, options) do
       {:ok, font} ->
         font
 
@@ -142,6 +181,40 @@ defmodule PaperForge.Fonts.TrueType do
     |> div(units_per_em)
   end
 
+  @doc """
+  Returns the pairwise kerning adjustment between `cp1` and `cp2` scaled to 1000-unit em space.
+
+  Returns `0` when no kerning pair is defined for the given codepoints.
+  """
+  @spec kerning_adjustment(map(), non_neg_integer(), non_neg_integer()) :: integer()
+  def kerning_adjustment(
+        %{kerning_pairs: kerning_pairs, units_per_em: units_per_em} = font,
+        cp1,
+        cp2
+      )
+      when is_map(kerning_pairs) and map_size(kerning_pairs) > 0 and is_integer(units_per_em) and
+             units_per_em > 0 do
+    with {:ok, gid1} <- glyph_id(font, cp1),
+         {:ok, gid2} <- glyph_id(font, cp2),
+         value when is_integer(value) and value != 0 <- Map.get(kerning_pairs, {gid1, gid2}, 0) do
+      div(value * 1000, units_per_em)
+    else
+      _ -> 0
+    end
+  end
+
+  def kerning_adjustment(_font, _cp1, _cp2), do: 0
+
+  @doc """
+  Applies parsed OpenType `GSUB` ligature substitutions to a list of glyph IDs.
+  """
+  @spec apply_ligatures(map(), [non_neg_integer()]) :: [non_neg_integer()]
+  def apply_ligatures(%{ligatures: ligatures}, gids) when is_map(ligatures) and is_list(gids) do
+    OpenTypeTables.apply_ligatures(gids, ligatures)
+  end
+
+  def apply_ligatures(_font, gids) when is_list(gids), do: gids
+
   @spec glyph_dependencies(t(), non_neg_integer()) :: [non_neg_integer()]
   def glyph_dependencies(font, glyph_id) do
     font
@@ -157,8 +230,64 @@ defmodule PaperForge.Fonts.TrueType do
     end)
   end
 
-  defp table_directory(<<0x00010000::32, num_tables::16, _rest::binary>> = data) do
-    records_offset = 12
+  defp validate_parse_options(options) do
+    if Keyword.keyword?(options) do
+      case Keyword.get(options, :font_index, 0) do
+        index when is_integer(index) and index >= 0 -> {:ok, index}
+        _ -> {:error, :invalid_font_index}
+      end
+    else
+      {:error, :invalid_font_index}
+    end
+  end
+
+  defp font_data_hash(data, 0), do: :crypto.hash(:sha256, data)
+
+  defp font_data_hash(data, font_index),
+    do: :crypto.hash(:sha256, <<data::binary, font_index::32-big>>)
+
+  defp table_directory(
+         <<"ttcf", _major::16-big, _minor::16-big, num_fonts::32-big, rest::binary>> = data,
+         font_index
+       ) do
+    cond do
+      font_index < 0 or font_index >= num_fonts ->
+        {:error, :invalid_font_index}
+
+      byte_size(rest) < num_fonts * 4 ->
+        {:error, :invalid_font}
+
+      true ->
+        <<sfnt_offset::32-big>> = binary_part(rest, font_index * 4, 4)
+        table_directory_at(data, sfnt_offset)
+    end
+  end
+
+  defp table_directory(data, 0), do: table_directory_at(data, 0)
+  defp table_directory(_data, _font_index), do: {:error, :invalid_font_index}
+
+  defp table_directory_at(data, sfnt_offset)
+       when sfnt_offset >= 0 and sfnt_offset + 12 <= byte_size(data) do
+    case binary_part(data, sfnt_offset, 12) do
+      <<0x00010000::32, num_tables::16, _rest::binary>> ->
+        parse_table_directory(data, sfnt_offset, num_tables, :truetype)
+
+      <<"true", num_tables::16, _rest::binary>> ->
+        parse_table_directory(data, sfnt_offset, num_tables, :truetype)
+
+      <<"OTTO", num_tables::16, _rest::binary>> ->
+        parse_table_directory(data, sfnt_offset, num_tables, :cff)
+
+      _ ->
+        {:error, :unsupported_font_format}
+    end
+  end
+
+  defp table_directory_at(_data, 0), do: {:error, :unsupported_font_format}
+  defp table_directory_at(_data, _sfnt_offset), do: {:error, :invalid_font}
+
+  defp parse_table_directory(data, sfnt_offset, num_tables, format) do
+    records_offset = sfnt_offset + 12
     records_size = num_tables * 16
 
     if byte_size(data) < records_offset + records_size do
@@ -169,12 +298,8 @@ defmodule PaperForge.Fonts.TrueType do
         |> binary_part(records_offset, records_size)
         |> parse_table_records(%{})
 
-      {:ok, records}
+      {:ok, format, records}
     end
-  end
-
-  defp table_directory(_data) do
-    {:error, :unsupported_font_format}
   end
 
   defp parse_table_records(<<>>, tables), do: tables
@@ -189,14 +314,37 @@ defmodule PaperForge.Fonts.TrueType do
     )
   end
 
-  defp require_tables(tables) do
-    missing =
-      Enum.reject(@required_tables, &Map.has_key?(tables, &1))
+  defp require_tables(tables, :cff) do
+    if Map.has_key?(tables, "CFF ") do
+      check_required_tables(tables, @cff_required_tables)
+    else
+      {:error, :unsupported_font_format}
+    end
+  end
+
+  defp require_tables(tables, :truetype) do
+    check_required_tables(tables, @required_tables)
+  end
+
+  defp check_required_tables(tables, required) do
+    missing = Enum.reject(required, &Map.has_key?(tables, &1))
 
     case missing do
       [] -> :ok
       _ -> {:error, :invalid_font}
     end
+  end
+
+  defp parse_glyph_offsets(:cff, _data, _tables, _index_to_loc_format, _number_of_glyphs) do
+    {:ok, []}
+  end
+
+  defp parse_glyph_offsets(:truetype, data, tables, index_to_loc_format, number_of_glyphs) do
+    parse_loca(
+      table(data, tables, "loca"),
+      index_to_loc_format,
+      number_of_glyphs
+    )
   end
 
   defp table(data, tables, tag) do
@@ -639,6 +787,63 @@ defmodule PaperForge.Fonts.TrueType do
 
   defp parse_post(_data), do: {:ok, %{italic_angle: 0}}
 
+  defp parse_optional_kern(%{"kern" => kern_data}), do: parse_kern(kern_data)
+  defp parse_optional_kern(_tables), do: %{}
+
+  defp parse_kern(<<0::16, n_tables::16, rest::binary>>) do
+    parse_kern_subtables(rest, n_tables, %{})
+  end
+
+  defp parse_kern(_data), do: %{}
+
+  defp parse_kern_subtables(_data, 0, pairs), do: pairs
+  defp parse_kern_subtables(<<>>, _remaining, pairs), do: pairs
+
+  defp parse_kern_subtables(
+         <<_version::16, length::16, coverage::16, rest::binary>>,
+         remaining,
+         pairs
+       )
+       when length >= 6 and byte_size(rest) >= length - 6 do
+    body_size = length - 6
+    <<body::binary-size(^body_size), next_subtables::binary>> = rest
+    format = Bitwise.bsr(coverage, 8)
+    minimum? = Bitwise.band(coverage, 0x0002) == 0x0002
+
+    updated_pairs =
+      if format == 0 and not minimum? do
+        parse_kern_format0(body, pairs)
+      else
+        pairs
+      end
+
+    parse_kern_subtables(next_subtables, remaining - 1, updated_pairs)
+  end
+
+  defp parse_kern_subtables(_data, _remaining, pairs), do: pairs
+
+  defp parse_kern_format0(
+         <<n_pairs::16, _search_range::16, _entry_selector::16, _range_shift::16,
+           pairs_data::binary>>,
+         pairs
+       ) do
+    parse_kern_pairs(pairs_data, n_pairs, pairs)
+  end
+
+  defp parse_kern_format0(_body, pairs), do: pairs
+
+  defp parse_kern_pairs(_data, 0, pairs), do: pairs
+
+  defp parse_kern_pairs(
+         <<left_gid::16, right_gid::16, value::signed-16, rest::binary>>,
+         remaining,
+         pairs
+       ) do
+    parse_kern_pairs(rest, remaining - 1, Map.put(pairs, {left_gid, right_gid}, value))
+  end
+
+  defp parse_kern_pairs(_data, _remaining, pairs), do: pairs
+
   defp uint16_at(data, index), do: uint16_at_byte(data, index * 2)
 
   defp uint16_at_byte(data, offset) do
@@ -703,6 +908,8 @@ defmodule PaperForge.Fonts.TrueType do
       <<>>
     end
   end
+
+  defp glyph_binary(_font, _glyph_id), do: <<>>
 
   defp composite_dependencies(
          <<number_of_contours::signed-16, _bbox::binary-size(8), components::binary>>,

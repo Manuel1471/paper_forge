@@ -47,7 +47,9 @@ defmodule PaperForge.Font do
     font_file_reference: nil,
     cid_map_reference: nil,
     data_hash: nil,
-    gid_to_codepoints: nil
+    gid_to_codepoints: nil,
+    format: :truetype,
+    kerning_pairs: %{}
   ]
 
   @type family ::
@@ -73,6 +75,11 @@ defmodule PaperForge.Font do
           :builtin
           | :truetype
 
+  @type format ::
+          :builtin
+          | :truetype
+          | :cff
+
   @type t :: %__MODULE__{
           key: atom(),
           base_font: binary(),
@@ -95,7 +102,9 @@ defmodule PaperForge.Font do
           font_file_reference: Reference.t() | nil,
           cid_map_reference: Reference.t() | nil,
           data_hash: binary() | nil,
-          gid_to_codepoints: map() | nil
+          gid_to_codepoints: map() | nil,
+          format: format(),
+          kerning_pairs: %{{non_neg_integer(), non_neg_integer()} => integer()}
         }
 
   @doc """
@@ -128,7 +137,9 @@ defmodule PaperForge.Font do
       to_unicode_reference: nil,
       used_glyphs: nil,
       metrics_id: {:builtin, Map.fetch!(definition, :key)},
-      subset: false
+      subset: false,
+      format: :builtin,
+      kerning_pairs: %{}
     }
   end
 
@@ -181,7 +192,9 @@ defmodule PaperForge.Font do
       font_file_reference: Keyword.get(options, :font_file_reference),
       cid_map_reference: Keyword.get(options, :cid_map_reference),
       data_hash: Keyword.get(options, :data_hash),
-      gid_to_codepoints: Map.get(font, :gid_to_codepoints)
+      gid_to_codepoints: Map.get(font, :gid_to_codepoints),
+      format: Map.get(font, :format, :truetype),
+      kerning_pairs: Map.get(font, :kerning_pairs, %{})
     }
   end
 

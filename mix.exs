@@ -1,7 +1,7 @@
 defmodule PaperForge.MixProject do
   use Mix.Project
 
-  @version "1.6.0"
+  @version "1.7.0"
   @source_url "https://github.com/Manuel1471/paper_forge"
 
   def project do
@@ -84,6 +84,7 @@ defmodule PaperForge.MixProject do
         "PHOENIX.md",
         "MIGRATING.md",
         "INTEROPERABILITY.md",
+        "INVOICING.md",
         "PRODUCTION.md",
         "LICENSE"
       ]
@@ -109,6 +110,7 @@ defmodule PaperForge.MixProject do
         "PHOENIX.md",
         "MIGRATING.md",
         "INTEROPERABILITY.md",
+        "INVOICING.md",
         "PRODUCTION.md",
         "LICENSE"
       ]

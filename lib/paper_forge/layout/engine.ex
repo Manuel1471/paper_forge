@@ -2146,39 +2146,97 @@ defmodule PaperForge.Layout.Engine do
 
     col_offsets = prefix_offsets_tuple(column_widths, x)
     row_offsets = prefix_offsets_tuple(Enum.map(measured_rows, & &1.height), y)
+    col_count = tuple_size(col_offsets) - 1
+    row_count = tuple_size(row_offsets) - 1
 
     body_font = Keyword.get(opts, :font, document.default_font)
     body_size = Keyword.get(opts, :size, 9)
+    body_line_height = table_line_height(block, false)
     body_color = Keyword.get(opts, :color, PaperForge.Color.black())
+    body_fill_color = Keyword.get(opts, :body_fill_color)
+    stripe_fill_color = Keyword.get(opts, :stripe_fill_color)
+    header_font = Keyword.get(opts, :header_font, body_font)
+    header_size = Keyword.get(opts, :header_size, body_size)
+    header_line_height = table_line_height(block, true)
+    header_color = Keyword.get(opts, :header_color, body_color)
+    header_fill_color = Keyword.get(opts, :header_fill_color, PaperForge.Color.gray(0.92))
+    default_border_color = Keyword.get(opts, :stroke_color, PaperForge.Color.gray(0.65))
     line_width = Keyword.get(opts, :line_width, 0.5)
+    borders_enabled? = is_number(line_width) and line_width > 0
+    default_borders = Keyword.get(opts, :borders, :all)
+
+    uniform_borders? =
+      borders_enabled? and not is_nil(default_border_color) and
+        uniform_borders_spec?(default_borders) and row_count > 0 and col_count > 0 and
+        uniform_table_grid?(measured_rows, col_count, default_border_color)
+
+    body_row_style = %{
+      fill: body_fill_color,
+      font: body_font,
+      size: body_size,
+      line_height: body_line_height,
+      color: body_color
+    }
+
+    stripe_row_style =
+      if is_nil(stripe_fill_color),
+        do: body_row_style,
+        else: %{body_row_style | fill: stripe_fill_color}
+
+    header_row_style = %{
+      fill: header_fill_color,
+      font: header_font,
+      size: header_size,
+      line_height: header_line_height,
+      color: header_color
+    }
 
     %{
       col_offsets: col_offsets,
-      col_count: tuple_size(col_offsets) - 1,
+      col_count: col_count,
       row_offsets: row_offsets,
-      row_count: tuple_size(row_offsets) - 1,
+      row_count: row_count,
       padding_x: table_padding_x(block),
       padding_y: table_padding_y(block),
       header?: table_fragment_header?(block, measured_rows),
-      body_font: body_font,
-      body_size: body_size,
-      body_line_height: table_line_height(block, false),
-      body_color: body_color,
-      header_font: Keyword.get(opts, :header_font, body_font),
-      header_size: Keyword.get(opts, :header_size, body_size),
-      header_line_height: table_line_height(block, true),
-      header_color: Keyword.get(opts, :header_color, body_color),
-      header_fill_color: Keyword.get(opts, :header_fill_color, PaperForge.Color.gray(0.92)),
-      body_fill_color: Keyword.get(opts, :body_fill_color),
-      stripe_fill_color: Keyword.get(opts, :stripe_fill_color),
-      default_border_color: Keyword.get(opts, :stroke_color, PaperForge.Color.gray(0.65)),
+      header_row_style: header_row_style,
+      body_row_style: body_row_style,
+      stripe_row_style: stripe_row_style,
+      default_border_color: default_border_color,
       line_width: line_width,
-      borders_enabled?: is_number(line_width) and line_width > 0,
-      default_borders: Keyword.get(opts, :borders, :all),
+      borders_enabled?: borders_enabled?,
+      uniform_borders?: uniform_borders?,
+      default_borders: default_borders,
       default_align: Keyword.get(opts, :cell_align, :left),
       default_valign: Keyword.get(opts, :cell_valign, :top),
       origin: page.origin
     }
+  end
+
+  defp uniform_borders_spec?(:all), do: true
+
+  defp uniform_borders_spec?(borders) when is_list(borders) do
+    :top in borders and :right in borders and :bottom in borders and :left in borders
+  end
+
+  defp uniform_borders_spec?(_other), do: false
+
+  defp uniform_table_grid?([], _col_count, _default_color), do: true
+
+  defp uniform_table_grid?([row | rest], col_count, default_color) do
+    uniform_row_cells?(row.cells, 0, col_count, default_color) and
+      uniform_table_grid?(rest, col_count, default_color)
+  end
+
+  defp uniform_row_cells?([], col, col_count, _default_color), do: col == col_count
+
+  defp uniform_row_cells?([cell | rest], col, col_count, default_color) do
+    cell.colspan == 1 and
+      cell.rowspan == 1 and
+      (is_nil(cell.column) or cell.column == col) and
+      (is_nil(cell.border_color) or cell.border_color == default_color) and
+      (is_nil(cell.borders) or uniform_borders_spec?(cell.borders)) and
+      uniform_row_cells?(rest, col + 1, col_count, default_color)
   end
 
   defp prefix_offsets_tuple(sizes, start) do
@@ -2203,26 +2261,10 @@ defmodule PaperForge.Layout.Engine do
     {page, border_acc, texts}
   end
 
-  defp table_row_style(row_index, layout) do
-    if layout.header? and row_index == 0 do
-      %{
-        fill: layout.header_fill_color,
-        font: layout.header_font,
-        size: layout.header_size,
-        line_height: layout.header_line_height,
-        color: layout.header_color
-      }
-    else
-      stripe? = rem(row_index, 2) == 1 and not is_nil(layout.stripe_fill_color)
+  defp table_row_style(0, %{header?: true} = layout), do: layout.header_row_style
 
-      %{
-        fill: if(stripe?, do: layout.stripe_fill_color, else: layout.body_fill_color),
-        font: layout.body_font,
-        size: layout.body_size,
-        line_height: layout.body_line_height,
-        color: layout.body_color
-      }
-    end
+  defp table_row_style(row_index, layout) do
+    if rem(row_index, 2) == 1, do: layout.stripe_row_style, else: layout.body_row_style
   end
 
   defp render_table_cell(cell, row_index, row_y, row_style, layout, acc) do
@@ -2259,6 +2301,9 @@ defmodule PaperForge.Layout.Engine do
   end
 
   defp collect_cell_borders(border_acc, _cell, _bounds, %{borders_enabled?: false}),
+    do: border_acc
+
+  defp collect_cell_borders(border_acc, _cell, _bounds, %{uniform_borders?: true}),
     do: border_acc
 
   defp collect_cell_borders(border_acc, cell, bounds, layout) do
@@ -2323,6 +2368,10 @@ defmodule PaperForge.Layout.Engine do
 
   defp emit_table_borders(page, _borders, %{borders_enabled?: false}), do: page
 
+  defp emit_table_borders(page, _borders, %{uniform_borders?: true} = layout) do
+    emit_uniform_table_borders(page, layout)
+  end
+
   defp emit_table_borders(page, {def_h, def_v, overrides, order}, layout) do
     page =
       if map_size(def_h) > 0 or map_size(def_v) > 0 do
@@ -2337,6 +2386,60 @@ defmodule PaperForge.Layout.Engine do
       {h_map, v_map} = Map.fetch!(overrides, color)
       emit_border_bucket(current, h_map, v_map, color, layout.line_width)
     end)
+  end
+
+  defp emit_uniform_table_borders(page, layout) do
+    col_offsets = layout.col_offsets
+    row_offsets = layout.row_offsets
+    col_count = layout.col_count
+    row_count = layout.row_count
+
+    x_start = elem(col_offsets, 0)
+    x_end = elem(col_offsets, col_count)
+    y_start = elem(row_offsets, 0)
+    y_end = elem(row_offsets, row_count)
+
+    segments =
+      col_offsets
+      |> prepend_vertical_segments(col_count, y_start, y_end, [])
+      |> then(&prepend_horizontal_segments(row_offsets, row_count, x_start, x_end, &1))
+
+    Page.path(page, segments,
+      fill: false,
+      stroke: true,
+      stroke_color: layout.default_border_color,
+      line_width: layout.line_width
+    )
+  end
+
+  defp prepend_vertical_segments(_col_offsets, index, _y_start, _y_end, acc) when index < 0,
+    do: acc
+
+  defp prepend_vertical_segments(col_offsets, index, y_start, y_end, acc) do
+    x = elem(col_offsets, index)
+
+    prepend_vertical_segments(
+      col_offsets,
+      index - 1,
+      y_start,
+      y_end,
+      [{:move_to, x, y_start}, {:line_to, x, y_end} | acc]
+    )
+  end
+
+  defp prepend_horizontal_segments(_row_offsets, index, _x_start, _x_end, acc) when index < 0,
+    do: acc
+
+  defp prepend_horizontal_segments(row_offsets, index, x_start, x_end, acc) do
+    y = elem(row_offsets, index)
+
+    prepend_horizontal_segments(
+      row_offsets,
+      index - 1,
+      x_start,
+      x_end,
+      [{:move_to, x_start, y}, {:line_to, x_end, y} | acc]
+    )
   end
 
   defp emit_border_bucket(page, h_map, v_map, color, line_width) do
@@ -2420,21 +2523,15 @@ defmodule PaperForge.Layout.Engine do
          row_style,
          layout
        ) do
-    {cell_text, line_count} =
+    {cell_text, prewrapped_lines, line_count} =
       case cell.lines do
-        [single] -> {single, 1}
-        [] -> {"", 1}
-        many -> {Enum.join(many, "\n"), length(many)}
+        [single] -> {single, [single], 1}
+        [] -> {"", [""], 1}
+        many -> {Enum.join(many, "\n"), many, length(many)}
       end
 
     text_height = line_count * row_style.line_height
-    valign = cell.valign || layout.default_valign
-    top_offset = table_cell_top_offset(cell_height, text_height, layout.padding_y, valign)
-
-    text_y =
-      if layout.origin == :top_left,
-        do: row_y + top_offset + row_style.size,
-        else: row_y + cell_height - top_offset - row_style.size
+    text_y = table_cell_text_y(cell, row_y, cell_height, text_height, row_style, layout)
 
     options = [
       x: cell_x + layout.padding_x,
@@ -2444,11 +2541,21 @@ defmodule PaperForge.Layout.Engine do
       size: row_style.size,
       line_height: row_style.line_height,
       color: cell.color || row_style.color,
-      align: cell.align || layout.default_align
+      align: cell.align || layout.default_align,
+      prewrapped_lines: prewrapped_lines
     ]
 
     options = if row_style.font, do: [{:font, row_style.font} | options], else: options
     {cell_text, options}
+  end
+
+  defp table_cell_text_y(cell, row_y, cell_height, text_height, row_style, layout) do
+    valign = cell.valign || layout.default_valign
+    top_offset = table_cell_top_offset(cell_height, text_height, layout.padding_y, valign)
+
+    if layout.origin == :top_left,
+      do: row_y + top_offset + row_style.size,
+      else: row_y + cell_height - top_offset - row_style.size
   end
 
   defp table_cell_top_offset(cell_height, text_height, padding, :middle),
