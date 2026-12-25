@@ -24,7 +24,6 @@ defmodule PaperForge.PDF.StreamWriter do
   """
 
   alias PaperForge.{
-    Compression,
     Font,
     Metadata,
     Page,
@@ -42,7 +41,9 @@ defmodule PaperForge.PDF.StreamWriter do
 
   @allowed_options [:compress, :compression_level, :pdf_version, :metadata]
   @supported_versions ["1.4", "1.5", "1.6", "1.7", "2.0"]
-  @xref_chunk_size 1_000
+  @xref_chunk_size 4_096
+  @file_buffer_bytes 65_536
+  @zero_pads {"", "0", "00", "000", "0000", "00000", "000000", "0000000", "00000000", "000000000"}
 
   @doc """
   Streams an `Enumerable` of `%PaperForge.Page{}` structs directly to `path`.
@@ -181,7 +182,7 @@ defmodule PaperForge.PDF.StreamWriter do
       case File.open(temp_path, [:write, :binary, :raw]) do
         {:ok, io} ->
           try do
-            run_stream(pages_enumerable, {:file, io}, config)
+            run_stream(pages_enumerable, {:file, io, [], 0}, config)
           after
             File.close(io)
           end
@@ -214,6 +215,16 @@ defmodule PaperForge.PDF.StreamWriter do
   # --- Core Streaming Engine ---
 
   defp run_stream(pages_enumerable, sink, config) do
+    zstream = open_zlib(config)
+
+    try do
+      do_run_stream(pages_enumerable, sink, config, zstream)
+    after
+      close_zlib(zstream)
+    end
+  end
+
+  defp do_run_stream(pages_enumerable, sink, config, zstream) do
     header = pdf_header(config.pdf_version)
 
     initial_state = %{
@@ -225,6 +236,8 @@ defmodule PaperForge.PDF.StreamWriter do
       offsets: [],
       page_ids: [],
       page_count: 0,
+      media_box_cache: nil,
+      zstream: zstream,
       config: config
     }
 
@@ -233,6 +246,17 @@ defmodule PaperForge.PDF.StreamWriter do
       finalize_pdf(state)
     end
   end
+
+  defp open_zlib(%{compress: true, compression_level: level}) do
+    z = :zlib.open()
+    :ok = :zlib.deflateInit(z, level)
+    z
+  end
+
+  defp open_zlib(_config), do: nil
+
+  defp close_zlib(nil), do: :ok
+  defp close_zlib(z), do: :zlib.close(z)
 
   defp pdf_header(version) do
     ["%PDF-", version, "\n", "%\xE2\xE3\xCF\xD3\n"]
@@ -252,21 +276,23 @@ defmodule PaperForge.PDF.StreamWriter do
   end
 
   defp write_page(%Page{} = page, state) do
-    with {:ok, local_fonts} <- collect_page_fonts(page),
-         {:ok, state} <- ensure_fonts_written(local_fonts, state),
+    with {:ok, local_fonts, state} <- resolve_page_fonts(page, state),
          {:ok, content} <- compile_page_content(page) do
       content_id = state.next_object_id
       page_id = content_id + 1
-      content_obj = encode_content_stream_object(content_id, content, state.config)
-      page_dict = build_page_dict(page, local_fonts, content_id, state.fonts)
-      page_obj = encode_object(page_id, page_dict)
+      content_obj = encode_content_stream_object(content_id, content, state.zstream)
+
+      {media_box, media_box_cache} =
+        resolve_media_box(page.width, page.height, state.media_box_cache)
+
+      page_obj = encode_page_object(page_id, content_id, media_box, local_fonts, state.fonts)
 
       content_offset = state.offset
       content_len = IO.iodata_length(content_obj)
       page_offset = content_offset + content_len
       total_len = content_len + IO.iodata_length(page_obj)
 
-      case write_sink(state.sink, [content_obj, page_obj]) do
+      case write_sink(state.sink, [content_obj, page_obj], total_len) do
         {:ok, updated_sink} ->
           {:ok,
            %{
@@ -276,7 +302,8 @@ defmodule PaperForge.PDF.StreamWriter do
                next_object_id: page_id + 1,
                offsets: [{page_id, page_offset}, {content_id, content_offset} | state.offsets],
                page_ids: [page_id | state.page_ids],
-               page_count: state.page_count + 1
+               page_count: state.page_count + 1,
+               media_box_cache: media_box_cache
            }}
 
         {:error, reason} ->
@@ -285,13 +312,36 @@ defmodule PaperForge.PDF.StreamWriter do
     end
   end
 
-  defp collect_page_fonts(%Page{operations: operations}) do
+  defp resolve_page_fonts(%Page{operations: []}, state), do: {:ok, [], state}
+
+  defp resolve_page_fonts(%Page{operations: [{op, _text, opts}]}, state)
+       when op in [:text, :text_box] do
+    font_key = Keyword.get(opts, :font, :helvetica)
+
+    if Map.has_key?(state.fonts, font_key) do
+      {:ok, [{font_key, "F1"}], state}
+    else
+      with {:ok, definition} <- fetch_builtin_font(font_key),
+           {:ok, next_state} <- write_builtin_font_state(font_key, definition, state) do
+        {:ok, [{font_key, "F1"}], next_state}
+      end
+    end
+  end
+
+  defp resolve_page_fonts(%Page{operations: operations}, state) do
+    with {:ok, local_fonts} <- collect_page_fonts(operations, state.fonts),
+         {:ok, next_state} <- ensure_fonts_written(local_fonts, state) do
+      {:ok, local_fonts, next_state}
+    end
+  end
+
+  defp collect_page_fonts(operations, registered_fonts) do
     operations
     |> Enum.reverse()
     |> Enum.reduce_while({:ok, {[], %{}}}, fn
       {op, _text, opts}, {:ok, {ordered, seen}} when op in [:text, :text_box] ->
         font_key = Keyword.get(opts, :font, :helvetica)
-        add_local_font(font_key, ordered, seen)
+        add_local_font(font_key, ordered, seen, registered_fonts)
 
       _other, acc ->
         {:cont, acc}
@@ -302,11 +352,20 @@ defmodule PaperForge.PDF.StreamWriter do
     end
   end
 
-  defp add_local_font(font_key, ordered, seen) do
+  defp add_local_font(font_key, ordered, seen, registered_fonts) do
     if Map.has_key?(seen, font_key) do
       {:cont, {:ok, {ordered, seen}}}
     else
-      case Builtin.fetch(font_key) do
+      add_unseen_local_font(font_key, ordered, seen, registered_fonts)
+    end
+  end
+
+  defp add_unseen_local_font(font_key, ordered, seen, registered_fonts) do
+    if Map.has_key?(registered_fonts, font_key) do
+      res_name = "F#{map_size(seen) + 1}"
+      {:cont, {:ok, {[{font_key, res_name} | ordered], Map.put(seen, font_key, res_name)}}}
+    else
+      case fetch_builtin_font(font_key) do
         {:ok, definition} ->
           res_name = "F#{map_size(seen) + 1}"
 
@@ -314,16 +373,26 @@ defmodule PaperForge.PDF.StreamWriter do
            {:ok,
             {[{font_key, res_name, definition} | ordered], Map.put(seen, font_key, res_name)}}}
 
-        :error ->
-          {:halt, {:error, {:unsupported_font, font_key}}}
+        {:error, reason} ->
+          {:halt, {:error, reason}}
       end
     end
   end
 
+  defp fetch_builtin_font(font_key) do
+    case Builtin.fetch(font_key) do
+      {:ok, definition} -> {:ok, definition}
+      :error -> {:error, {:unsupported_font, font_key}}
+    end
+  end
+
   defp ensure_fonts_written(local_fonts, state) do
-    Enum.reduce_while(local_fonts, {:ok, state}, fn {font_key, _res_name, definition},
-                                                    {:ok, acc_state} ->
-      ensure_single_font_written(font_key, definition, acc_state)
+    Enum.reduce_while(local_fonts, {:ok, state}, fn
+      {_font_key, _res_name}, {:ok, acc_state} ->
+        {:cont, {:ok, acc_state}}
+
+      {font_key, _res_name, definition}, {:ok, acc_state} ->
+        ensure_single_font_written(font_key, definition, acc_state)
     end)
   end
 
@@ -331,20 +400,85 @@ defmodule PaperForge.PDF.StreamWriter do
     if Map.has_key?(acc_state.fonts, font_key) do
       {:cont, {:ok, acc_state}}
     else
-      write_builtin_font(font_key, definition, acc_state)
+      case write_builtin_font_state(font_key, definition, acc_state) do
+        {:ok, next_state} -> {:cont, {:ok, next_state}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
     end
   end
 
-  defp write_builtin_font(font_key, definition, acc_state) do
+  defp write_builtin_font_state(font_key, definition, acc_state) do
     font_dict = Font.definition_to_dictionary(definition)
 
     case write_next_object(font_dict, acc_state) do
       {:ok, font_id, next_state} ->
-        {:cont, {:ok, %{next_state | fonts: Map.put(next_state.fonts, font_key, font_id)}}}
+        {:ok, %{next_state | fonts: Map.put(next_state.fonts, font_key, font_id)}}
 
       {:error, reason} ->
-        {:halt, {:error, reason}}
+        {:error, reason}
     end
+  end
+
+  defp resolve_media_box(width, height, {width, height, encoded} = cache) do
+    {encoded, cache}
+  end
+
+  defp resolve_media_box(width, height, _cache) do
+    encoded =
+      IO.iodata_to_binary([
+        "[0 0 ",
+        Serializer.encode(width),
+        " ",
+        Serializer.encode(height),
+        "]"
+      ])
+
+    {encoded, {width, height, encoded}}
+  end
+
+  defp encode_page_object(page_id, content_id, media_box, local_fonts, registered_fonts) do
+    [
+      Integer.to_string(page_id),
+      " 0 obj\n<<\n/Contents ",
+      Integer.to_string(content_id),
+      " 0 R\n/MediaBox ",
+      media_box,
+      "\n/Parent 2 0 R\n/Resources ",
+      encode_page_resources(local_fonts, registered_fonts),
+      "\n/Type /Page\n>>\nendobj\n"
+    ]
+  end
+
+  defp encode_page_resources([], _registered_fonts), do: "<<\n\n>>"
+
+  defp encode_page_resources([{font_key, res_name}], registered_fonts) do
+    font_id = Map.fetch!(registered_fonts, font_key)
+    ["<<\n/Font <<\n/", res_name, " ", Integer.to_string(font_id), " 0 R\n>>\n>>"]
+  end
+
+  defp encode_page_resources([{font_key, res_name, _def}], registered_fonts) do
+    font_id = Map.fetch!(registered_fonts, font_key)
+    ["<<\n/Font <<\n/", res_name, " ", Integer.to_string(font_id), " 0 R\n>>\n>>"]
+  end
+
+  defp encode_page_resources(local_fonts, registered_fonts) do
+    font_entries =
+      Enum.map(local_fonts, fn
+        {font_key, res_name} -> {res_name, Map.fetch!(registered_fonts, font_key)}
+        {font_key, res_name, _def} -> {res_name, Map.fetch!(registered_fonts, font_key)}
+      end)
+
+    sorted_fonts = :lists.keysort(1, font_entries)
+
+    ["<<\n/Font <<\n", encode_font_entries(sorted_fonts), "\n>>\n>>"]
+  end
+
+  defp encode_font_entries([{res_name, font_id}]) do
+    ["/", res_name, " ", Integer.to_string(font_id), " 0 R"]
+  end
+
+  defp encode_font_entries([{res_name, font_id} | rest]) do
+    ["/", res_name, " ", Integer.to_string(font_id), " 0 R\n" | encode_font_entries(rest)]
   end
 
   defp compile_page_content(%Page{} = page) do
@@ -353,24 +487,7 @@ defmodule PaperForge.PDF.StreamWriter do
     e in ArgumentError -> {:error, {:page_compile_error, Exception.message(e)}}
   end
 
-  defp encode_content_stream_object(
-         object_id,
-         content,
-         %{compress: true, compression_level: level}
-       ) do
-    compressed = Compression.flate(content, level)
-
-    [
-      Integer.to_string(object_id),
-      " 0 obj\n<<\n/Filter /FlateDecode\n/Length ",
-      Integer.to_string(byte_size(compressed)),
-      "\n>>\nstream\n",
-      compressed,
-      "\nendstream\nendobj\n"
-    ]
-  end
-
-  defp encode_content_stream_object(object_id, content, _config) do
+  defp encode_content_stream_object(object_id, content, nil) do
     [
       Integer.to_string(object_id),
       " 0 obj\n<<\n/Length ",
@@ -381,56 +498,65 @@ defmodule PaperForge.PDF.StreamWriter do
     ]
   end
 
-  defp build_page_dict(%Page{} = page, local_fonts, content_id, registered_fonts) do
-    resources =
-      case local_fonts do
-        [] ->
-          %{}
+  defp encode_content_stream_object(object_id, content, zstream) do
+    compressed = :zlib.deflate(zstream, content, :finish)
+    :ok = :zlib.deflateReset(zstream)
 
-        fonts ->
-          font_map =
-            Map.new(fonts, fn {font_key, res_name, _def} ->
-              {res_name, Reference.new(Map.fetch!(registered_fonts, font_key))}
-            end)
-
-          %{"Font" => font_map}
-      end
-
-    %{
-      "Type" => {:name, "Page"},
-      "Parent" => Reference.new(2),
-      "MediaBox" => [0, 0, page.width, page.height],
-      "Resources" => resources,
-      "Contents" => Reference.new(content_id)
-    }
+    [
+      Integer.to_string(object_id),
+      " 0 obj\n<<\n/Filter /FlateDecode\n/Length ",
+      Integer.to_string(IO.iodata_length(compressed)),
+      "\n>>\nstream\n",
+      compressed,
+      "\nendstream\nendobj\n"
+    ]
   end
 
   # --- Finalization (Pages, Catalog, Info, XRef, Trailer) ---
 
   defp finalize_pdf(state) do
-    kids =
-      state.page_ids
-      |> Enum.reverse()
-      |> Enum.map(&Reference.new/1)
+    pages_obj = [
+      "2 0 obj\n<<\n/Count ",
+      Integer.to_string(state.page_count),
+      "\n/Kids ",
+      encode_kids_array(state.page_ids),
+      "\n/Type /Pages\n>>\nendobj\n"
+    ]
 
-    pages_dict = %{
-      "Type" => {:name, "Pages"},
-      "Kids" => kids,
-      "Count" => state.page_count
-    }
+    catalog_obj = "1 0 obj\n<<\n/Pages 2 0 R\n/Type /Catalog\n>>\nendobj\n"
 
-    catalog_dict = %{
-      "Type" => {:name, "Catalog"},
-      "Pages" => Reference.new(2)
-    }
-
-    with {:ok, state} <- write_object(2, pages_dict, state),
-         {:ok, state} <- write_object(1, catalog_dict, state),
+    with {:ok, state} <- write_raw_object(2, pages_obj, state),
+         {:ok, state} <- write_raw_object(1, catalog_obj, state),
          {:ok, info_id, state} <- maybe_write_info(state),
          xref_offset = state.offset,
          max_object_id = state.next_object_id - 1,
-         {:ok, state} <- write_xref(state, max_object_id) do
-      write_trailer(state, max_object_id + 1, xref_offset, info_id)
+         {:ok, state} <- write_xref(state, max_object_id),
+         {:ok, state} <- write_trailer(state, max_object_id + 1, xref_offset, info_id) do
+      flush_state_sink(state)
+    end
+  end
+
+  defp encode_kids_array([]), do: "[]"
+
+  defp encode_kids_array([last_id | rest]) do
+    ["[", build_kids_rest(rest, [Integer.to_string(last_id), " 0 R"]), "]"]
+  end
+
+  defp build_kids_rest([], acc), do: acc
+
+  defp build_kids_rest([id | rest], acc) do
+    build_kids_rest(rest, [Integer.to_string(id), " 0 R " | acc])
+  end
+
+  defp write_raw_object(object_id, encoded, state) do
+    object_offset = state.offset
+
+    case write_raw(state, encoded) do
+      {:ok, updated_state} ->
+        {:ok, %{updated_state | offsets: [{object_id, object_offset} | updated_state.offsets]}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -524,7 +650,7 @@ defmodule PaperForge.PDF.StreamWriter do
   defp write_raw(state, iodata) do
     byte_len = IO.iodata_length(iodata)
 
-    case write_sink(state.sink, iodata) do
+    case write_sink(state.sink, iodata, byte_len) do
       {:ok, updated_sink} ->
         {:ok, %{state | sink: updated_sink, offset: state.offset + byte_len}}
 
@@ -533,20 +659,38 @@ defmodule PaperForge.PDF.StreamWriter do
     end
   end
 
-  defp write_sink({:file, io}, iodata) do
-    case :file.write(io, iodata) do
-      :ok -> {:ok, {:file, io}}
+  defp write_sink({:file, io, buf, buf_size}, iodata, byte_len) do
+    next_buf = [iodata | buf]
+    next_size = buf_size + byte_len
+
+    if next_size >= @file_buffer_bytes do
+      case :file.write(io, Enum.reverse(next_buf)) do
+        :ok -> {:ok, {:file, io, [], 0}}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      {:ok, {:file, io, next_buf, next_size}}
+    end
+  end
+
+  defp write_sink({:iodata, acc}, iodata, _byte_len) do
+    {:ok, {:iodata, [iodata | acc]}}
+  end
+
+  defp flush_state_sink(%{sink: {:file, _io, [], 0}} = state), do: {:ok, state}
+
+  defp flush_state_sink(%{sink: {:file, io, buf, _buf_size}} = state) do
+    case :file.write(io, Enum.reverse(buf)) do
+      :ok -> {:ok, %{state | sink: {:file, io, [], 0}}}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp write_sink({:iodata, acc}, iodata) do
-    {:ok, {:iodata, [iodata | acc]}}
-  end
+  defp flush_state_sink(state), do: {:ok, state}
 
   defp pad_offset(offset) when is_integer(offset) and offset >= 0 do
-    offset
-    |> Integer.to_string()
-    |> String.pad_leading(10, "0")
+    str = Integer.to_string(offset)
+    pad = 10 - byte_size(str)
+    if pad > 0, do: [elem(@zero_pads, pad), str], else: str
   end
 end

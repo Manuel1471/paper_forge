@@ -58,7 +58,12 @@
     "layout_options": {"type": "object"},
     "page_templates": {"type": "object"},
     "design_system": {"type": "object"},
-    "theme": {"type": "string"},
+    "theme": {
+      "anyOf": [
+        {"enum": ["minimal", "corporate", "editorial", "modern", "dark"]},
+        {"type": "string", "minLength": 1}
+      ]
+    },
     "layout": {"type": "string"},
     "blocks": {
       "type": "array",
@@ -303,6 +308,8 @@
         "header_fill_color": {"type": "string"},
         "header_color": {"type": "string"},
         "stripe_fill_color": {"type": "string"},
+        "stripe_color": {"type": "string"},
+        "striped": {"type": "boolean"},
         "body_fill_color": {"type": "string"},
         "borders": {"anyOf": [{"type": "string"}, {"type": "array"}, {"type": "boolean"}]},
         "repeat_header": {"type": "boolean"},
@@ -342,8 +349,14 @@
         "line_height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
         "weight": {"enum": ["regular", "bold"]},
         "style": {"enum": ["italic", "oblique"]},
+        "bold": {"type": "boolean"},
+        "italic": {"type": "boolean"},
         "underline": {"type": "boolean"},
         "strikethrough": {"type": "boolean"},
+        "superscript": {"type": "boolean"},
+        "subscript": {"type": "boolean"},
+        "background": {"type": "string"},
+        "href": {"type": "string"},
         "widow_lines": {"type": "integer", "minimum": 1},
         "orphan_lines": {"type": "integer", "minimum": 1},
         "line_breaking": {"enum": ["greedy", "knuth_plass"]},
@@ -360,7 +373,7 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
-        "chart_type": {"enum": ["bar", "horizontal_bar", "line", "area", "scatter", "pie", "donut"]},
+        "chart_type": {"enum": ["bar", "horizontal_bar", "stacked_bar", "stacked_horizontal_bar", "line", "area", "scatter", "pie", "donut", "sparkline"]},
         "width": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
         "height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
         "color": {"type": "string"},
@@ -404,7 +417,15 @@
         "chart_padding": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
         "value_decimals": {"type": "integer", "minimum": 0},
         "value_prefix": {"type": "string"},
-        "value_suffix": {"type": "string"}
+        "value_suffix": {"type": "string"},
+        "annotations": {"type": "array", "items": {"type": "object"}},
+        "value_formatter": {"enum": ["currency", "percent", "compact"]},
+        "theme": {
+          "anyOf": [
+            {"enum": ["minimal", "corporate", "editorial", "modern", "dark"]},
+            {"type": "string", "minLength": 1}
+          ]
+        }
       }
     },
     "imageOptions": {
@@ -460,16 +481,40 @@
         "padding": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
         "padding_x": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
         "padding_y": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "padding_top": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "padding_right": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "padding_bottom": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "padding_left": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "margin_top": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
+        "margin_bottom": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
         "gap": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
         "column_gap": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
         "columns": {"type": "integer", "minimum": 1},
         "align": {"enum": ["left", "center", "right", "justify"]},
         "valign": {"enum": ["top", "middle", "bottom"]},
+        "justify": {"enum": ["start", "center", "end", "space_between", "space_around", "space_evenly"]},
         "background_color": {"type": "string"},
         "fill_color": {"type": "string"},
         "border_color": {"type": "string"},
         "border_width": {"type": "number", "minimum": 0},
         "border_radius": {"type": "number", "minimum": 0},
+        "border_style": {"enum": ["solid", "dashed", "dotted"]},
+        "shadow": {
+          "anyOf": [
+            {"type": "boolean"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "dx": {"type": "number"},
+                "dy": {"type": "number"},
+                "color": {"type": "string"},
+                "opacity": {"type": "number", "minimum": 0, "maximum": 1}
+              }
+            }
+          ]
+        },
+        "opacity": {"type": "number", "minimum": 0, "maximum": 1},
         "stroke_color": {"type": "string"},
         "shape": {"enum": ["rectangle", "circle", "ellipse", "polygon"]},
         "icon": {"type": "string"},
@@ -507,6 +552,18 @@
         "component": {"type": "string"},
         "props": {"type": "object"},
         "variant": {"type": "string"},
+        "title": {"type": "string"},
+        "label": {"type": "string"},
+        "value": {"anyOf": [{"type": "string"}, {"type": "number"}]},
+        "delta": {"anyOf": [{"type": "string"}, {"type": "number"}]},
+        "trend": {"enum": ["up", "down", "flat"]},
+        "subtitle": {"type": "string"},
+        "percent": {"anyOf": [{"type": "number"}, {"type": "string"}]},
+        "show_percent": {"type": "boolean"},
+        "color": {"type": "string"},
+        "height": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string"}]},
+        "style": {"enum": ["solid", "dashed", "dotted"]},
+        "width": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "string"}]},
         "slots": {"type": "object", "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/block"}}},
         "slot": {"type": "string"}
       },
@@ -587,10 +644,53 @@
           }
         },
         {
-          "if": {"properties": {"type": {"enum": ["container", "row", "column", "grid", "overlay", "badge", "button", "shape"]}}, "required": ["type"]},
+          "if": {"properties": {"type": {"enum": ["box", "container", "row", "column", "grid", "block_grid", "overlay", "badge", "button", "shape"]}}, "required": ["type"]},
           "then": {
             "properties": {
               "options": {"$ref": "#/$defs/visualContainerOptions"}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "callout"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "variant": {"enum": ["info", "success", "warning", "danger", "neutral"]},
+              "title": {"type": "string"}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "kpi_card"}}, "required": ["type"]},
+          "then": {
+            "required": ["label", "value"],
+            "properties": {
+              "trend": {"enum": ["up", "down", "flat"]}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "progress_bar"}}, "required": ["type"]},
+          "then": {
+            "required": ["percent"]
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "timeline"}}, "required": ["type"]},
+          "then": {
+            "required": ["entries"],
+            "properties": {
+              "entries": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "date": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"}
+                  }
+                }
+              }
             }
           }
         }

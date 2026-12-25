@@ -73,13 +73,34 @@ defmodule PaperForge.PageCompiler do
   @spec compile(Page.t(), Document.t()) ::
           {Document.t(), binary(), PageResources.t()}
   def compile(%Page{} = page, %Document{} = document) do
-    {document, commands, resources} =
-      compile_operations(page, document)
+    {document, content, resources, _annotations, _navigation} =
+      compile_for_document(page, document)
+
+    {document, content, resources}
+  end
+
+  @doc false
+  @spec compile_for_document(Page.t(), Document.t()) ::
+          {Document.t(), binary(), PageResources.t(), [Page.operation()], [Page.operation()]}
+  def compile_for_document(%Page{} = page, %Document{} = document) do
+    {document, commands, resources, annotations, navigation} =
+      compile_ops_loop(
+        Enum.reverse(page.operations),
+        page,
+        document,
+        PageResources.new(),
+        %{},
+        [],
+        [],
+        []
+      )
 
     {
       document,
       IO.iodata_to_binary(commands),
-      resources
+      resources,
+      annotations,
+      navigation
     }
   end
 
@@ -92,10 +113,11 @@ defmodule PaperForge.PageCompiler do
   """
   @spec compile_content(Page.t()) :: binary()
   def compile_content(%Page{} = page) do
+    ordered_ops = Enum.reverse(page.operations)
+
     font_resources =
-      page.operations
-      |> Enum.reverse()
-      |> Enum.reduce(
+      Enum.reduce(
+        ordered_ops,
         %{},
         fn
           {:text, _text, options}, resources ->
@@ -110,13 +132,16 @@ defmodule PaperForge.PageCompiler do
               Keyword.get(options, :font, :helvetica)
             )
 
+          {:text_lines_fast, _lines, _x, _y, _lh, font_key, _size, _color, _align, _w},
+          resources ->
+            put_local_font_resource(resources, font_key)
+
           _operation, resources ->
             resources
         end
       )
 
-    page.operations
-    |> Enum.reverse()
+    ordered_ops
     |> Enum.map(
       &compile_local_operation(
         page,
@@ -128,106 +153,304 @@ defmodule PaperForge.PageCompiler do
     |> IO.iodata_to_binary()
   end
 
-  defp compile_operations(%Page{} = page, %Document{} = document) do
-    {document, rev_commands, resources} =
-      page.operations
-      |> Enum.reverse()
-      |> Enum.reduce(
-        {
-          document,
-          [],
-          PageResources.new()
-        },
-        fn operation, {current_document, commands, resources} ->
-          {updated_document, command, updated_resources} =
-            compile_operation(
-              page,
-              current_document,
-              resources,
-              operation
-            )
-
-          {
-            updated_document,
-            [[command, "\n"] | commands],
-            updated_resources
-          }
-        end
-      )
-
-    {document, Enum.reverse(rev_commands), resources}
+  defp compile_ops_loop(
+         [],
+         _page,
+         document,
+         resources,
+         _font_cache,
+         rev_cmds,
+         rev_annots,
+         rev_navs
+       ) do
+    {
+      document,
+      Enum.reverse(rev_cmds),
+      resources,
+      Enum.reverse(rev_annots),
+      Enum.reverse(rev_navs)
+    }
   end
 
-  defp compile_operation(page, document, resources, {:clip_start, segments}),
-    do: {document, clip_command(page, segments), resources}
+  defp compile_ops_loop(
+         [{type, _, _} = op | rest],
+         page,
+         document,
+         resources,
+         font_cache,
+         rev_cmds,
+         rev_annots,
+         rev_navs
+       )
+       when type in [:link, :link_to, :note, :highlight, :annotation] do
+    compile_ops_loop(
+      rest,
+      page,
+      document,
+      resources,
+      font_cache,
+      ["\n" | rev_cmds],
+      [op | rev_annots],
+      rev_navs
+    )
+  end
 
-  defp compile_operation(_page, document, resources, :clip_end), do: {document, "Q\n", resources}
+  defp compile_ops_loop(
+         [{type, _, _} = op | rest],
+         page,
+         document,
+         resources,
+         font_cache,
+         rev_cmds,
+         rev_annots,
+         rev_navs
+       )
+       when type in [:destination, :bookmark] do
+    compile_ops_loop(
+      rest,
+      page,
+      document,
+      resources,
+      font_cache,
+      ["\n" | rev_cmds],
+      rev_annots,
+      [op | rev_navs]
+    )
+  end
 
-  defp compile_operation(page, document, resources, {:text, text, options}) do
-    font_key = Document.resolve_text_font_key(document, options, text)
-    {document, font} = resolve_and_use_font(document, font_key, text)
+  defp compile_ops_loop(
+         [op | rest],
+         page,
+         document,
+         resources,
+         font_cache,
+         rev_cmds,
+         rev_annots,
+         rev_navs
+       ) do
+    {updated_document, command, updated_resources, updated_cache} =
+      compile_operation(page, document, resources, font_cache, op)
+
+    compile_ops_loop(
+      rest,
+      page,
+      updated_document,
+      updated_resources,
+      updated_cache,
+      [[command, "\n"] | rev_cmds],
+      rev_annots,
+      rev_navs
+    )
+  end
+
+  defp compile_operation(
+         page,
+         document,
+         resources,
+         font_cache,
+         {:text_box, text,
+          [
+            {:x, x},
+            {:y, y},
+            {:width, width},
+            {:height, height},
+            {:prewrapped_lines, [single_line]},
+            {:font, font_key},
+            {:size, size},
+            {:line_height, line_height},
+            {:color, color},
+            {:align, align}
+          ] = options}
+       )
+       when is_binary(single_line) and is_atom(font_key) and not is_nil(font_key) do
+    if valid_fast_cell_single?(document, {x, y, width, height, size, line_height}, align) do
+      {document, font, resource_name, resources, font_cache} =
+        resolve_cached_font(document, resources, font_cache, font_key, single_line)
+
+      pdf_y = Coordinates.point_y(page.height, y, page.origin)
+      resolved_align = if align == :justify, do: :left, else: align
+
+      command =
+        Text.command_direct(
+          single_line,
+          x,
+          pdf_y,
+          {font_key, font, resource_name},
+          size,
+          color,
+          {width, resolved_align, :ltr}
+        )
+
+      {document, command, resources, font_cache}
+    else
+      compile_general_text_box(page, document, resources, font_cache, text, options)
+    end
+  end
+
+  defp compile_operation(
+         page,
+         document,
+         resources,
+         font_cache,
+         {:text_box, text,
+          [
+            {:x, x},
+            {:y, y},
+            {:width, width},
+            {:height, height},
+            {:prewrapped_lines, lines},
+            {:font, font_key},
+            {:size, size},
+            {:line_height, line_height},
+            {:color, color},
+            {:align, align}
+          ] = options}
+       )
+       when is_list(lines) and lines != [] and is_atom(font_key) and not is_nil(font_key) do
+    if valid_fast_cell_multi?(document, {x, y, width, height, size, line_height}, align, lines) do
+      {document, font, resource_name, resources, font_cache} =
+        resolve_cached_font(document, resources, font_cache, font_key, text)
+
+      command =
+        compile_direct_lines(
+          page,
+          lines,
+          {x, y, line_height, width},
+          {font_key, font, resource_name},
+          size,
+          color,
+          align
+        )
+
+      {document, command, resources, font_cache}
+    else
+      compile_general_text_box(page, document, resources, font_cache, text, options)
+    end
+  end
+
+  defp compile_operation(
+         page,
+         document,
+         resources,
+         font_cache,
+         {:text_box, text,
+          [
+            {:x, x},
+            {:y, y},
+            {:width, width},
+            {:font, font},
+            {:size, size},
+            {:line_height, line_height},
+            {:align, align},
+            {:color, color},
+            {:weight, weight},
+            {:style, style},
+            {:prewrapped_lines, lines}
+          ] = options}
+       )
+       when is_list(lines) and lines != [] and is_atom(font) and not is_nil(font) do
+    if valid_fast_paragraph?(document, {x, y, width, size, line_height}, align, lines) do
+      font_key = resolve_builtin_font_variant(font, weight, style)
+
+      {document, font_instance, resource_name, resources, font_cache} =
+        resolve_cached_font(document, resources, font_cache, font_key, text)
+
+      command =
+        compile_direct_lines(
+          page,
+          lines,
+          {x, y, line_height, width},
+          {font_key, font_instance, resource_name},
+          size,
+          color,
+          align
+        )
+
+      {document, command, resources, font_cache}
+    else
+      compile_general_text_box(page, document, resources, font_cache, text, options)
+    end
+  end
+
+  defp compile_operation(
+         page,
+         document,
+         resources,
+         font_cache,
+         {:text_lines_fast, lines, x, y, line_height, font_key, size, color, align, box_width}
+       ) do
+    {document, font, resource_name, resources, font_cache} =
+      resolve_cached_font_lines(document, resources, font_cache, font_key, lines)
 
     command =
-      compile_text_operation(page, text, options, font_key, font, font.resource_name)
-
-    resources =
-      PageResources.put_font(
-        resources,
-        font
+      compile_direct_lines(
+        page,
+        lines,
+        {x, y, line_height, box_width},
+        {font_key, font, resource_name},
+        size,
+        color,
+        align
       )
 
-    {document, command, resources}
+    {document, command, resources, font_cache}
   end
 
-  defp compile_operation(page, document, resources, {:text_box, text, options}) do
+  defp compile_operation(page, document, resources, font_cache, {:text_box, text, options}) do
+    compile_general_text_box(page, document, resources, font_cache, text, options)
+  end
+
+  defp compile_operation(page, document, resources, font_cache, {:clip_start, segments}),
+    do: {document, clip_command(page, segments), resources, font_cache}
+
+  defp compile_operation(_page, document, resources, font_cache, :clip_end),
+    do: {document, "Q\n", resources, font_cache}
+
+  defp compile_operation(page, document, resources, font_cache, {:text, text, options}) do
     font_key = Document.resolve_text_font_key(document, options, text)
-    {document, font} = resolve_and_use_font(document, font_key, text)
+
+    {document, font, resource_name, resources, font_cache} =
+      resolve_cached_font(document, resources, font_cache, font_key, text)
 
     command =
-      compile_text_box_operation(page, text, options, font_key, font, font.resource_name)
+      compile_text_operation(page, text, options, font_key, font, resource_name)
 
-    resources =
-      PageResources.put_font(
-        resources,
-        font
-      )
-
-    {document, command, resources}
+    {document, command, resources, font_cache}
   end
 
-  defp compile_operation(page, document, resources, {:line, options}) do
+  defp compile_operation(page, document, resources, font_cache, {:line, options}) do
     command =
       compile_line_operation(
         page,
         options
       )
 
-    {document, command, resources}
+    {document, command, resources, font_cache}
   end
 
-  defp compile_operation(page, document, resources, {:rectangle, options}) do
+  defp compile_operation(page, document, resources, font_cache, {:rectangle, options}) do
     command =
       compile_rectangle_operation(
         page,
         options
       )
 
-    {document, command, resources}
+    {document, command, resources, font_cache}
   end
 
-  defp compile_operation(page, document, resources, {:circle, options}) do
+  defp compile_operation(page, document, resources, font_cache, {:circle, options}) do
     command =
       compile_circle_operation(page, options)
 
-    {document, command, resources}
+    {document, command, resources, font_cache}
   end
 
-  defp compile_operation(page, document, resources, {:path, segments, options}) do
+  defp compile_operation(page, document, resources, font_cache, {:path, segments, options}) do
     command = compile_path_operation(page, segments, options)
-    {document, command, resources}
+    {document, command, resources, font_cache}
   end
 
-  defp compile_operation(page, document, resources, {:image, source, options}) do
+  defp compile_operation(page, document, resources, font_cache, {:image, source, options}) do
     image_data = read_image_source!(source)
 
     {document, image} =
@@ -276,33 +499,56 @@ defmodule PaperForge.PageCompiler do
         image
       )
 
-    {document, command, resources}
+    {document, command, resources, font_cache}
   end
 
-  defp compile_operation(_page, document, resources, {:link, _uri, _options}) do
-    {document, [], resources}
+  defp compile_general_text_box(page, document, resources, font_cache, text, options) do
+    font_key = Document.resolve_text_font_key(document, options, text)
+
+    {document, font, resource_name, resources, font_cache} =
+      resolve_cached_font(document, resources, font_cache, font_key, text)
+
+    command =
+      compile_text_box_operation(page, text, options, font_key, font, resource_name)
+
+    {document, command, resources, font_cache}
   end
 
-  defp compile_operation(_page, document, resources, {:link_to, _destination, _options}) do
-    {document, [], resources}
+  defp valid_fast_cell_single?(document, {x, y, width, height, size, line_height}, align) do
+    simple_font_document?(document) and
+      valid_fast_metrics?(x, y, width, size, line_height) and
+      valid_fast_align?(align) and
+      (is_nil(height) or (is_number(height) and height >= line_height))
   end
 
-  defp compile_operation(_page, document, resources, {:destination, _name, _options}) do
-    {document, [], resources}
+  defp valid_fast_cell_multi?(document, {x, y, width, height, size, line_height}, align, lines) do
+    simple_font_document?(document) and
+      valid_fast_metrics?(x, y, width, size, line_height) and
+      valid_fast_align?(align) and
+      all_binaries?(lines) and
+      fits_text_box_height?(lines, height, line_height)
   end
 
-  defp compile_operation(_page, document, resources, {:bookmark, _title, _options}) do
-    {document, [], resources}
+  defp valid_fast_paragraph?(document, {x, y, width, size, line_height}, align, lines) do
+    simple_font_document?(document) and
+      valid_fast_metrics?(x, y, width, size, line_height) and
+      valid_fast_align?(align) and
+      all_binaries?(lines)
   end
 
-  defp compile_operation(_page, document, resources, {type, _contents, _options})
-       when type in [:note, :highlight] do
-    {document, [], resources}
+  defp simple_font_document?(%Document{font_families: families, font_fallbacks: fallbacks}) do
+    map_size(families) == 0 and map_size(fallbacks) == 0
   end
 
-  defp compile_operation(_page, document, resources, {:annotation, _type, _options}) do
-    {document, [], resources}
-  end
+  defp valid_fast_metrics?(x, y, width, size, line_height)
+       when is_number(x) and is_number(y) and is_number(width) and width > 0 and
+              is_number(size) and size > 0 and is_number(line_height) and line_height > 0,
+       do: true
+
+  defp valid_fast_metrics?(_x, _y, _width, _size, _line_height), do: false
+
+  defp valid_fast_align?(align) when align in [:left, :center, :right, :justify], do: true
+  defp valid_fast_align?(_align), do: false
 
   defp compile_local_operation(page, {:clip_start, segments}, _fonts),
     do: clip_command(page, segments)
@@ -323,6 +569,24 @@ defmodule PaperForge.PageCompiler do
 
     resource_name = Map.fetch!(font_resources, font_key)
     compile_text_box_operation(page, text, options, font_key, nil, resource_name)
+  end
+
+  defp compile_local_operation(
+         page,
+         {:text_lines_fast, lines, x, y, line_height, font_key, size, color, align, box_width},
+         font_resources
+       ) do
+    resource_name = Map.fetch!(font_resources, font_key)
+
+    compile_direct_lines(
+      page,
+      lines,
+      {x, y, line_height, box_width},
+      {font_key, nil, resource_name},
+      size,
+      color,
+      align
+    )
   end
 
   defp compile_local_operation(page, {:line, options}, _font_resources) do
@@ -709,6 +973,7 @@ defmodule PaperForge.PageCompiler do
     resolved_y = resolve_default(y, default_y(page))
     resolved_origin = resolve_default(origin, page.origin)
     resolved_size = resolve_default(size, @default_text_size)
+    resolved_line_height = resolve_default(line_height, resolved_size * 1.2)
     resolved_height = resolve_default(height, nil)
     resolved_color = resolve_default(color, @default_color)
     resolved_align = resolve_default(align, @default_text_alignment)
@@ -717,29 +982,31 @@ defmodule PaperForge.PageCompiler do
     resolved_kerning = resolve_default(kerning, false)
     resolved_ligatures = resolve_default(ligatures, false)
 
-    if match?([line] when is_binary(line), prewrapped_lines) and
+    if is_list(prewrapped_lines) and prewrapped_lines != [] and
          valid_direct_text_box_geometry?(
            resolved_x,
            resolved_y,
            width,
            resolved_size,
-           resolved_height
+           resolved_line_height,
+           resolved_height,
+           prewrapped_lines
          ) and
-         valid_direct_text_box_line_height?(line_height) and
          valid_direct_text_box_style?(
            resolved_align,
            resolved_direction,
            resolved_multiline,
            resolved_kerning,
            resolved_ligatures
-         ) do
-      [single_line] = prewrapped_lines
+         ) and
+         all_binaries?(prewrapped_lines) do
       pdf_y = Coordinates.point_y(page.height, resolved_y, resolved_origin)
 
-      Text.command_direct(
-        single_line,
+      build_direct_lines_command(
+        prewrapped_lines,
         resolved_x,
         pdf_y,
+        resolved_line_height,
         {font_key, font, resource_name},
         resolved_size,
         resolved_color,
@@ -754,6 +1021,130 @@ defmodule PaperForge.PageCompiler do
         {font_key, font, resource_name}
       )
     end
+  end
+
+  defp compile_direct_lines(
+         page,
+         lines,
+         {x, y, line_height, box_width},
+         font_spec,
+         size,
+         color,
+         align
+       ) do
+    pdf_y = Coordinates.point_y(page.height, y, page.origin)
+
+    build_direct_lines_command(
+      lines,
+      x,
+      pdf_y,
+      line_height,
+      font_spec,
+      size,
+      color,
+      {box_width, align, :ltr}
+    )
+  end
+
+  defp build_direct_lines_command(
+         [],
+         _x,
+         _pdf_y,
+         _line_height,
+         _font_spec,
+         _size,
+         _color,
+         _layout
+       ),
+       do: []
+
+  defp build_direct_lines_command(
+         [single_line],
+         x,
+         pdf_y,
+         _line_height,
+         font_spec,
+         size,
+         color,
+         {width, align, direction}
+       ) do
+    resolved_align = if align == :justify, do: :left, else: align
+
+    Text.command_direct(
+      single_line,
+      x,
+      pdf_y,
+      font_spec,
+      size,
+      color,
+      {width, resolved_align, direction}
+    )
+  end
+
+  defp build_direct_lines_command(
+         lines,
+         x,
+         pdf_y,
+         line_height,
+         font_spec,
+         size,
+         color,
+         layout
+       ) do
+    build_multi_line_commands(
+      lines,
+      0,
+      {x, pdf_y, line_height},
+      {font_spec, size, color},
+      layout,
+      []
+    )
+  end
+
+  defp build_multi_line_commands(
+         [last_line],
+         index,
+         {x, pdf_y, line_height},
+         {font_spec, size, color},
+         {width, align, direction},
+         acc
+       ) do
+    resolved_align = if align == :justify, do: :left, else: align
+    line_y = pdf_y - index * line_height
+
+    cmd =
+      Text.command_direct(
+        last_line,
+        x,
+        line_y,
+        font_spec,
+        size,
+        color,
+        {width, resolved_align, direction}
+      )
+
+    Enum.reverse([cmd | acc])
+  end
+
+  defp build_multi_line_commands(
+         [line | rest],
+         index,
+         {x, pdf_y, line_height} = geometry,
+         {font_spec, size, color} = style,
+         layout,
+         acc
+       ) do
+    line_y = pdf_y - index * line_height
+    cmd = Text.command_direct(line, x, line_y, font_spec, size, color, layout)
+
+    build_multi_line_commands(
+      rest,
+      index + 1,
+      geometry,
+      style,
+      layout,
+      ["\n", cmd | acc]
+    )
   end
 
   defp fallback_text_box_command(
@@ -797,19 +1188,32 @@ defmodule PaperForge.PageCompiler do
     TextBox.commands(text, command_options).commands
   end
 
-  defp valid_direct_text_box_geometry?(x, y, width, size, nil)
+  defp valid_direct_text_box_geometry?(x, y, width, size, line_height, height, lines)
        when is_number(x) and is_number(y) and is_number(width) and width > 0 and
-              is_number(size) and size > 0,
-       do: true
+              is_number(size) and size > 0 and is_number(line_height) and line_height > 0 do
+    fits_text_box_height?(lines, height, line_height)
+  end
 
-  defp valid_direct_text_box_geometry?(_x, _y, _width, _size, _height), do: false
+  defp valid_direct_text_box_geometry?(_x, _y, _width, _size, _lh, _height, _lines), do: false
 
-  defp valid_direct_text_box_line_height?(:missing), do: true
-  defp valid_direct_text_box_line_height?(lh) when is_number(lh) and lh > 0, do: true
-  defp valid_direct_text_box_line_height?(_lh), do: false
+  defp fits_text_box_height?(_lines, nil, _line_height), do: true
+
+  defp fits_text_box_height?([_single], height, line_height)
+       when is_number(height) and height > 0,
+       do: height >= line_height
+
+  defp fits_text_box_height?(lines, height, line_height)
+       when is_number(height) and height > 0,
+       do: length(lines) * line_height <= height
+
+  defp fits_text_box_height?(_lines, _height, _line_height), do: false
+
+  defp all_binaries?([]), do: true
+  defp all_binaries?([head | rest]) when is_binary(head), do: all_binaries?(rest)
+  defp all_binaries?(_other), do: false
 
   defp valid_direct_text_box_style?(align, direction, false, false, false)
-       when align in [:left, :center, :right] and direction in [:ltr, :rtl, :auto],
+       when align in [:left, :center, :right, :justify] and direction in [:ltr, :rtl, :auto],
        do: true
 
   defp valid_direct_text_box_style?(_align, _direction, _multiline, _kerning, _ligatures),
@@ -995,6 +1399,72 @@ defmodule PaperForge.PageCompiler do
   defp default_y(%Page{origin: :bottom_left} = page) do
     page.margins.bottom
   end
+
+  defp resolve_cached_font(document, resources, font_cache, font_key, text) do
+    case font_cache do
+      %{^font_key => {font, resource_name}} ->
+        {document, font, resource_name, resources, font_cache}
+
+      _ ->
+        {document, font} = resolve_and_use_font(document, font_key, text)
+        resources = PageResources.put_font(resources, font)
+        resource_name = font.resource_name
+
+        font_cache =
+          if font.kind == :builtin do
+            Map.put(font_cache, font_key, {font, resource_name})
+          else
+            font_cache
+          end
+
+        {document, font, resource_name, resources, font_cache}
+    end
+  end
+
+  defp resolve_cached_font_lines(document, resources, font_cache, font_key, lines) do
+    case font_cache do
+      %{^font_key => {font, resource_name}} ->
+        {document, font, resource_name, resources, font_cache}
+
+      _ ->
+        text =
+          case lines do
+            [single] -> single
+            many -> Enum.join(many, "\n")
+          end
+
+        resolve_cached_font(document, resources, font_cache, font_key, text)
+    end
+  end
+
+  defp resolve_builtin_font_variant(:helvetica, :bold, style) when style in [:italic, :oblique],
+    do: :helvetica_bold_oblique
+
+  defp resolve_builtin_font_variant(:helvetica, :bold, _style), do: :helvetica_bold
+
+  defp resolve_builtin_font_variant(:helvetica, _weight, style)
+       when style in [:italic, :oblique],
+       do: :helvetica_oblique
+
+  defp resolve_builtin_font_variant(:times_roman, :bold, style)
+       when style in [:italic, :oblique],
+       do: :times_bold_italic
+
+  defp resolve_builtin_font_variant(:times_roman, :bold, _style), do: :times_bold
+
+  defp resolve_builtin_font_variant(:times_roman, _weight, style)
+       when style in [:italic, :oblique],
+       do: :times_italic
+
+  defp resolve_builtin_font_variant(:courier, :bold, style) when style in [:italic, :oblique],
+    do: :courier_bold_oblique
+
+  defp resolve_builtin_font_variant(:courier, :bold, _style), do: :courier_bold
+
+  defp resolve_builtin_font_variant(:courier, _weight, style) when style in [:italic, :oblique],
+    do: :courier_oblique
+
+  defp resolve_builtin_font_variant(font_key, _weight, _style), do: font_key
 
   defp resolve_and_use_font(document, font_key, text) do
     case FontRegistry.fetch(document.font_registry, font_key) do

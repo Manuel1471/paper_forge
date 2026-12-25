@@ -27,6 +27,9 @@ defmodule PaperForge.Graphics.Text do
   @default_direction :ltr
   @default_color Color.black()
 
+  defguardp is_plain_pdf_ascii(byte)
+            when byte >= 32 and byte <= 126 and byte != ?( and byte != ?) and byte != ?\\
+
   @win_ansi_fonts [
     :helvetica,
     :helvetica_bold,
@@ -163,6 +166,80 @@ defmodule PaperForge.Graphics.Text do
         text,
         x,
         y,
+        {font, nil, resource_name},
+        size,
+        %Color{space: :gray, components: [0]},
+        {_width, :left, :ltr}
+      )
+      when font in @win_ansi_fonts do
+    if plain_pdf_ascii?(text) do
+      [
+        "q\n0 g\nBT\n/",
+        resource_name,
+        " ",
+        encode_number(size),
+        " Tf\n1 0 0 1 ",
+        encode_number(x),
+        " ",
+        encode_number(y),
+        " Tm\n(",
+        text,
+        ") Tj\nET\nQ"
+      ]
+    else
+      encoded_text =
+        text
+        |> WinAnsi.encode!(font)
+        |> Serializer.encode()
+
+      [
+        "q\n0 g\nBT\n/",
+        resource_name,
+        " ",
+        encode_number(size),
+        " Tf\n1 0 0 1 ",
+        encode_number(x),
+        " ",
+        encode_number(y),
+        " Tm\n",
+        encoded_text,
+        " Tj\nET\nQ"
+      ]
+    end
+  end
+
+  def command_direct(
+        text,
+        x,
+        y,
+        {font, font_instance, resource_name},
+        size,
+        color,
+        {_width, :left, :ltr}
+      ) do
+    encoded_text = encode_serialized_text(text, font, font_instance)
+
+    [
+      "q\n",
+      Graphics.fill_color(color),
+      "\nBT\n/",
+      resource_name,
+      " ",
+      encode_number(size),
+      " Tf\n1 0 0 1 ",
+      encode_number(x),
+      " ",
+      encode_number(y),
+      " Tm\n",
+      encoded_text,
+      " Tj\nET\nQ"
+    ]
+  end
+
+  def command_direct(
+        text,
+        x,
+        y,
         {font, font_instance, resource_name},
         size,
         color,
@@ -199,25 +276,24 @@ defmodule PaperForge.Graphics.Text do
     [
       "q\n",
       Graphics.fill_color(color),
-      "\n",
-      "BT\n",
-      "/",
+      "\nBT\n/",
       resource_name,
       " ",
-      Serializer.encode(size),
+      encode_number(size),
       " Tf\n",
       maybe_word_spacing(word_spacing),
       "1 0 0 1 ",
-      Serializer.encode(final_x),
+      encode_number(final_x),
       " ",
-      Serializer.encode(y),
+      encode_number(y),
       " Tm\n",
       encoded_text,
-      " Tj\n",
-      "ET\n",
-      "Q"
+      " Tj\nET\nQ"
     ]
   end
+
+  defp encode_number(value) when is_integer(value), do: Integer.to_string(value)
+  defp encode_number(value) when is_float(value), do: Serializer.encode_float(value)
 
   defp command_shaped(
          text,
@@ -475,12 +551,16 @@ defmodule PaperForge.Graphics.Text do
     end
   end
 
-  defp plain_pdf_ascii?(<<>>), do: true
-
-  defp plain_pdf_ascii?(<<byte, rest::binary>>)
-       when byte >= 32 and byte <= 126 and byte != ?( and byte != ?) and byte != ?\\,
+  defp plain_pdf_ascii?(<<a, b, c, d, rest::binary>>)
+       when is_plain_pdf_ascii(a) and is_plain_pdf_ascii(b) and
+              is_plain_pdf_ascii(c) and is_plain_pdf_ascii(d),
        do: plain_pdf_ascii?(rest)
 
+  defp plain_pdf_ascii?(<<byte, rest::binary>>)
+       when is_plain_pdf_ascii(byte),
+       do: plain_pdf_ascii?(rest)
+
+  defp plain_pdf_ascii?(<<>>), do: true
   defp plain_pdf_ascii?(_binary), do: false
 
   defp calculate_x(_text, x, _width, :left, _font, _size), do: x

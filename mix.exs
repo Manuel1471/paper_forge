@@ -1,14 +1,14 @@
 defmodule PaperForge.MixProject do
   use Mix.Project
 
-  @version "1.7.0"
+  @version "1.8.0"
   @source_url "https://github.com/Manuel1471/paper_forge"
 
   def project do
     [
       app: :paper_forge,
       version: @version,
-      elixir: "~> 1.19",
+      elixir: "~> 1.15",
       test_ignore_filters: [~r/test\/support\//],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -23,6 +23,7 @@ defmodule PaperForge.MixProject do
 
   def application do
     [
+      mod: {PaperForge.Application, []},
       extra_applications: [:logger, :crypto, :public_key, :xmerl]
     ]
   end
@@ -39,12 +40,12 @@ defmodule PaperForge.MixProject do
 
   defp deps do
     [
-      {:qiroex, "~> 1.0"},
+      {:qiroex, "~> 1.0", optional: true},
       {:jason, "~> 1.4"},
       {:earmark_parser, "~> 1.4"},
       {:telemetry, "~> 1.3"},
-      {:sign_core, "~> 0.1.4"},
-      {:soft_signer, "~> 0.1.0"},
+      {:sign_core, "~> 0.1.4", optional: true},
+      {:soft_signer, "~> 0.1.0", optional: true},
       {:stream_data, "~> 1.2", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: [:dev, :test], runtime: false}
@@ -113,6 +114,93 @@ defmodule PaperForge.MixProject do
         "INVOICING.md",
         "PRODUCTION.md",
         "LICENSE"
+      ],
+      groups_for_modules: [
+        "Core & Layout": [
+          PaperForge,
+          PaperForge.Document,
+          PaperForge.Flow,
+          PaperForge.Layout.Block,
+          PaperForge.Layout.Components,
+          PaperForge.Page,
+          PaperForge.PageSize,
+          PaperForge.Margins,
+          PaperForge.Coordinates,
+          PaperForge.Color,
+          PaperForge.Metadata
+        ],
+        "Themes & Authoring": [
+          PaperForge.Theme,
+          PaperForge.Templates,
+          PaperForge.Declarative,
+          PaperForge.Declarative.Compiled,
+          PaperForge.Declarative.Migration,
+          PaperForge.DesignSystem,
+          PaperForge.Import,
+          PaperForge.Import.HTML,
+          PaperForge.Import.Markdown,
+          PaperForge.Import.CSS,
+          PaperForge.Chart,
+          PaperForge.SVG,
+          PaperForge.Math,
+          PaperForge.Scientific,
+          PaperForge.QRCode,
+          PaperForge.QRCode.Native,
+          PaperForge.Barcode
+        ],
+        "PDF Analysis & Editing": [
+          PaperForge.PDF.Analyzer,
+          PaperForge.PDF.Editor,
+          PaperForge.PDF.Composer,
+          PaperForge.PDF.Diff,
+          PaperForge.PDF.Redactor,
+          PaperForge.PDF.StreamWriter,
+          PaperForge.PDF.IncrementalWriter,
+          PaperForge.Interoperability
+        ],
+        "Security & Compliance": [
+          PaperForge.Signature,
+          PaperForge.Signature.Provider,
+          PaperForge.Signature.Providers.OTP,
+          PaperForge.Signature.Providers.SignCore,
+          PaperForge.Security.PKCS12,
+          PaperForge.Security.LTV,
+          PaperForge.Compliance,
+          PaperForge.Compliance.CFDI,
+          PaperForge.AcroForm,
+          PaperForge.Protection,
+          PaperForge.Security
+        ],
+        "Typography & Media": [
+          PaperForge.Font,
+          PaperForge.FontRegistry,
+          PaperForge.Fonts.TrueType,
+          PaperForge.Fonts.OpenTypeTables,
+          PaperForge.Fonts.Bidi,
+          PaperForge.Fonts.Subsetter,
+          PaperForge.TextMetrics,
+          PaperForge.Layout.KnuthPlass,
+          PaperForge.Layout.Hyphenation,
+          PaperForge.Image,
+          PaperForge.ImageRegistry,
+          PaperForge.Images.WebP,
+          PaperForge.Images.VP8,
+          PaperForge.Images.PNG,
+          PaperForge.Images.JPEG
+        ],
+        "Runtime & Observability": [
+          PaperForge.Cache,
+          PaperForge.Runtime.CSSCache,
+          PaperForge.Concurrent,
+          PaperForge.Runtime.CircuitBreaker,
+          PaperForge.Runtime.LiveDashboard,
+          PaperForge.Integrations.Oban,
+          PaperForge.Integrations.LiveView,
+          PaperForge.Telemetry,
+          PaperForge.RenderStats,
+          PaperForge.Validation,
+          PaperForge.Error
+        ]
       ]
     ]
   end

@@ -1,5 +1,48 @@
 # Migrating PaperForge
 
+## Upgrading from v1.7.0 to v1.8.0
+
+### Elixir version requirement
+
+- PaperForge v1.8.0 targets `elixir: "~> 1.15"` (100% pure Elixir & OTP).
+
+### Optional external dependencies with pure-OTP fallbacks
+
+- `sign_core`, `soft_signer`, and `qiroex` are now **optional** dependencies.
+- Built-in pure-OTP fallbacks (`PaperForge.Signature.Providers.OTP` for PKCS#7 / CMS
+  detached signatures and `PaperForge.QRCode.Native` for QR code generation) work
+  out of the box with zero extra dependencies.
+- If your application calls SignCore-specific APIs directly or relies on external
+  `SignCore`/`SoftSigner`/`Qiroex` behavior, add `:sign_core`, `:soft_signer`, or
+  `:qiroex` explicitly to your application's `deps/0`.
+
+### Unified `PaperForge.open/2` and `PaperForge.audit/2`
+
+- `PaperForge.open/2` (and `PaperForge.open!/2`) now accept a file path, a raw PDF
+  binary (`<<"%PDF-", _::binary>>`), or `{:binary, pdf}` in addition to existing
+  file-path behavior.
+- `PaperForge.extract_text/2`, `PaperForge.extract_tables/2`, and
+  `PaperForge.extract_attachments/1` now accept either an opened `%PaperForge.Document{}`
+  or a raw PDF `binary()`.
+- `PaperForge.audit/2` and `PaperForge.audit!/2` provide the unambiguous entry point for
+  deep PDF auditing of a document or binary. Existing `PaperForge.analyze/1`
+  and `PaperForge.analyze/2` remain intact for backward compatibility.
+
+### Facade Return-Contract Convention
+
+- Every fallible `PaperForge` facade operation exposes a tagged tuple contract
+  (`{:ok, result} | {:error, reason}` or `:ok | {:error, reason}`) paired with a
+  bang `!` variant that unwraps the result or raises `ArgumentError`.
+- For `1.x` backwards compatibility, `extract_text/2`, `extract_tables/2`, and
+  `extract_attachments/1` retain their direct return values, and `redact/2` remains
+  unchanged; use `fetch_text/2` / `extract_text!/2` and `redact_safe/2` / `redact!/2`
+  for explicit uniform tuple/bang contracts.
+- Prefer `audit/2` / `audit!/2` for deep PDF analysis and `inspect_document/1` /
+  `fetch_inspection/2` for structural inventory instead of the legacy `analyze/1` vs
+  `analyze/2` arity split.
+- All read, extract, audit, redact, split, and `extract_pages` facade functions
+  accept either an opened `%PaperForge.Document{}` or a raw PDF `binary()`.
+
 ## Migrating from 1.4 to 1.5
 
 Existing authoring APIs remain available. `PaperForge.metadata/2` still writes

@@ -34,17 +34,6 @@ defmodule PaperForge.PDF.Redactor do
 
   @sensitive_info_keys ["Title", "Author", "Subject", "Keywords", "Creator", "Producer"]
 
-  @preset_patterns %{
-    emails: ~r/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/,
-    credit_cards:
-      ~r/\b(?:\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{1,7}|\d{4}[ -]?\d{6}[ -]?\d{5}|\d{13,19})\b/,
-    ssn: ~r/\b\d{3}-\d{2}-\d{4}\b/,
-    curp: ~r/\b[A-Z]{4}\d{6}[HM][A-Z]{5}[A-Z0-9]\d\b/i,
-    rfc: ~r/\b[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}\b/i,
-    phones:
-      ~r/(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.-]?\d{3,4}[\s.-]?\d{4}(?!\d)/
-  }
-
   @type preset :: :emails | :credit_cards | :ssn | :curp | :rfc | :phones
   @type pattern :: preset() | Regex.t() | binary()
   @type source :: Document.t() | binary()
@@ -151,7 +140,7 @@ defmodule PaperForge.PDF.Redactor do
   defp compile_patterns(other), do: {:error, {:invalid_patterns, other}}
 
   defp compile_pattern(atom) when is_atom(atom) do
-    case Map.fetch(@preset_patterns, atom) do
+    case fetch_preset_pattern(atom) do
       {:ok, regex} -> {:ok, {:regex, regex}}
       :error -> {:error, {:invalid_pattern, atom}}
     end
@@ -164,6 +153,24 @@ defmodule PaperForge.PDF.Redactor do
   end
 
   defp compile_pattern(other), do: {:error, {:invalid_pattern, other}}
+
+  defp fetch_preset_pattern(:emails),
+    do: {:ok, ~r/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/}
+
+  defp fetch_preset_pattern(:credit_cards),
+    do:
+      {:ok, ~r/\b(?:\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{1,7}|\d{4}[ -]?\d{6}[ -]?\d{5}|\d{13,19})\b/}
+
+  defp fetch_preset_pattern(:ssn), do: {:ok, ~r/\b\d{3}-\d{2}-\d{4}\b/}
+  defp fetch_preset_pattern(:curp), do: {:ok, ~r/\b[A-Z]{4}\d{6}[HM][A-Z]{5}[A-Z0-9]\d\b/i}
+  defp fetch_preset_pattern(:rfc), do: {:ok, ~r/\b[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}\b/i}
+
+  defp fetch_preset_pattern(:phones),
+    do:
+      {:ok,
+       ~r/(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.-]?\d{3,4}[\s.-]?\d{4}(?!\d)/}
+
+  defp fetch_preset_pattern(_other), do: :error
 
   defp validate_replacement(value) when is_binary(value), do: {:ok, value}
   defp validate_replacement(other), do: {:error, {:invalid_replacement, other}}

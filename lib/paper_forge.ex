@@ -55,6 +55,7 @@ defmodule PaperForge do
   alias PaperForge.Metadata
   alias PaperForge.Page
   alias PaperForge.PageTemplateError
+  alias PaperForge.PDF.Inspection
   alias PaperForge.PDF.Parser
   alias PaperForge.Runtime.Guard
   alias PaperForge.Telemetry
@@ -346,15 +347,32 @@ defmodule PaperForge do
   end
 
   @doc """
-  Opens an existing PDF file as an object graph.
+  Opens an existing PDF file or raw PDF binary as an object graph.
+
+  Accepts:
+  - A file path (`binary()` not starting with `"%PDF-"`), bounded by `:max_file_size`
+    (default `100_000_000` bytes).
+  - A raw PDF binary (`<<"%PDF-", _::binary>>`).
+  - A `{:binary, pdf}` tuple when `is_binary(pdf)`.
 
   Supports classic, stream and hybrid cross references, object streams and
   incremental revisions. Options include `:password` (Standard AES-256 R5/R6),
   `:max_file_size`, `:max_objects`, `:max_depth`, `:max_stream_size`, and `:timeout`.
   No password or derived key is retained in the returned document.
   """
-  @spec open(Path.t(), keyword()) :: {:ok, Document.t()} | {:error, term()}
-  def open(path, options \\ []) when is_binary(path) and is_list(options) do
+  @spec open(Path.t() | binary() | {:binary, binary()}, keyword()) ::
+          {:ok, Document.t()} | {:error, term()}
+  def open(source, options \\ [])
+
+  def open(<<"%PDF-", _::binary>> = pdf, options) when is_list(options) do
+    Parser.parse(pdf, options)
+  end
+
+  def open({:binary, pdf}, options) when is_binary(pdf) and is_list(options) do
+    Parser.parse(pdf, options)
+  end
+
+  def open(path, options) when is_binary(path) and is_list(options) do
     limit = Keyword.get(options, :max_file_size, 100_000_000)
 
     with true <- is_integer(limit) and limit > 0,
@@ -375,9 +393,12 @@ defmodule PaperForge do
     end
   end
 
-  @doc "Opens a PDF file, raising `ArgumentError` when it cannot be read or parsed."
-  def open!(path, options \\ []) do
-    case open(path, options) do
+  @doc """
+  Opens a PDF file or raw PDF binary, raising `ArgumentError` when it cannot be read or parsed.
+  """
+  @spec open!(Path.t() | binary() | {:binary, binary()}, keyword()) :: Document.t()
+  def open!(source, options \\ []) do
+    case open(source, options) do
       {:ok, document} -> document
       {:error, reason} -> raise ArgumentError, "cannot open PDF: #{inspect(reason)}"
     end
@@ -404,7 +425,18 @@ defmodule PaperForge do
   @doc "Inventories signature dictionaries; does not verify cryptographic validity."
   def signatures(%Document{} = document), do: inspect_pdf(document, :signatures)
 
-  @doc "Reports source structure, graph integrity, resources and normalization opportunities."
+  @doc """
+  Reports source structure, graph integrity, resources and normalization opportunities
+  for an already-opened `%PaperForge.Document{}`.
+
+  ## Choosing an Inspection / Analysis API
+
+  - Use `audit/2` (or `audit!/2`) as the unified deep-analysis API accepting either a
+    `%PaperForge.Document{}` or a raw PDF binary.
+  - Use `inspect_document/1` (or `fetch_inspection/2`) for a concise structural inventory.
+  - `analyze/1` and `analyze/2` are preserved for 1.x backwards compatibility and are
+    slated to consolidate into `audit/2` and `inspect_document/1` in PaperForge 2.0.
+  """
   defdelegate analyze(document), to: PaperForge.PDF.Inspection
 
   defp inspect_pdf(document, function) do
@@ -431,29 +463,105 @@ defmodule PaperForge do
   @doc "Adds a Helvetica watermark (Latin-1 text) while preserving existing page resources."
   defdelegate add_watermark(document, text, options \\ []), to: PaperForge.PDF.Transformation
 
-  @doc "Extracts selected pages into a new document. Returns `{:ok, document}` or an error."
+  @doc "Extracts selected pages from a `%PaperForge.Document{}` or PDF binary into a new document. Returns `{:ok, document}` or `{:error, reason}`."
   defdelegate extract_pages(document, selection),
     to: PaperForge.Interoperability,
     as: :import_pages
 
+  @doc "Extracts selected pages from a `%PaperForge.Document{}` or PDF binary, raising `ArgumentError` on error."
+  @spec extract_pages!(Document.t() | binary(), Range.t() | [pos_integer()] | :all) ::
+          Document.t()
+  def extract_pages!(source, selection) do
+    source
+    |> extract_pages(selection)
+    |> unwrap_ok!(:extract_pages)
+  end
+
   @doc """
-  Extracts readable text from a PDF document using `/ToUnicode` CMaps and standard encodings.
+  Extracts readable text from a PDF document or binary using `/ToUnicode` CMaps and standard encodings.
 
   Options include `:pages` (`:all`, `Range.t()`, or list of 1-based page numbers),
   `:format` (`:pages` returning `[%{page: pos_integer(), text: binary()}]`,
-  or `:text` returning a single joined string), and `:layout` (`true` to include
-  positioned `spans` with `%{text, x, y, font_size}`).
+  or `:text` returning a single joined string), `:layout` (`true` to include
+  positioned `spans` with `%{text, x, y, font_size}`), and `:password` for
+  encrypted PDF binaries.
+
+  See `fetch_text/2` for a non-raising `{:ok, result} | {:error, reason}` variant.
   """
   defdelegate extract_text(document, options \\ []), to: PaperForge.PDF.Inspection
 
   @doc """
-  Extracts structured tables from a PDF document by clustering positioned text spans
+  Safely extracts readable text from a `%PaperForge.Document{}` or raw PDF binary,
+  returning `{:ok, result}` or `{:error, reason}` without raising.
+
+  Accepts the same options as `extract_text/2`, plus `:password` when parsing
+  an encrypted PDF binary.
+  """
+  @spec fetch_text(Document.t() | binary(), keyword()) ::
+          {:ok, [map()] | binary()} | {:error, term()}
+  def fetch_text(source, options \\ [])
+
+  def fetch_text(source, options) when is_list(options) do
+    with {:ok, document} <- resolve_pdf_source(source, options) do
+      safe_pdf_call(fn -> Inspection.extract_text(document, options) end)
+    end
+  end
+
+  def fetch_text(_source, _options), do: {:error, :invalid_options}
+
+  @doc """
+  Extracts readable text from a `%PaperForge.Document{}` or raw PDF binary,
+  raising `ArgumentError` on invalid PDF input or extraction error.
+  """
+  @spec extract_text!(Document.t() | binary(), keyword()) :: [map()] | binary()
+  def extract_text!(source, options \\ []) do
+    source
+    |> fetch_text(options)
+    |> unwrap_ok!(:extract_text)
+  end
+
+  @doc """
+  Extracts structured tables from a PDF document or binary by clustering positioned text spans
   into visual rows and aligned columns (`[%{page: pos_integer(), rows: [[binary()]]}]`).
   """
   defdelegate extract_tables(document, options \\ []), to: PaperForge.PDF.Inspection
 
-  @doc "Extracts and decodes all `/EmbeddedFiles` attachments from a document."
+  @doc """
+  Extracts structured tables from a `%PaperForge.Document{}` or raw PDF binary,
+  raising `ArgumentError` on invalid PDF input or extraction error.
+  """
+  @spec extract_tables!(Document.t() | binary(), keyword()) :: [map()]
+  def extract_tables!(source, options \\ [])
+
+  def extract_tables!(source, options) when is_list(options) do
+    result =
+      with {:ok, document} <- resolve_pdf_source(source, options) do
+        safe_pdf_call(fn -> Inspection.extract_tables(document, options) end)
+      end
+
+    unwrap_ok!(result, :extract_tables)
+  end
+
+  def extract_tables!(_source, _options) do
+    unwrap_ok!({:error, :invalid_options}, :extract_tables)
+  end
+
+  @doc "Extracts and decodes all `/EmbeddedFiles` attachments from a document or PDF binary."
   defdelegate extract_attachments(document), to: PaperForge.PDF.Inspection
+
+  @doc """
+  Extracts and decodes all `/EmbeddedFiles` attachments from a `%PaperForge.Document{}`
+  or raw PDF binary, raising `ArgumentError` on invalid PDF input or extraction error.
+  """
+  @spec extract_attachments!(Document.t() | binary()) :: [map()]
+  def extract_attachments!(source) do
+    result =
+      with {:ok, document} <- resolve_pdf_source(source, []) do
+        safe_pdf_call(fn -> Inspection.extract_attachments(document) end)
+      end
+
+    unwrap_ok!(result, :extract_attachments)
+  end
 
   @doc """
   Splits a PDF document, binary, or file path into multiple `%PaperForge.Document{}`
@@ -479,6 +587,12 @@ defmodule PaperForge do
   """
   defdelegate redact(source, options \\ []), to: PaperForge.PDF.Redactor
 
+  @doc """
+  Safely redacts PII or custom regex/literal patterns from a `%PaperForge.Document{}`,
+  raw PDF binary, or file path, returning `{:ok, document}` or `{:error, reason}`.
+  """
+  defdelegate redact_safe(source, options \\ []), to: PaperForge.PDF.Redactor, as: :redact
+
   @doc "Physically redacts PII/patterns from a PDF and raises on error."
   defdelegate redact!(source, options \\ []), to: PaperForge.PDF.Redactor
 
@@ -498,8 +612,24 @@ defmodule PaperForge do
   defdelegate stream_to_file(pages_enumerable, path, options \\ []),
     to: PaperForge.PDF.StreamWriter
 
+  @doc "Streams a lazy `Enumerable` of `%PaperForge.Page{}` structs directly to `path`, raising `ArgumentError` on error."
+  @spec stream_to_file!(Enumerable.t(), Path.t(), keyword()) :: map()
+  def stream_to_file!(pages_enumerable, path, options \\ []) do
+    pages_enumerable
+    |> stream_to_file(path, options)
+    |> unwrap_ok!(:stream_to_file)
+  end
+
   @doc "Streams a lazy `Enumerable` of `%PaperForge.Page{}` structs to a PDF binary."
   defdelegate stream_to_binary(pages_enumerable, options \\ []), to: PaperForge.PDF.StreamWriter
+
+  @doc "Streams a lazy `Enumerable` of `%PaperForge.Page{}` structs to a PDF binary, raising `ArgumentError` on error."
+  @spec stream_to_binary!(Enumerable.t(), keyword()) :: binary()
+  def stream_to_binary!(pages_enumerable, options \\ []) do
+    pages_enumerable
+    |> stream_to_binary(options)
+    |> unwrap_ok!(:stream_to_binary)
+  end
 
   @doc """
   Cryptographically verifies PAdES / PKCS#7 digital signatures in a PDF binary or
@@ -545,8 +675,312 @@ defmodule PaperForge do
     to: PaperForge.PDF.IncrementalWriter,
     as: :write_file
 
+  @doc "Writes an incremental revision atomically to `path`, raising `ArgumentError` on error."
+  @spec write_incremental_file!(binary(), Document.t(), Path.t(), keyword()) :: :ok
+  def write_incremental_file!(base_pdf, document, path, options \\ []) do
+    base_pdf
+    |> write_incremental_file(document, path, options)
+    |> unwrap_ok!(:write_incremental_file)
+  end
+
   @doc "Merges PDF binaries or documents into a new document in order."
   defdelegate merge(documents, options \\ []), to: PaperForge.Interoperability, as: :compose
+
+  @doc "Merges PDF binaries or documents into a new document in order, raising `ArgumentError` on error."
+  @spec merge!([Document.t() | binary()], keyword()) :: Document.t()
+  def merge!(documents, options \\ []) do
+    documents
+    |> merge(options)
+    |> unwrap_ok!(:merge)
+  end
+
+  @doc "Fetches a built-in theme preset by atom or string name."
+  defdelegate theme(name), to: PaperForge.Theme, as: :get
+
+  @doc "Fetches a built-in theme preset by atom or string name, raising `ArgumentError` if unknown."
+  defdelegate theme!(name), to: PaperForge.Theme, as: :get!
+
+  @doc """
+  Performs a comprehensive, deterministic audit of a PDF document or binary.
+
+  Unlike `analyze/1` (which inspects an already-opened `%PaperForge.Document{}` via
+  structural graph checks), `analyze/2` accepts a `%PaperForge.Document{}` or raw PDF
+  binary with options (such as `:password`) and returns `{:ok, report} | {:error, reason}`.
+
+  ## Choosing an Inspection / Analysis API
+
+  - Prefer `audit/2` (or `audit!/2`) as the unified deep-analysis API for new code.
+  - Use `inspect_document/1` (or `fetch_inspection/2`) for a concise structural inventory.
+  - `analyze/1` and `analyze/2` are preserved for 1.x backwards compatibility and are
+    slated to consolidate into `audit/2` and `inspect_document/1` in PaperForge 2.0.
+  """
+  defdelegate analyze(source, options), to: PaperForge.PDF.Analyzer
+
+  @doc """
+  Performs a comprehensive, deterministic audit of a PDF document or binary,
+  raising on error. Prefer `audit!/2` for new code.
+  """
+  defdelegate analyze!(source, options \\ []), to: PaperForge.PDF.Analyzer
+
+  @doc "Performs a comprehensive, deterministic audit of a PDF document or binary."
+  defdelegate audit(source, options \\ []), to: PaperForge.PDF.Analyzer, as: :analyze
+
+  @doc "Performs a comprehensive, deterministic audit of a PDF document or binary, raising on error."
+  defdelegate audit!(source, options \\ []), to: PaperForge.PDF.Analyzer, as: :analyze!
+
+  @doc "Extracts image XObjects from a PDF document or binary."
+  defdelegate extract_images(source, options \\ []), to: PaperForge.PDF.Analyzer
+
+  @doc "Extracts image XObjects from a PDF document or binary, raising `ArgumentError` on error."
+  @spec extract_images!(Document.t() | binary(), keyword()) :: [map()]
+  def extract_images!(source, options \\ []) do
+    source
+    |> extract_images(options)
+    |> unwrap_ok!(:extract_images)
+  end
+
+  @doc "Extracts all `/Link` annotations across pages of a PDF document or binary."
+  defdelegate extract_links(source, options \\ []), to: PaperForge.PDF.Analyzer
+
+  @doc "Extracts all `/Link` annotations across pages of a PDF document or binary, raising `ArgumentError` on error."
+  @spec extract_links!(Document.t() | binary(), keyword()) :: [map()]
+  def extract_links!(source, options \\ []) do
+    source
+    |> extract_links(options)
+    |> unwrap_ok!(:extract_links)
+  end
+
+  @doc "Searches for a literal string or `Regex` across PDF pages with layout coordinates."
+  defdelegate search_text(source, query, options \\ []), to: PaperForge.PDF.Analyzer
+
+  @doc "Searches for a literal string or `Regex` across PDF pages with layout coordinates, raising `ArgumentError` on error."
+  @spec search_text!(Document.t() | binary(), binary() | Regex.t(), keyword()) :: [map()]
+  def search_text!(source, query, options \\ []) do
+    source
+    |> search_text(query, options)
+    |> unwrap_ok!(:search_text)
+  end
+
+  @doc "Applies a `/CropBox` rectangle to selected pages of a PDF document, binary, or file path."
+  defdelegate crop_pages(source, selection, rect, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Applies a `/CropBox` rectangle to selected pages, raising `ArgumentError` on error."
+  @spec crop_pages!(
+          Document.t() | binary(),
+          :all | Range.t() | [pos_integer()],
+          [number()],
+          keyword()
+        ) :: Document.t()
+  def crop_pages!(source, selection, rect, options \\ []) do
+    source
+    |> crop_pages(selection, rect, options)
+    |> unwrap_ok!(:crop_pages)
+  end
+
+  @doc "Resizes selected pages to `target_size` with optional content scaling (`:fit`)."
+  defdelegate resize_pages(source, selection, target_size, options \\ []),
+    to: PaperForge.PDF.Editor
+
+  @doc "Resizes selected pages to `target_size`, raising `ArgumentError` on error."
+  @spec resize_pages!(
+          Document.t() | binary(),
+          :all | Range.t() | [pos_integer()],
+          atom() | {number(), number()},
+          keyword()
+        ) :: Document.t()
+  def resize_pages!(source, selection, target_size, options \\ []) do
+    source
+    |> resize_pages(selection, target_size, options)
+    |> unwrap_ok!(:resize_pages)
+  end
+
+  @doc "Stamps a formatted header/footer/watermark template string onto selected pages."
+  defdelegate stamp_pages(source, template, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Stamps a formatted header/footer/watermark template string onto selected pages, raising `ArgumentError` on error."
+  @spec stamp_pages!(Document.t() | binary(), binary(), keyword()) :: Document.t()
+  def stamp_pages!(source, template, options \\ []) do
+    source
+    |> stamp_pages(template, options)
+    |> unwrap_ok!(:stamp_pages)
+  end
+
+  @doc "Adds formatted page numbers onto selected pages."
+  defdelegate add_page_numbers(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Adds formatted page numbers onto selected pages, raising `ArgumentError` on error."
+  @spec add_page_numbers!(Document.t() | binary(), keyword()) :: Document.t()
+  def add_page_numbers!(source, options \\ []) do
+    source
+    |> add_page_numbers(options)
+    |> unwrap_ok!(:add_page_numbers)
+  end
+
+  @doc "Adds sequential Bates numbering stamps with `prefix` onto selected pages."
+  defdelegate add_bates_numbers(source, prefix, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Adds sequential Bates numbering stamps with `prefix` onto selected pages, raising `ArgumentError` on error."
+  @spec add_bates_numbers!(Document.t() | binary(), binary(), keyword()) :: Document.t()
+  def add_bates_numbers!(source, prefix, options \\ []) do
+    source
+    |> add_bates_numbers(prefix, options)
+    |> unwrap_ok!(:add_bates_numbers)
+  end
+
+  @doc "Fills interactive AcroForm fields in a PDF document, binary, or file path."
+  defdelegate fill_form(source, values, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Fills interactive AcroForm fields, raising `ArgumentError` on error."
+  @spec fill_form!(Document.t() | binary(), map(), keyword()) :: Document.t()
+  def fill_form!(source, values, options \\ []) do
+    source
+    |> fill_form(values, options)
+    |> unwrap_ok!(:fill_form)
+  end
+
+  @doc "Flattens interactive AcroForm fields into static page content streams."
+  defdelegate flatten_forms(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Flattens interactive AcroForm fields into static page content streams, raising `ArgumentError` on error."
+  @spec flatten_forms!(Document.t() | binary(), keyword()) :: Document.t()
+  def flatten_forms!(source, options \\ []) do
+    source
+    |> flatten_forms(options)
+    |> unwrap_ok!(:flatten_forms)
+  end
+
+  @doc "Adds a `:text`, `:highlight`, `:link`, or `:free_text` annotation to a 1-based page."
+  defdelegate add_annotation(source, page_number, kind, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Adds an annotation to a 1-based page, raising `ArgumentError` on error."
+  @spec add_annotation!(Document.t() | binary(), pos_integer(), atom(), keyword()) ::
+          Document.t()
+  def add_annotation!(source, page_number, kind, options \\ []) do
+    source
+    |> add_annotation(page_number, kind, options)
+    |> unwrap_ok!(:add_annotation)
+  end
+
+  @doc "Removes annotations from selected pages of a PDF document, binary, or file path."
+  defdelegate remove_annotations(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Removes annotations from selected pages, raising `ArgumentError` on error."
+  @spec remove_annotations!(Document.t() | binary(), keyword()) :: Document.t()
+  def remove_annotations!(source, options \\ []) do
+    source
+    |> remove_annotations(options)
+    |> unwrap_ok!(:remove_annotations)
+  end
+
+  @doc "Strips `/Info` metadata entries and XMP metadata streams from a PDF."
+  defdelegate scrub_metadata(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Strips `/Info` metadata entries and XMP metadata streams from a PDF, raising `ArgumentError` on error."
+  @spec scrub_metadata!(Document.t() | binary(), keyword()) :: Document.t()
+  def scrub_metadata!(source, options \\ []) do
+    source
+    |> scrub_metadata(options)
+    |> unwrap_ok!(:scrub_metadata)
+  end
+
+  @doc "Sanitizes a PDF by stripping metadata, JavaScript, launch actions, and/or annotations."
+  defdelegate sanitize(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Sanitizes a PDF, raising `ArgumentError` on error."
+  @spec sanitize!(Document.t() | binary(), keyword()) :: Document.t()
+  def sanitize!(source, options \\ []) do
+    source
+    |> sanitize(options)
+    |> unwrap_ok!(:sanitize)
+  end
+
+  @doc "Inserts pages from `insert_source` into `target` at `at_page` (1-based or `:end`)."
+  defdelegate insert_pages(target, insert_source, at_page, options \\ []),
+    to: PaperForge.PDF.Editor
+
+  @doc "Inserts pages from `insert_source` into `target` at `at_page`, raising `ArgumentError` on error."
+  @spec insert_pages!(
+          Document.t() | binary(),
+          Document.t() | binary(),
+          pos_integer() | :end,
+          keyword()
+        ) :: Document.t()
+  def insert_pages!(target, insert_source, at_page, options \\ []) do
+    target
+    |> insert_pages(insert_source, at_page, options)
+    |> unwrap_ok!(:insert_pages)
+  end
+
+  @doc "Replaces selected pages in `target` with pages from `replacement_source`."
+  defdelegate replace_pages(target, replacement_source, selection, options \\ []),
+    to: PaperForge.PDF.Editor
+
+  @doc "Replaces selected pages in `target` with pages from `replacement_source`, raising `ArgumentError` on error."
+  @spec replace_pages!(
+          Document.t() | binary(),
+          Document.t() | binary(),
+          :all | Range.t() | [pos_integer()],
+          keyword()
+        ) :: Document.t()
+  def replace_pages!(target, replacement_source, selection, options \\ []) do
+    target
+    |> replace_pages(replacement_source, selection, options)
+    |> unwrap_ok!(:replace_pages)
+  end
+
+  @doc "Replaces the document outline (bookmark tree) with structured outline entries."
+  defdelegate set_outlines(source, entries, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Replaces the document outline (bookmark tree), raising `ArgumentError` on error."
+  @spec set_outlines!(Document.t() | binary(), [map()], keyword()) :: Document.t()
+  def set_outlines!(source, entries, options \\ []) do
+    source
+    |> set_outlines(entries, options)
+    |> unwrap_ok!(:set_outlines)
+  end
+
+  @doc """
+  Optimizes a PDF document or binary by normalizing the page tree, removing orphan
+  objects, compressing uncompressed streams, and deduplicating identical streams.
+  """
+  defdelegate optimize(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Optimizes a PDF document or binary, raising `ArgumentError` on error."
+  @spec optimize!(Document.t() | binary(), keyword()) :: Document.t()
+  def optimize!(source, options \\ []) do
+    source
+    |> optimize(options)
+    |> unwrap_ok!(:optimize)
+  end
+
+  @doc """
+  Optimizes a PDF document or binary and returns `{:ok, document, report}` with
+  object counts, deduplicated/compressed stream counts, and byte sizes.
+  """
+  defdelegate optimize_with_report(source, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Optimizes a PDF document or binary and returns `{document, report}`, raising `ArgumentError` on error."
+  @spec optimize_with_report!(Document.t() | binary(), keyword()) :: {Document.t(), map()}
+  def optimize_with_report!(source, options \\ []) do
+    source
+    |> optimize_with_report(options)
+    |> unwrap_ok!(:optimize_with_report)
+  end
+
+  @doc """
+  Imposes multiple source pages onto each target sheet (`2`, `4`, `6`, `9`, or `{cols, rows}`)
+  using reusable Form XObjects.
+  """
+  defdelegate n_up(source, layout \\ 2, options \\ []), to: PaperForge.PDF.Editor
+
+  @doc "Imposes multiple source pages onto each target sheet, raising `ArgumentError` on error."
+  @spec n_up!(Document.t() | binary(), pos_integer() | {pos_integer(), pos_integer()}, keyword()) ::
+          Document.t()
+  def n_up!(source, layout \\ 2, options \\ []) do
+    source
+    |> n_up(layout, options)
+    |> unwrap_ok!(:n_up)
+  end
 
   @doc """
   Adds metadata to the document.
@@ -577,8 +1011,13 @@ defmodule PaperForge do
   @spec fingerprint(Document.t()) :: binary()
   def fingerprint(%Document{} = document), do: PaperForge.Protection.fingerprint(document)
 
-  @doc "Returns a structured inventory suitable for diagnostics and editor tooling."
-  @spec inspect_document(Document.t()) :: map()
+  @doc """
+  Returns a structured inventory suitable for diagnostics and editor tooling.
+
+  Accepts either a `%PaperForge.Document{}` or a raw PDF binary. See
+  `fetch_inspection/2` for a non-raising `{:ok, inventory} | {:error, reason}` variant.
+  """
+  @spec inspect_document(Document.t() | binary()) :: map()
   def inspect_document(%Document{} = document) do
     inventory = PaperForge.Interoperability.resources(document)
 
@@ -597,11 +1036,40 @@ defmodule PaperForge do
     }
   end
 
+  def inspect_document(pdf) when is_binary(pdf) do
+    pdf
+    |> fetch_inspection()
+    |> unwrap_ok!(:inspect_document)
+  end
+
+  @doc """
+  Safely returns `{:ok, inventory}` for a `%PaperForge.Document{}` or raw PDF binary,
+  or `{:error, reason}` if the PDF binary cannot be parsed.
+  """
+  @spec fetch_inspection(Document.t() | binary(), keyword()) :: {:ok, map()} | {:error, term()}
+  def fetch_inspection(source, options \\ [])
+
+  def fetch_inspection(source, options) when is_list(options) do
+    with {:ok, document} <- resolve_pdf_source(source, options) do
+      safe_pdf_call(fn -> inspect_document(document) end)
+    end
+  end
+
+  def fetch_inspection(_source, _options), do: {:error, :invalid_options}
+
   @doc "Renders a PDF and returns timing, memory, resource, and output diagnostics."
   @spec render(Document.t(), keyword()) ::
           {:ok, binary(), PaperForge.RenderStats.t()} | {:error, PaperForge.Error.t()}
   def render(%Document{} = document, options \\ []) when is_list(options) do
     with_timeout(:render, options, fn -> PaperForge.Diagnostics.render(document, options) end)
+  end
+
+  @doc "Renders a PDF and returns `{binary, stats}`, raising `ArgumentError` on error."
+  @spec render!(Document.t(), keyword()) :: {binary(), PaperForge.RenderStats.t()}
+  def render!(%Document{} = document, options \\ []) when is_list(options) do
+    document
+    |> render(options)
+    |> unwrap_ok!(:render)
   end
 
   @doc "Applies structural PDF/A and PDF/UA conformance profiles."
@@ -649,6 +1117,61 @@ defmodule PaperForge do
       end,
       fn -> Writer.cleanup_temporary_file(temporary_path) end
     )
+  end
+
+  @doc """
+  Renders a Mexican SAT CFDI 4.0 XML invoice into a printable PDF document.
+
+  Delegates to `PaperForge.Compliance.CFDI.render/2`.
+  """
+  defdelegate cfdi_invoice(xml_or_map, options \\ []),
+    to: PaperForge.Compliance.CFDI,
+    as: :render
+
+  @doc """
+  Renders a Mexican SAT CFDI 4.0 XML invoice into a printable PDF document,
+  raising on error.
+  """
+  defdelegate cfdi_invoice!(xml_or_map, options \\ []),
+    to: PaperForge.Compliance.CFDI,
+    as: :render!
+
+  @doc """
+  Parses modern HTML + CSS (including `<style>`, CSS variables, `@page`,
+  Flexbox, Grid, tables, and rich inline spans) into a `{:ok, flow, page_options}`
+  tuple ready for `PaperForge.layout/3`.
+  """
+  defdelegate from_html(html, options \\ []),
+    to: PaperForge.Import.HTML,
+    as: :parse_document
+
+  @doc """
+  Parses modern HTML + CSS into `{flow, page_options}`, raising `ArgumentError` on error.
+  """
+  @spec from_html!(binary(), keyword()) :: {Flow.t(), keyword()}
+  def from_html!(html, options \\ []) do
+    html
+    |> from_html(options)
+    |> unwrap_ok!(:from_html)
+  end
+
+  @doc """
+  Parses modern HTML + CSS, automatically registers valid local `@font-face`
+  TrueType/OpenType fonts, and lays out the document into `{:ok, %PaperForge.Document{}}`.
+  """
+  defdelegate render_html(html, options \\ []),
+    to: PaperForge.Import.HTML,
+    as: :to_document
+
+  @doc """
+  Parses modern HTML + CSS and lays out the document into `%PaperForge.Document{}`,
+  raising `ArgumentError` on error.
+  """
+  @spec render_html!(binary(), keyword()) :: Document.t()
+  def render_html!(html, options \\ []) do
+    html
+    |> render_html(options)
+    |> unwrap_ok!(:render_html)
   end
 
   @doc """
@@ -748,4 +1271,33 @@ defmodule PaperForge do
           "PDF output path must be a non-empty string, received: " <>
             inspect(path)
   end
+
+  defp resolve_pdf_source(%Document{} = document, _options), do: {:ok, document}
+
+  defp resolve_pdf_source(pdf, options) when is_binary(pdf) do
+    parse_opts = Keyword.take(options, [:password])
+    Parser.parse(pdf, parse_opts)
+  end
+
+  defp resolve_pdf_source(_other, _options), do: {:error, :invalid_source}
+
+  defp safe_pdf_call(fun) do
+    {:ok, fun.()}
+  rescue
+    error in [ArgumentError] -> {:error, Exception.message(error)}
+  catch
+    {:pdf_error, reason} -> {:error, reason}
+  end
+
+  defp unwrap_ok!(:ok, _operation), do: :ok
+  defp unwrap_ok!({:ok, value}, _operation), do: value
+  defp unwrap_ok!({:ok, value1, value2}, _operation), do: {value1, value2}
+
+  defp unwrap_ok!({:error, reason}, operation) do
+    raise ArgumentError, "PaperForge.#{operation}! failed: #{format_error_reason(reason)}"
+  end
+
+  defp format_error_reason(%{__exception__: true} = exception), do: Exception.message(exception)
+  defp format_error_reason(reason) when is_binary(reason), do: reason
+  defp format_error_reason(reason), do: inspect(reason)
 end

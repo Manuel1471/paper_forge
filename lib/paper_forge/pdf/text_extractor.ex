@@ -6,6 +6,8 @@ defmodule PaperForge.PDF.TextExtractor do
 
   @white [0, 9, 10, 12, 13, 32]
   @delimiters @white ++ [?(, ?), ?<, ?>, ?[, ?], ?/, ?%]
+  @before_bt_delimiters @white ++ [?), ?>, ?]]
+  @parallel_page_threshold 16
 
   # WinAnsi 128..159 -> Unicode codepoints (ISO 32000-1 Annex D / Windows-1252).
   @winansi_special %{
@@ -42,25 +44,31 @@ defmodule PaperForge.PDF.TextExtractor do
 
   defdelegate extract_text(document, options \\ []), to: __MODULE__, as: :extract
 
+  @doc """
+  Extracts text (and optional positioned spans) from a parsed PDF `document`.
+
+  ## Options
+
+    * `:pages` — `:all` (default), a `Range`, or a list of 1-based page numbers
+    * `:format` — `:pages` (default, returns list of page maps) or `:text` (joined binary)
+    * `:layout` — `false` (default) or `true` to include positioned `:spans`
+    * `:concurrency` — maximum parallel page-chunk workers; defaults to `1` (sequential,
+      safe inside Oban or Phoenix LiveView workers without saturating BEAM schedulers).
+      Pass `concurrency: :auto` to scale across `System.schedulers_online()` or a positive
+      integer `N > 1` for explicit parallel extraction on documents with 16+ pages.
+  """
   def extract(document, options \\ []) do
     pages = Graph.pages!(document)
     selected = select_pages(pages, Keyword.get(options, :pages, :all))
     layout? = Keyword.get(options, :layout, false)
+    concurrency = validate_concurrency!(options)
 
     unless is_boolean(layout?) do
       raise ArgumentError, "invalid layout option: #{inspect(layout?)}"
     end
 
-    extracted =
-      Enum.map(selected, fn {page, number} ->
-        {text, spans} = extract_page(document, page)
-
-        if layout? do
-          %{page: number, text: text, spans: sort_spans(spans)}
-        else
-          %{page: number, text: text}
-        end
-      end)
+    patterns = compile_stream_patterns()
+    extracted = extract_selected_pages(document, selected, layout?, concurrency, patterns)
 
     case Keyword.get(options, :format, :pages) do
       :pages -> extracted
@@ -69,27 +77,164 @@ defmodule PaperForge.PDF.TextExtractor do
     end
   end
 
+  @doc """
+  Extracts reconstructed tables from a parsed PDF `document`.
+
+  ## Options
+
+    * `:pages` — `:all` (default), a `Range`, or a list of 1-based page numbers
+    * `:row_tolerance` — vertical clustering tolerance in points (default `3.0`)
+    * `:min_rows` — minimum rows to qualify as a table (default `2`)
+    * `:min_columns` — minimum columns per row (default `2`)
+    * `:column_gap` — minimum horizontal gap between columns in points (default `8.0`)
+    * `:concurrency` — defaults to `1` (sequential); pass `concurrency: :auto` or a positive
+      integer `N > 1` to opt into parallel page-chunk extraction on documents with 16+ pages.
+  """
   def extract_tables(document, options \\ []) when is_list(options) do
     row_tolerance = validate_non_neg_number!(options, :row_tolerance, 3.0)
     min_rows = validate_pos_integer!(options, :min_rows, 2)
     min_columns = validate_pos_integer!(options, :min_columns, 2)
     column_gap = validate_non_neg_number!(options, :column_gap, 8.0)
+    concurrency = validate_concurrency!(options)
 
     pages = Graph.pages!(document)
     selected = select_pages(pages, Keyword.get(options, :pages, :all))
+    patterns = compile_stream_patterns()
 
-    Enum.flat_map(selected, fn {page, number} ->
-      {_text, spans} = extract_page(document, page)
+    table_opts = %{
+      row_tolerance: row_tolerance,
+      min_rows: min_rows,
+      min_columns: min_columns,
+      column_gap: column_gap
+    }
 
-      spans
-      |> Enum.reject(&(String.trim(&1.text) == ""))
-      |> sort_spans()
-      |> cluster_rows(row_tolerance)
-      |> Enum.map(&split_row_columns(&1, column_gap))
-      |> detect_table_regions(min_rows, min_columns)
-      |> Enum.map(fn region ->
-        %{page: number, rows: align_table_region(region, column_gap)}
+    extract_selected_tables(document, selected, table_opts, concurrency, patterns)
+  end
+
+  defp validate_concurrency!(options) do
+    case Keyword.get(options, :concurrency, 1) do
+      :auto -> System.schedulers_online()
+      n when is_integer(n) and n > 0 -> n
+      other -> raise ArgumentError, "invalid concurrency option: #{inspect(other)}"
+    end
+  end
+
+  defp compile_stream_patterns do
+    %{
+      bt: :binary.compile_pattern("BT"),
+      skip_no_layout: :binary.compile_pattern(["Tf", "TL", "Do", "(", "<", "%"]),
+      skip_no_layout_no_xobj: :binary.compile_pattern(["Tf", "TL", "(", "<", "%"]),
+      skip_layout: :binary.compile_pattern(["cm", "Tf", "TL", "Do", "(", "<", "%"]),
+      skip_layout_no_xobj: :binary.compile_pattern(["cm", "Tf", "TL", "(", "<", "%"])
+    }
+  end
+
+  defp extract_selected_pages(document, selected, layout?, concurrency, patterns) do
+    page_count = length(selected)
+
+    if page_count >= @parallel_page_threshold and concurrency > 1 do
+      initial_cache = warm_font_cache(document, selected)
+      chunk_size = max(div(page_count + concurrency - 1, concurrency), 1)
+
+      selected
+      |> Enum.chunk_every(chunk_size)
+      |> run_parallel_chunks(concurrency, fn chunk ->
+        extract_page_chunk(document, chunk, initial_cache, layout?, patterns)
       end)
+    else
+      extract_page_chunk(document, selected, %{}, layout?, patterns)
+    end
+  end
+
+  defp extract_page_chunk(document, chunk, initial_cache, layout?, patterns) do
+    {rev_extracted, _font_cache} =
+      Enum.reduce(chunk, {[], initial_cache}, fn {page, number}, {acc, font_cache} ->
+        {text, spans, next_cache} = extract_page(document, page, font_cache, layout?, patterns)
+
+        entry =
+          if layout? do
+            %{page: number, text: text, spans: sort_spans(spans)}
+          else
+            %{page: number, text: text}
+          end
+
+        {[entry | acc], next_cache}
+      end)
+
+    Enum.reverse(rev_extracted)
+  end
+
+  defp extract_selected_tables(document, selected, table_opts, concurrency, patterns) do
+    page_count = length(selected)
+
+    if page_count >= @parallel_page_threshold and concurrency > 1 do
+      initial_cache = warm_font_cache(document, selected)
+      chunk_size = max(div(page_count + concurrency - 1, concurrency), 1)
+
+      selected
+      |> Enum.chunk_every(chunk_size)
+      |> run_parallel_chunks(concurrency, fn chunk ->
+        extract_table_chunk(document, chunk, initial_cache, table_opts, patterns)
+      end)
+    else
+      extract_table_chunk(document, selected, %{}, table_opts, patterns)
+    end
+  end
+
+  defp extract_table_chunk(document, chunk, initial_cache, table_opts, patterns) do
+    {rev_tables, _font_cache} =
+      Enum.reduce(chunk, {[], initial_cache}, fn {page, number}, {acc, font_cache} ->
+        {_text, spans, next_cache} = extract_page(document, page, font_cache, true, patterns)
+        page_tables = build_page_tables(spans, number, table_opts)
+        {Enum.reverse(page_tables, acc), next_cache}
+      end)
+
+    Enum.reverse(rev_tables)
+  end
+
+  defp build_page_tables(spans, number, %{
+         row_tolerance: row_tolerance,
+         min_rows: min_rows,
+         min_columns: min_columns,
+         column_gap: column_gap
+       }) do
+    spans
+    |> Enum.reject(&(String.trim(&1.text) == ""))
+    |> sort_spans()
+    |> cluster_rows(row_tolerance)
+    |> Enum.map(&split_row_columns(&1, column_gap))
+    |> detect_table_regions(min_rows, min_columns)
+    |> Enum.map(fn region ->
+      %{page: number, rows: align_table_region(region, column_gap)}
+    end)
+  end
+
+  defp warm_font_cache(_document, []), do: %{}
+
+  defp warm_font_cache(document, [{first_page, _} | _]) do
+    resources = Graph.resolve!(document, first_page.dictionary["Resources"])
+    {_fonts, font_cache} = page_fonts(document, resources, %{})
+    font_cache
+  end
+
+  defp run_parallel_chunks(chunks, concurrency, fun) do
+    chunks
+    |> Task.async_stream(
+      fn chunk ->
+        try do
+          {:ok, fun.(chunk)}
+        catch
+          kind, reason -> {:error, kind, reason, __STACKTRACE__}
+        end
+      end,
+      max_concurrency: concurrency,
+      ordered: true,
+      timeout: :infinity
+    )
+    |> Enum.flat_map(fn
+      {:ok, {:ok, items}} -> items
+      {:ok, {:error, kind, reason, stacktrace}} -> :erlang.raise(kind, reason, stacktrace)
+      {:exit, reason} -> exit(reason)
     end)
   end
 
@@ -114,7 +259,9 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp sort_spans(spans) do
-    Enum.sort_by(spans, fn span -> {-span.y, span.x} end)
+    Enum.sort(spans, fn a, b ->
+      a.y > b.y or (a.y == b.y and a.x <= b.x)
+    end)
   end
 
   defp cluster_rows([], _tolerance), do: []
@@ -265,12 +412,13 @@ defmodule PaperForge.PDF.TextExtractor do
     raise ArgumentError, "invalid page selection: #{inspect(selection)}"
   end
 
-  defp extract_page(document, page) do
+  defp extract_page(document, page, font_cache, collect_spans?, patterns) do
     content = page_content(document, page.dictionary["Contents"])
-    fonts = page_fonts(document, page.dictionary["Resources"])
-    xobjects = page_xobjects(document, page.dictionary["Resources"])
-    tokens = tokenize(content, [])
-    evaluate_tokens(tokens, fonts, document, xobjects)
+    resources = Graph.resolve!(document, page.dictionary["Resources"])
+    {fonts, font_cache} = page_fonts(document, resources, font_cache)
+    xobjects = page_xobjects_from_resources(document, resources)
+    {text, spans} = evaluate_content(content, fonts, document, xobjects, collect_spans?, patterns)
+    {text, spans, font_cache}
   end
 
   defp page_content(_document, nil), do: ""
@@ -305,25 +453,50 @@ defmodule PaperForge.PDF.TextExtractor do
     end
   end
 
-  defp page_fonts(document, resources_ref) do
-    resources = Graph.resolve!(document, resources_ref)
+  defp page_fonts(document, resources, font_cache) do
     fonts = if is_map(resources), do: Graph.resolve!(document, resources["Font"]), else: nil
-    build_font_map(document, fonts)
+    build_font_map(document, fonts, font_cache)
   end
 
   defp page_xobjects(document, resources_ref) do
     resources = Graph.resolve!(document, resources_ref)
+    page_xobjects_from_resources(document, resources)
+  end
+
+  defp page_xobjects_from_resources(document, resources) do
     xobjects = if is_map(resources), do: Graph.resolve!(document, resources["XObject"]), else: nil
     if is_map(xobjects), do: xobjects, else: %{}
   end
 
-  defp build_font_map(document, fonts) when is_map(fonts) do
-    Map.new(fonts, fn {name, ref} ->
-      {name, build_font_entry(document, Graph.resolve!(document, ref))}
+  defp build_font_map(document, fonts, font_cache) when is_map(fonts) do
+    Enum.reduce(fonts, {%{}, font_cache}, fn {name, ref}, {acc, cache} ->
+      {entry, next_cache} = resolve_font_entry(document, ref, cache)
+      {Map.put(acc, name, entry), next_cache}
     end)
   end
 
-  defp build_font_map(_document, _), do: %{}
+  defp build_font_map(_document, _, font_cache), do: {%{}, font_cache}
+
+  defp resolve_font_entry(
+         document,
+         %PaperForge.Reference{object_id: id, generation: gen} = ref,
+         cache
+       ) do
+    key = {id, gen}
+
+    case Map.fetch(cache, key) do
+      {:ok, entry} ->
+        {entry, cache}
+
+      :error ->
+        entry = build_font_entry(document, Graph.resolve!(document, ref))
+        {entry, Map.put(cache, key, entry)}
+    end
+  end
+
+  defp resolve_font_entry(document, ref, cache) do
+    {build_font_entry(document, Graph.resolve!(document, ref)), cache}
+  end
 
   defp build_font_entry(document, font_dict) when is_map(font_dict) do
     cmap =
@@ -332,11 +505,15 @@ defmodule PaperForge.PDF.TextExtractor do
         _ -> %{map: %{}, lengths: [1]}
       end
 
-    encoding = Graph.resolve!(document, font_dict["Encoding"])
-    %{cmap: cmap.map, lengths: cmap.lengths, encoding: encoding_kind(encoding)}
+    if map_size(cmap.map) == 0 do
+      :win_ansi_fast
+    else
+      encoding = Graph.resolve!(document, font_dict["Encoding"])
+      %{cmap: cmap.map, lengths: cmap.lengths, encoding: encoding_kind(encoding)}
+    end
   end
 
-  defp build_font_entry(_document, _), do: %{cmap: %{}, lengths: [1], encoding: :win_ansi}
+  defp build_font_entry(_document, _), do: :win_ansi_fast
 
   defp encoding_kind({:name, "Identity-H"}), do: :identity
   defp encoding_kind({:name, "Identity-V"}), do: :identity
@@ -378,7 +555,7 @@ defmodule PaperForge.PDF.TextExtractor do
     do: tokenize_cmap(rest, [:dict_close | acc])
 
   defp tokenize_cmap(<<"<", rest::binary>>, acc) do
-    {hex, tail} = take_hex(rest, [])
+    {hex, tail} = take_hex(rest)
     tokenize_cmap(tail, [{:hex, hex} | acc])
   end
 
@@ -389,17 +566,17 @@ defmodule PaperForge.PDF.TextExtractor do
     do: tokenize_cmap(rest, [:array_close | acc])
 
   defp tokenize_cmap(<<"(", rest::binary>>, acc) do
-    {_text, tail} = take_literal(rest, 1, [])
+    {_text, tail} = take_literal(rest)
     tokenize_cmap(tail, acc)
   end
 
   defp tokenize_cmap(<<"/", rest::binary>>, acc) do
-    {_name, tail} = take_word(rest, [])
+    {_name, tail} = take_word(rest)
     tokenize_cmap(tail, acc)
   end
 
   defp tokenize_cmap(source, acc) do
-    {word, tail} = take_word(source, [])
+    {word, tail} = take_word(source)
     token = if word == "", do: [], else: [{:word, word}]
     tokenize_cmap(tail, token ++ acc)
   end
@@ -522,40 +699,112 @@ defmodule PaperForge.PDF.TextExtractor do
 
   defp decode_utf16be_bytes(_bytes), do: ""
 
-  # --- Content Stream Tokenizer ---
+  # --- Streaming Content Stream Evaluator ---
 
-  defp tokenize(<<>>, acc), do: Enum.reverse(acc)
-  defp tokenize(<<c, rest::binary>>, acc) when c in @white, do: tokenize(rest, acc)
-  defp tokenize(<<"%", rest::binary>>, acc), do: tokenize(skip_line(rest), acc)
-  defp tokenize(<<"<<", rest::binary>>, acc), do: tokenize(rest, [:dict_open | acc])
-  defp tokenize(<<">>", rest::binary>>, acc), do: tokenize(rest, [:dict_close | acc])
+  defp skip_to_bt(<<>>, state), do: state
 
-  defp tokenize(<<"(", rest::binary>>, acc) do
-    {text, tail} = take_literal(rest, 1, [])
-    tokenize(tail, [{:string, text} | acc])
+  defp skip_to_bt(bin, %{collect_spans?: false} = state) do
+    skip_pat =
+      if map_size(state.xobjects) == 0,
+        do: state.patterns.skip_no_layout_no_xobj,
+        else: state.patterns.skip_no_layout
+
+    do_skip_to_bt(bin, skip_pat, state)
   end
 
-  defp tokenize(<<"<", rest::binary>>, acc) do
-    {hex, tail} = take_hex(rest, [])
-    tokenize(tail, [{:hex_string, decode_hex_bytes(hex)} | acc])
+  defp skip_to_bt(bin, %{ctm: ctm, ctm_stack: []} = state) when ctm == @identity do
+    skip_pat =
+      if map_size(state.xobjects) == 0,
+        do: state.patterns.skip_layout_no_xobj,
+        else: state.patterns.skip_layout
+
+    do_skip_to_bt(bin, skip_pat, state)
   end
 
-  defp tokenize(<<"[", rest::binary>>, acc) do
+  defp skip_to_bt(bin, state), do: eval_stream(bin, [], state)
+
+  defp do_skip_to_bt(bin, skip_pat, state) do
+    case :binary.match(bin, state.patterns.bt) do
+      :nomatch ->
+        if map_size(state.xobjects) == 0 do
+          state
+        else
+          eval_stream(bin, [], state)
+        end
+
+      {pos, 2} ->
+        if standalone_bt?(bin, pos) and :binary.match(bin, skip_pat, scope: {0, pos}) == :nomatch do
+          rest = binary_part(bin, pos + 2, byte_size(bin) - pos - 2)
+          eval_stream(rest, [], enter_text(state))
+        else
+          eval_stream(bin, [], state)
+        end
+    end
+  end
+
+  defp standalone_bt?(bin, pos) do
+    before_ok? = pos == 0 or :binary.at(bin, pos - 1) in @before_bt_delimiters
+    after_pos = pos + 2
+    after_ok? = after_pos == byte_size(bin) or :binary.at(bin, after_pos) in @delimiters
+    before_ok? and after_ok?
+  end
+
+  defp eval_stream(<<>>, _operands, state), do: state
+
+  defp eval_stream(<<c, rest::binary>>, operands, state) when c in @white,
+    do: eval_stream(rest, operands, state)
+
+  defp eval_stream(<<"%", rest::binary>>, operands, state),
+    do: eval_stream(skip_line(rest), operands, state)
+
+  defp eval_stream(<<"<<", rest::binary>>, operands, state),
+    do: eval_stream(rest, [:dict_open | operands], state)
+
+  defp eval_stream(<<">>", rest::binary>>, operands, state),
+    do: eval_stream(rest, [:dict_close | operands], state)
+
+  defp eval_stream(<<"(", rest::binary>>, operands, state) do
+    {token, tail} = take_literal(rest)
+    eval_stream(tail, [token | operands], state)
+  end
+
+  defp eval_stream(<<"<", rest::binary>>, operands, state) do
+    {hex, tail} = take_hex(rest)
+    eval_stream(tail, [{:hex_string, decode_hex_bytes(hex)} | operands], state)
+  end
+
+  defp eval_stream(<<"[", rest::binary>>, operands, state) do
     {elements, tail} = take_array(rest, [])
-    tokenize(tail, [{:array, elements} | acc])
+    eval_stream(tail, [{:array, elements} | operands], state)
   end
 
-  defp tokenize(<<"]", rest::binary>>, acc), do: tokenize(rest, acc)
+  defp eval_stream(<<"]", rest::binary>>, operands, state),
+    do: eval_stream(rest, operands, state)
 
-  defp tokenize(<<"/", rest::binary>>, acc) do
-    {name, tail} = take_word(rest, [])
-    tokenize(tail, [{:name, unescape_name(name)} | acc])
+  defp eval_stream(<<"/", rest::binary>>, operands, state) do
+    {name, tail} = take_word(rest)
+    eval_stream(tail, [{:name, unescape_name(name)} | operands], state)
   end
 
-  defp tokenize(source, acc) do
-    {word, tail} = take_word(source, [])
-    token = if word == "", do: [], else: [classify_word(word)]
-    tokenize(tail, token ++ acc)
+  defp eval_stream(source, operands, state) do
+    {word, tail} = take_word(source)
+    eval_word(word, tail, operands, state)
+  end
+
+  defp eval_word("", tail, operands, state), do: eval_stream(tail, operands, state)
+
+  defp eval_word(<<c, _rest::binary>> = word, tail, operands, state)
+       when c in ?0..?9 or c in [?+, ?-, ?.] do
+    eval_stream(tail, [word | operands], state)
+  end
+
+  defp eval_word("ET", tail, _operands, state) do
+    skip_to_bt(tail, exit_text(state))
+  end
+
+  defp eval_word(op, tail, operands, state) do
+    next_state = apply_op(op, operands, state)
+    eval_stream(tail, [], next_state)
   end
 
   defp take_array(<<>>, acc), do: {Enum.reverse(acc), <<>>}
@@ -566,12 +815,12 @@ defmodule PaperForge.PDF.TextExtractor do
   defp take_array(<<">>", rest::binary>>, acc), do: take_array(rest, [:dict_close | acc])
 
   defp take_array(<<"(", rest::binary>>, acc) do
-    {text, tail} = take_literal(rest, 1, [])
-    take_array(tail, [{:string, text} | acc])
+    {token, tail} = take_literal(rest)
+    take_array(tail, [token | acc])
   end
 
   defp take_array(<<"<", rest::binary>>, acc) do
-    {hex, tail} = take_hex(rest, [])
+    {hex, tail} = take_hex(rest)
     take_array(tail, [{:hex_string, decode_hex_bytes(hex)} | acc])
   end
 
@@ -581,14 +830,18 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp take_array(<<"/", rest::binary>>, acc) do
-    {name, tail} = take_word(rest, [])
+    {name, tail} = take_word(rest)
     take_array(tail, [{:name, unescape_name(name)} | acc])
   end
 
   defp take_array(source, acc) do
-    {word, tail} = take_word(source, [])
-    token = if word == "", do: [], else: [classify_word(word)]
-    take_array(tail, token ++ acc)
+    {word, tail} = take_word(source)
+
+    if word == "" do
+      take_array(tail, acc)
+    else
+      take_array(tail, [word | acc])
+    end
   end
 
   defp skip_line(<<>>), do: <<>>
@@ -597,53 +850,119 @@ defmodule PaperForge.PDF.TextExtractor do
   defp skip_line(<<"\r", rest::binary>>), do: rest
   defp skip_line(<<_, rest::binary>>), do: skip_line(rest)
 
-  defp take_word(<<c, rest::binary>>, acc) when c not in @delimiters,
-    do: take_word(rest, [c | acc])
+  defp take_word(source) do
+    len = scan_word_len(source, 0)
+    <<word::binary-size(^len), rest::binary>> = source
+    {word, rest}
+  end
 
-  defp take_word(rest, acc), do: {acc |> Enum.reverse() |> :erlang.list_to_binary(), rest}
+  defp scan_word_len(<<c, rest::binary>>, len) when c not in @delimiters,
+    do: scan_word_len(rest, len + 1)
 
-  defp take_hex(<<>>, acc), do: {acc |> Enum.reverse() |> :erlang.list_to_binary(), <<>>}
+  defp scan_word_len(_rest, len), do: len
 
-  defp take_hex(<<">", rest::binary>>, acc),
+  defp take_hex(source) do
+    case scan_plain_hex(source, 0) do
+      {:plain, len} ->
+        <<hex::binary-size(^len), ">", rest::binary>> = source
+        {hex, rest}
+
+      :slow ->
+        take_hex_slow(source, [])
+    end
+  end
+
+  defp scan_plain_hex(<<">", _rest::binary>>, len), do: {:plain, len}
+  defp scan_plain_hex(<<c, _rest::binary>>, _len) when c in @white, do: :slow
+  defp scan_plain_hex(<<>>, _len), do: :slow
+  defp scan_plain_hex(<<_c, rest::binary>>, len), do: scan_plain_hex(rest, len + 1)
+
+  defp take_hex_slow(<<>>, acc), do: {acc |> Enum.reverse() |> :erlang.list_to_binary(), <<>>}
+
+  defp take_hex_slow(<<">", rest::binary>>, acc),
     do: {acc |> Enum.reverse() |> :erlang.list_to_binary(), rest}
 
-  defp take_hex(<<c, rest::binary>>, acc) when c in @white, do: take_hex(rest, acc)
-  defp take_hex(<<c, rest::binary>>, acc), do: take_hex(rest, [c | acc])
+  defp take_hex_slow(<<c, rest::binary>>, acc) when c in @white, do: take_hex_slow(rest, acc)
+  defp take_hex_slow(<<c, rest::binary>>, acc), do: take_hex_slow(rest, [c | acc])
 
-  defp take_literal(<<>>, _, acc), do: {IO.iodata_to_binary(Enum.reverse(acc)), <<>>}
-  defp take_literal(<<"\\\r\n", rest::binary>>, depth, acc), do: take_literal(rest, depth, acc)
+  defp take_literal(source) do
+    case scan_plain_literal(source, 0, true) do
+      {:ascii, len} ->
+        <<text::binary-size(^len), ")", rest::binary>> = source
+        {{:ascii_string, text}, rest}
 
-  defp take_literal(<<"\\", c, rest::binary>>, depth, acc) when c in [10, 13],
-    do: take_literal(rest, depth, acc)
+      {:plain, len} ->
+        <<text::binary-size(^len), ")", rest::binary>> = source
+        {{:string, text}, rest}
 
-  defp take_literal(<<"\\", c, rest::binary>>, depth, acc) when c in ?0..?7 do
+      {:slow, 0} ->
+        {text, rest} = take_literal_escaped(source, 1, [])
+        {{:string, text}, rest}
+
+      {:slow, len} ->
+        <<prefix::binary-size(^len), tail::binary>> = source
+        {text, rest} = take_literal_escaped(tail, 1, [prefix])
+        {{:string, text}, rest}
+    end
+  end
+
+  defp scan_plain_literal(<<")", _rest::binary>>, len, true), do: {:ascii, len}
+  defp scan_plain_literal(<<")", _rest::binary>>, len, false), do: {:plain, len}
+
+  defp scan_plain_literal(<<c, _rest::binary>>, len, _ascii?) when c in [?\\, ?(, ?\r],
+    do: {:slow, len}
+
+  defp scan_plain_literal(<<c, rest::binary>>, len, ascii?) when c < 128,
+    do: scan_plain_literal(rest, len + 1, ascii?)
+
+  defp scan_plain_literal(<<_c, rest::binary>>, len, _ascii?),
+    do: scan_plain_literal(rest, len + 1, false)
+
+  defp scan_plain_literal(<<>>, len, _ascii?), do: {:slow, len}
+
+  defp take_literal_escaped(<<>>, _, acc), do: {IO.iodata_to_binary(Enum.reverse(acc)), <<>>}
+
+  defp take_literal_escaped(<<"\\\r\n", rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth, acc)
+
+  defp take_literal_escaped(<<"\\", c, rest::binary>>, depth, acc) when c in [10, 13],
+    do: take_literal_escaped(rest, depth, acc)
+
+  defp take_literal_escaped(<<"\\", c, rest::binary>>, depth, acc) when c in ?0..?7 do
     {digits, tail} = take_octal(rest, [c], 2)
     byte = band(String.to_integer(digits, 8), 255)
-    take_literal(tail, depth, [<<byte>> | acc])
+    take_literal_escaped(tail, depth, [<<byte>> | acc])
   end
 
-  defp take_literal(<<"\\", c, rest::binary>>, depth, acc) do
-    escaped = Map.get(%{?n => 10, ?r => 13, ?t => 9, ?b => 8, ?f => 12}, c, c)
-    take_literal(rest, depth, [<<escaped>> | acc])
+  defp take_literal_escaped(<<"\\", c, rest::binary>>, depth, acc) do
+    escaped = escape_literal_char(c)
+    take_literal_escaped(rest, depth, [<<escaped>> | acc])
   end
 
-  defp take_literal(<<"(", rest::binary>>, depth, acc),
-    do: take_literal(rest, depth + 1, ["(" | acc])
+  defp take_literal_escaped(<<"(", rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth + 1, ["(" | acc])
 
-  defp take_literal(<<")", rest::binary>>, 1, acc),
+  defp take_literal_escaped(<<")", rest::binary>>, 1, acc),
     do: {IO.iodata_to_binary(Enum.reverse(acc)), rest}
 
-  defp take_literal(<<")", rest::binary>>, depth, acc),
-    do: take_literal(rest, depth - 1, [")" | acc])
+  defp take_literal_escaped(<<")", rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth - 1, [")" | acc])
 
-  defp take_literal(<<"\r\n", rest::binary>>, depth, acc),
-    do: take_literal(rest, depth, ["\n" | acc])
+  defp take_literal_escaped(<<"\r\n", rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth, ["\n" | acc])
 
-  defp take_literal(<<"\r", rest::binary>>, depth, acc),
-    do: take_literal(rest, depth, ["\n" | acc])
+  defp take_literal_escaped(<<"\r", rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth, ["\n" | acc])
 
-  defp take_literal(<<c, rest::binary>>, depth, acc),
-    do: take_literal(rest, depth, [<<c>> | acc])
+  defp take_literal_escaped(<<c, rest::binary>>, depth, acc),
+    do: take_literal_escaped(rest, depth, [<<c>> | acc])
+
+  defp escape_literal_char(?n), do: 10
+  defp escape_literal_char(?r), do: 13
+  defp escape_literal_char(?t), do: 9
+  defp escape_literal_char(?b), do: 8
+  defp escape_literal_char(?f), do: 12
+  defp escape_literal_char(c), do: c
 
   defp take_octal(<<c, rest::binary>>, acc, n) when c in ?0..?7 and n > 0,
     do: take_octal(rest, acc ++ [c], n - 1)
@@ -651,40 +970,105 @@ defmodule PaperForge.PDF.TextExtractor do
   defp take_octal(rest, acc, _), do: {:erlang.list_to_binary(acc), rest}
 
   defp unescape_name(name) do
-    Regex.replace(~r/#([0-9a-fA-F]{2})/, name, fn _, hex -> <<String.to_integer(hex, 16)>> end)
-  end
-
-  defp classify_word(word) do
-    case Integer.parse(word) do
-      {n, ""} -> {:number, n}
-      _ -> parse_float_or_op(word)
+    if has_hash?(name) do
+      unescape_name_bytes(name, <<>>)
+    else
+      name
     end
   end
 
-  defp parse_float_or_op(word) do
+  defp has_hash?(<<>>), do: false
+  defp has_hash?(<<"#", _rest::binary>>), do: true
+  defp has_hash?(<<_c, rest::binary>>), do: has_hash?(rest)
+
+  defp unescape_name_bytes(<<>>, acc), do: acc
+
+  defp unescape_name_bytes(<<"#", h1, h2, rest::binary>>, acc)
+       when (h1 in ?0..?9 or h1 in ?a..?f or h1 in ?A..?F) and
+              (h2 in ?0..?9 or h2 in ?a..?f or h2 in ?A..?F) do
+    byte = bsl(hex_nibble(h1), 4) + hex_nibble(h2)
+    unescape_name_bytes(rest, <<acc::binary, byte>>)
+  end
+
+  defp unescape_name_bytes(<<c, rest::binary>>, acc),
+    do: unescape_name_bytes(rest, <<acc::binary, c>>)
+
+  defp hex_nibble(c) when c in ?0..?9, do: c - ?0
+  defp hex_nibble(c) when c in ?a..?f, do: c - ?a + 10
+  defp hex_nibble(c) when c in ?A..?F, do: c - ?A + 10
+
+  defp parse_number(word) do
+    case scan_num_kind(word) do
+      :int -> :erlang.binary_to_integer(word)
+      :float -> :erlang.binary_to_float(word)
+      :fallback -> parse_number_fallback(word)
+    end
+  end
+
+  defp scan_num_kind(<<sign, c, rest::binary>>) when sign in [?+, ?-] and c in ?0..?9,
+    do: scan_int_part(rest)
+
+  defp scan_num_kind(<<c, rest::binary>>) when c in ?0..?9, do: scan_int_part(rest)
+  defp scan_num_kind(_), do: :fallback
+
+  defp scan_int_part(<<>>), do: :int
+  defp scan_int_part(<<c, rest::binary>>) when c in ?0..?9, do: scan_int_part(rest)
+  defp scan_int_part(<<".", c, rest::binary>>) when c in ?0..?9, do: scan_frac_part(rest)
+  defp scan_int_part(_), do: :fallback
+
+  defp scan_frac_part(<<>>), do: :float
+  defp scan_frac_part(<<c, rest::binary>>) when c in ?0..?9, do: scan_frac_part(rest)
+  defp scan_frac_part(_), do: :fallback
+
+  defp parse_number_fallback(word) do
+    case Integer.parse(word) do
+      {n, ""} -> n
+      _ -> parse_float_fallback(word)
+    end
+  end
+
+  defp parse_float_fallback(word) do
     normalized =
       word
-      |> String.replace(~r/^([+-]?)\./, "\\g{1}0.")
-      |> String.replace(~r/\.$/, ".0")
+      |> normalize_leading_dot()
+      |> normalize_trailing_dot()
 
     case Float.parse(normalized) do
-      {f, ""} -> {:number, f}
-      _ -> {:op, word}
+      {f, ""} -> f
+      _ -> 0
+    end
+  end
+
+  defp normalize_leading_dot(<<".", rest::binary>>), do: "0." <> rest
+  defp normalize_leading_dot(<<"+.", rest::binary>>), do: "+0." <> rest
+  defp normalize_leading_dot(<<"-.", rest::binary>>), do: "-0." <> rest
+  defp normalize_leading_dot(word), do: word
+
+  defp normalize_trailing_dot(word) do
+    size = byte_size(word)
+
+    if size > 0 and :binary.at(word, size - 1) == ?. do
+      word <> "0"
+    else
+      word
     end
   end
 
   # --- Content Stream Evaluator ---
 
-  defp evaluate_tokens(tokens, fonts, document, xobjects) do
+  defp evaluate_content(content, fonts, document, xobjects, collect_spans?, patterns) do
     initial = %{
       document: document,
       fonts: fonts,
       xobjects: xobjects,
+      collect_spans?: collect_spans?,
+      patterns: patterns,
       depth: 0,
-      operands: [],
       in_text?: false,
       current_font: nil,
+      font_entry: :win_ansi_fast,
       font_size: 0,
+      raw_font_size: nil,
       leading: 0.0,
       ctm: @identity,
       ctm_stack: [],
@@ -696,25 +1080,39 @@ defmodule PaperForge.PDF.TextExtractor do
       spans: []
     }
 
-    final = Enum.reduce(tokens, initial, &step/2) |> flush_block()
-
-    text =
-      final.blocks
-      |> Enum.reverse()
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n")
-
+    final = skip_to_bt(content, initial) |> flush_block()
+    text = join_blocks_rev(final.blocks, [])
     {text, Enum.reverse(final.spans)}
   end
 
-  defp step({:op, op}, state) do
-    state = apply_op(op, state)
-    %{state | operands: []}
+  defp join_blocks_rev([], acc), do: IO.iodata_to_binary(acc)
+  defp join_blocks_rev(["" | rest], acc), do: join_blocks_rev(rest, acc)
+  defp join_blocks_rev([block | rest], []), do: join_blocks_rev(rest, [block])
+  defp join_blocks_rev([block | rest], acc), do: join_blocks_rev(rest, [block, "\n" | acc])
+
+  defp enter_text(%{collect_spans?: false} = state) do
+    state = flush_block(state)
+    %{state | in_text?: true, tm_y: nil}
   end
 
-  defp step(operand, state), do: %{state | operands: [operand | state.operands]}
+  defp enter_text(state) do
+    state = flush_block(state)
+    %{state | in_text?: true, tm: @identity, tlm: @identity, tm_y: nil}
+  end
 
-  defp apply_op("q", state) do
+  defp exit_text(%{collect_spans?: false} = state) do
+    state = flush_block(state)
+    %{state | in_text?: false, tm_y: nil}
+  end
+
+  defp exit_text(state) do
+    state = flush_block(state)
+    %{state | in_text?: false, tm: @identity, tlm: @identity, tm_y: nil}
+  end
+
+  defp apply_op("q", _operands, %{collect_spans?: false} = state), do: state
+
+  defp apply_op("q", _operands, state) do
     if length(state.ctm_stack) < 100 do
       %{state | ctm_stack: [state.ctm | state.ctm_stack]}
     else
@@ -722,38 +1120,72 @@ defmodule PaperForge.PDF.TextExtractor do
     end
   end
 
-  defp apply_op("Q", %{ctm_stack: [prev | rest]} = state) do
+  defp apply_op("Q", _operands, %{collect_spans?: false} = state), do: state
+
+  defp apply_op("Q", _operands, %{ctm_stack: [prev | rest]} = state) do
     %{state | ctm: prev, ctm_stack: rest}
   end
 
-  defp apply_op("Q", state), do: %{state | ctm: @identity}
+  defp apply_op("Q", _operands, state), do: %{state | ctm: @identity}
 
-  defp apply_op("cm", %{operands: [f, e, d, c, b, a | _]} = state) do
+  defp apply_op("cm", _operands, %{collect_spans?: false} = state), do: state
+
+  defp apply_op("cm", [f, e, d, c, b, a | _], state) do
     matrix = to_matrix(a, b, c, d, e, f)
     %{state | ctm: multiply_matrix(matrix, state.ctm)}
   end
 
-  defp apply_op("BT", state) do
+  defp apply_op("BT", _operands, state), do: enter_text(state)
+
+  defp apply_op(
+         "Tf",
+         [_size, {:name, font_name} | _],
+         %{
+           collect_spans?: false,
+           current_font: font_name
+         } = state
+       ) do
     state
-    |> flush_block()
-    |> Map.merge(%{in_text?: true, tm: @identity, tlm: @identity, tm_y: nil})
   end
 
-  defp apply_op("ET", state) do
+  defp apply_op("Tf", [_size, {:name, font_name} | _], %{collect_spans?: false} = state) do
+    %{
+      state
+      | current_font: font_name,
+        font_entry: Map.get(state.fonts, font_name, :win_ansi_fast)
+    }
+  end
+
+  defp apply_op(
+         "Tf",
+         [size, {:name, font_name} | _],
+         %{
+           current_font: font_name,
+           raw_font_size: size
+         } = state
+       ) do
     state
-    |> flush_block()
-    |> Map.merge(%{in_text?: false, tm: @identity, tlm: @identity, tm_y: nil})
   end
 
-  defp apply_op("Tf", %{operands: [size, {:name, font_name} | _]} = state) do
-    %{state | current_font: font_name, font_size: number_value(size)}
+  defp apply_op("Tf", [size, {:name, font_name} | _], state) do
+    %{
+      state
+      | current_font: font_name,
+        font_entry: Map.get(state.fonts, font_name, :win_ansi_fast),
+        font_size: number_value(size),
+        raw_font_size: size
+    }
   end
 
-  defp apply_op("TL", %{operands: [leading | _]} = state) do
+  defp apply_op("TL", [leading | _], state) do
     %{state | leading: number_value(leading) * 1.0}
   end
 
-  defp apply_op("Td", %{in_text?: true, operands: [ty, tx | _]} = state) do
+  defp apply_op("Td", [ty, _tx | _], %{in_text?: true, collect_spans?: false} = state) do
+    if number_value(ty) != 0, do: add_newline(state), else: state
+  end
+
+  defp apply_op("Td", [ty, tx | _], %{in_text?: true} = state) do
     dx = number_value(tx) * 1.0
     dy = number_value(ty) * 1.0
     state = if dy != 0.0, do: add_newline(state), else: state
@@ -761,7 +1193,13 @@ defmodule PaperForge.PDF.TextExtractor do
     %{state | tm: new_tlm, tlm: new_tlm}
   end
 
-  defp apply_op("TD", %{in_text?: true, operands: [ty, tx | _]} = state) do
+  defp apply_op("TD", [ty, _tx | _], %{in_text?: true, collect_spans?: false} = state) do
+    dy = number_value(ty) * 1.0
+    state = if dy != 0.0, do: add_newline(state), else: state
+    %{state | leading: -dy}
+  end
+
+  defp apply_op("TD", [ty, tx | _], %{in_text?: true} = state) do
     dx = number_value(tx) * 1.0
     dy = number_value(ty) * 1.0
     state = if dy != 0.0, do: add_newline(state), else: state
@@ -769,47 +1207,103 @@ defmodule PaperForge.PDF.TextExtractor do
     %{state | leading: -dy, tm: new_tlm, tlm: new_tlm}
   end
 
-  defp apply_op("T*", %{in_text?: true} = state) do
-    new_tlm = translate_matrix(state.tlm, 0.0, -state.leading)
-    state |> add_newline() |> Map.merge(%{tm: new_tlm, tlm: new_tlm})
+  defp apply_op("T*", _operands, %{in_text?: true, collect_spans?: false} = state) do
+    add_newline(state)
   end
 
-  defp apply_op("Tm", %{in_text?: true, operands: [f, e, d, c, b, a | _]} = state) do
-    matrix = to_matrix(a, b, c, d, e, f)
+  defp apply_op("T*", _operands, %{in_text?: true} = state) do
+    new_tlm = translate_matrix(state.tlm, 0.0, -state.leading)
+    state = add_newline(state)
+    %{state | tm: new_tlm, tlm: new_tlm}
+  end
+
+  defp apply_op(
+         "Tm",
+         [f, _e, _d, _c, _b, _a | _],
+         %{
+           in_text?: true,
+           collect_spans?: false,
+           tm_y: nil
+         } = state
+       ) do
+    %{state | tm_y: {:raw, f}}
+  end
+
+  defp apply_op(
+         "Tm",
+         [f, _e, _d, _c, _b, _a | _],
+         %{
+           in_text?: true,
+           collect_spans?: false
+         } = state
+       ) do
     y = number_value(f)
+    prev_y = resolve_tm_y(state.tm_y)
 
     state =
-      if state.tm_y != nil and is_number(y) and abs(y - state.tm_y) > 0.01,
+      if prev_y != nil and abs(y - prev_y) > 0.01,
+        do: add_newline(state),
+        else: state
+
+    %{state | tm_y: y}
+  end
+
+  defp apply_op("Tm", [f, e, "1", "0", "0", "1" | _], %{in_text?: true, tm_y: nil} = state) do
+    y = number_value(f)
+    matrix = {1.0, 0.0, 0.0, 1.0, number_value(e) * 1.0, y * 1.0}
+    %{state | tm: matrix, tlm: matrix, tm_y: y}
+  end
+
+  defp apply_op("Tm", [f, e, d, c, b, a | _], %{in_text?: true} = state) do
+    matrix = to_matrix(a, b, c, d, e, f)
+    y = number_value(f)
+    prev_y = resolve_tm_y(state.tm_y)
+
+    state =
+      if prev_y != nil and abs(y - prev_y) > 0.01,
         do: add_newline(state),
         else: state
 
     %{state | tm: matrix, tlm: matrix, tm_y: y}
   end
 
-  defp apply_op("Tj", %{in_text?: true, operands: [token | _]} = state) do
+  defp apply_op(
+         "Tj",
+         [{:ascii_string, text} | _],
+         %{
+           in_text?: true,
+           font_entry: :win_ansi_fast
+         } = state
+       ) do
+    append_chunk(state, text)
+  end
+
+  defp apply_op("Tj", [token | _], %{in_text?: true} = state) do
     append_decoded(state, token)
   end
 
-  defp apply_op("'", %{in_text?: true, operands: [token | _]} = state) do
-    new_tlm = translate_matrix(state.tlm, 0.0, -state.leading)
-
-    state
-    |> add_newline()
-    |> Map.merge(%{tm: new_tlm, tlm: new_tlm})
-    |> append_decoded(token)
+  defp apply_op("'", [token | _], %{in_text?: true, collect_spans?: false} = state) do
+    state |> add_newline() |> append_decoded(token)
   end
 
-  defp apply_op("\"", %{in_text?: true, operands: [token, _ac, _aw | _]} = state) do
+  defp apply_op("'", [token | _], %{in_text?: true} = state) do
     new_tlm = translate_matrix(state.tlm, 0.0, -state.leading)
-
-    state
-    |> add_newline()
-    |> Map.merge(%{tm: new_tlm, tlm: new_tlm})
-    |> append_decoded(token)
+    state = add_newline(state)
+    append_decoded(%{state | tm: new_tlm, tlm: new_tlm}, token)
   end
 
-  defp apply_op("TJ", %{in_text?: true, operands: [{:array, elements} | _]} = state) do
-    font = Map.get(state.fonts, state.current_font)
+  defp apply_op("\"", [token, _ac, _aw | _], %{in_text?: true, collect_spans?: false} = state) do
+    state |> add_newline() |> append_decoded(token)
+  end
+
+  defp apply_op("\"", [token, _ac, _aw | _], %{in_text?: true} = state) do
+    new_tlm = translate_matrix(state.tlm, 0.0, -state.leading)
+    state = add_newline(state)
+    append_decoded(%{state | tm: new_tlm, tlm: new_tlm}, token)
+  end
+
+  defp apply_op("TJ", [{:array, elements} | _], %{in_text?: true} = state) do
+    font = state.font_entry
 
     chunk =
       elements
@@ -819,14 +1313,17 @@ defmodule PaperForge.PDF.TextExtractor do
     append_chunk(state, chunk)
   end
 
-  defp apply_op("Do", %{operands: [{:name, name} | _], depth: depth} = state) when depth < 10 do
+  defp apply_op("Do", [{:name, name} | _], %{depth: depth} = state) when depth < 10 do
     case Map.get(state.xobjects, name) do
       nil -> state
       ref -> evaluate_form_xobject(state, ref)
     end
   end
 
-  defp apply_op(_op, state), do: state
+  defp apply_op(_op, _operands, state), do: state
+
+  defp resolve_tm_y({:raw, f}), do: number_value(f)
+  defp resolve_tm_y(y), do: y
 
   defp evaluate_form_xobject(state, ref) do
     case Graph.resolve!(state.document, ref) do
@@ -837,17 +1334,17 @@ defmodule PaperForge.PDF.TextExtractor do
         form_fonts = merge_form_fonts(state.document, form_resources, state.fonts)
         form_xobjects = page_xobjects(state.document, form_resources)
         form_ctm = apply_form_matrix(state.document, dict["Matrix"], state.ctm)
-        form_tokens = tokenize(form_content, [])
 
         form_state = %{
           state
           | fonts: form_fonts,
             xobjects: form_xobjects,
             depth: state.depth + 1,
-            operands: [],
             in_text?: false,
             current_font: nil,
+            font_entry: :win_ansi_fast,
             font_size: 0,
+            raw_font_size: nil,
             leading: 0.0,
             ctm: form_ctm,
             ctm_stack: [],
@@ -857,7 +1354,7 @@ defmodule PaperForge.PDF.TextExtractor do
             current_block: []
         }
 
-        finished = Enum.reduce(form_tokens, form_state, &step/2) |> flush_block()
+        finished = skip_to_bt(form_content, form_state) |> flush_block()
         %{state | blocks: finished.blocks, spans: finished.spans}
 
       _ ->
@@ -868,7 +1365,9 @@ defmodule PaperForge.PDF.TextExtractor do
   defp merge_form_fonts(_document, nil, parent_fonts), do: parent_fonts
 
   defp merge_form_fonts(document, resources_ref, parent_fonts) do
-    Map.merge(parent_fonts, page_fonts(document, resources_ref))
+    resources = Graph.resolve!(document, resources_ref)
+    {form_fonts, _cache} = page_fonts(document, resources, %{})
+    Map.merge(parent_fonts, form_fonts)
   end
 
   defp apply_form_matrix(document, raw_matrix, ctm) do
@@ -907,26 +1406,35 @@ defmodule PaperForge.PDF.TextExtractor do
     {a, b, c, d, dx * a + dy * c + e, dx * b + dy * d + f}
   end
 
+  defp current_position(%{tm: {_a, _b, _c, _d, te, tf}, ctm: ctm}) when ctm == @identity do
+    {Float.round(te + 0.0, 4), Float.round(tf + 0.0, 4)}
+  end
+
   defp current_position(%{tm: {_a, _b, _c, _d, te, tf}, ctm: {ca, cb, cc, cd, ce, cf}}) do
     x = Float.round(te * ca + tf * cc + ce, 4)
     y = Float.round(te * cb + tf * cd + cf, 4)
     {x, y}
   end
 
-  defp decode_tj_element({:number, adjustment}, _font) when adjustment <= -180, do: " "
+  defp decode_tj_element({:ascii_string, text}, :win_ansi_fast), do: text
+  defp decode_tj_element({:ascii_string, bytes}, font), do: decode_text(bytes, font)
+  defp decode_tj_element({:string, bytes}, font), do: decode_text(bytes, font)
+  defp decode_tj_element({:hex_string, bytes}, font), do: decode_text(bytes, font)
 
-  defp decode_tj_element(token, font) do
-    case string_bytes(token) do
-      {:ok, bytes} -> decode_text(bytes, font)
-      :error -> ""
-    end
+  defp decode_tj_element(<<"-", _rest::binary>> = word, _font) do
+    if parse_number(word) <= -180, do: " ", else: ""
+  end
+
+  defp decode_tj_element(_token, _font), do: ""
+
+  defp append_decoded(state, {:ascii_string, text}) when state.font_entry == :win_ansi_fast do
+    append_chunk(state, text)
   end
 
   defp append_decoded(state, token) do
     case string_bytes(token) do
       {:ok, bytes} ->
-        font = Map.get(state.fonts, state.current_font)
-        append_chunk(state, decode_text(bytes, font))
+        append_chunk(state, decode_text(bytes, state.font_entry))
 
       :error ->
         state
@@ -934,6 +1442,10 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp append_chunk(state, ""), do: state
+
+  defp append_chunk(%{collect_spans?: false} = state, chunk) do
+    %{state | current_block: [chunk | state.current_block]}
+  end
 
   defp append_chunk(state, chunk) do
     {x, y} = current_position(state)
@@ -950,6 +1462,10 @@ defmodule PaperForge.PDF.TextExtractor do
 
   defp flush_block(%{current_block: []} = state), do: state
 
+  defp flush_block(%{current_block: [single]} = state) do
+    %{state | blocks: [single | state.blocks], current_block: []}
+  end
+
   defp flush_block(state) do
     block = state.current_block |> Enum.reverse() |> IO.iodata_to_binary()
     %{state | blocks: [block | state.blocks], current_block: []}
@@ -963,17 +1479,20 @@ defmodule PaperForge.PDF.TextExtractor do
       else: %{state | current_block: ["\n" | state.current_block]}
   end
 
+  defp string_bytes({:ascii_string, bytes}), do: {:ok, bytes}
   defp string_bytes({:string, bytes}), do: {:ok, bytes}
   defp string_bytes({:hex_string, bytes}), do: {:ok, bytes}
   defp string_bytes(_), do: :error
 
-  defp number_value({:number, value}), do: value
+  defp number_value(bin) when is_binary(bin), do: parse_number(bin)
+  defp number_value(n) when is_number(n), do: n
   defp number_value(_), do: 0
 
   # --- Glyph & Font Decoding ---
 
-  defp decode_text(bytes, %{cmap: cmap, lengths: lengths, encoding: encoding})
-       when map_size(cmap) > 0 do
+  defp decode_text(bytes, :win_ansi_fast), do: decode_winansi(bytes)
+
+  defp decode_text(bytes, %{cmap: cmap, lengths: lengths, encoding: encoding}) do
     decode_with_cmap(bytes, cmap, lengths, encoding, [])
   end
 
@@ -1022,8 +1541,18 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp decode_winansi(bytes) do
-    for <<byte <- bytes>>, into: "", do: decode_winansi_byte(byte)
+    if ascii_only?(bytes) do
+      bytes
+    else
+      for <<byte <- bytes>>, into: "", do: decode_winansi_byte(byte)
+    end
   end
+
+  defp ascii_only?(<<>>), do: true
+  defp ascii_only?(<<byte, rest::binary>>) when byte < 128, do: ascii_only?(rest)
+  defp ascii_only?(_), do: false
+
+  defp decode_winansi_byte(byte) when byte < 128, do: <<byte>>
 
   defp decode_winansi_byte(byte) do
     <<Map.get(@winansi_special, byte, byte)::utf8>>

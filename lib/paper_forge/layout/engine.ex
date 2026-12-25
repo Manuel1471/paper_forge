@@ -1,6 +1,7 @@
 defmodule PaperForge.Layout.Engine do
   @moduledoc false
 
+  alias PaperForge.Compliance
   alias PaperForge.Document
   alias PaperForge.Flow
   alias PaperForge.FontRegistry
@@ -16,15 +17,15 @@ defmodule PaperForge.Layout.Engine do
   alias PaperForge.TableError
   alias PaperForge.TextMetrics
   alias PaperForge.TextWrapper
+  alias PaperForge.Theme
 
   @default_page_options [size: :a4, origin: :top_left, margins: 72]
 
   @spec render(Document.t(), Flow.t(), keyword()) :: {Document.t(), map()}
   def render(%Document{} = document, %Flow{} = flow, options \\ []) do
-    page_options =
-      options
-      |> Keyword.get(:page_options, @default_page_options)
-      |> Keyword.put_new(:origin, :top_left)
+    page_options = resolve_initial_page_options(document, options)
+    sidebar = options |> Keyword.get(:sidebar) |> normalize_sidebar()
+    sidebar_placements = measure_sidebar_content(sidebar, document)
 
     source_blocks =
       flow.blocks
@@ -36,44 +37,59 @@ defmodule PaperForge.Layout.Engine do
     validate_navigation!(source_blocks)
 
     {blocks, pages} =
-      paginate_resolved(source_blocks, page_options, document, options)
+      paginate_resolved(source_blocks, page_options, document, options, sidebar)
 
     total_pages =
       length(pages)
 
     section_contexts = section_page_contexts(pages)
 
-    {document, rendered_pages} =
+    {_running_heading, document, rendered_pages, _remaining_sections} =
       pages
       |> Enum.with_index(1)
-      |> Enum.reduce({document, []}, fn {page_spec, page_number}, {current_document, rendered} ->
+      |> Enum.reduce({nil, document, [], section_contexts}, fn {page_spec, page_number},
+                                                               {running_heading, current_document,
+                                                                rendered,
+                                                                [section_ctx | rest_sections]} ->
         placements = page_spec.placements
         page_options = page_spec.options
         render_options = page_spec.render_options
+        next_running_heading = latest_heading(placements) || running_heading
+        base_page = Geometry.page!(page_options)
 
         context =
           page_context(
-            page_options,
+            base_page,
             page_number,
             total_pages,
             placements,
-            Enum.at(section_contexts, page_number - 1)
+            section_ctx,
+            next_running_heading
           )
 
         page =
-          page_options
-          |> Geometry.page!()
+          base_page
+          |> render_sidebar(sidebar, sidebar_placements, context, current_document)
           |> render_template(:header, render_options, context)
           |> render_placements(placements, context, current_document)
           |> render_template(:footer, render_options, context)
 
         {
+          next_running_heading,
           PaperForge.add_page(current_document, page),
-          [page | rendered]
+          [page | rendered],
+          rest_sections
         }
       end)
 
     placements = Enum.flat_map(pages, & &1.placements)
+
+    document =
+      if Keyword.get(options, :auto_tag, false) do
+        Compliance.tag_from_layout(document, placements, options)
+      else
+        document
+      end
 
     report =
       %{
@@ -114,8 +130,7 @@ defmodule PaperForge.Layout.Engine do
       :footnote,
       :endnotes,
       :table_of_contents,
-      :reference,
-      :custom
+      :reference
     ]
 
     opts = block.options
@@ -130,11 +145,7 @@ defmodule PaperForge.Layout.Engine do
             "visual children use local flow coordinates; page navigation and absolute x/y are unsupported"
     end
 
-    case Keyword.get(opts, :width, width) do
-      :content -> :ok
-      value when is_number(value) and value > 0 and value <= width -> :ok
-      _ -> raise ArgumentError, "child width exceeds its visual cell"
-    end
+    validate_local_width!(Keyword.get(opts, :width, width), width)
 
     %{
       block
@@ -142,6 +153,24 @@ defmodule PaperForge.Layout.Engine do
         children: Enum.map(block.children, &local_block!(&1, width))
     }
   end
+
+  defp validate_local_width!(:content, _width), do: :ok
+  defp validate_local_width!(:intrinsic, _width), do: :ok
+
+  defp validate_local_width!({:percent, pct}, _width)
+       when is_number(pct) and pct > 0 and pct <= 100,
+       do: :ok
+
+  defp validate_local_width!({:calc, pct, offset}, _width)
+       when is_number(pct) and is_number(offset),
+       do: :ok
+
+  defp validate_local_width!(value, width)
+       when is_number(value) and value > 0 and value <= width,
+       do: :ok
+
+  defp validate_local_width!(_value, _width),
+    do: raise(ArgumentError, "child width exceeds its visual cell")
 
   @doc false
   def render_fragment(page, placements, x, y, width, document) do
@@ -280,17 +309,14 @@ defmodule PaperForge.Layout.Engine do
               []
 
             title ->
-              [
-                Block.new(:heading, title,
-                  id: "#{block.id}-heading",
-                  level: 1,
-                  destination: section_id,
-                  bookmark: true,
-                  page_break_before: Keyword.get(block_options, :page_break_before, false),
-                  section: section_id,
-                  layout_options: section_options
-                )
-              ]
+              section_heading_blocks(
+                block.id,
+                title,
+                section_id,
+                block_options,
+                section_options,
+                document
+              )
           end
 
         expanded_children =
@@ -342,6 +368,21 @@ defmodule PaperForge.Layout.Engine do
     end)
   end
 
+  defp section_heading_blocks(id, title, section_id, block_options, section_options, document) do
+    heading_block =
+      Block.new(:heading, title,
+        id: "#{id}-heading",
+        level: 1,
+        destination: section_id,
+        bookmark: true,
+        page_break_before: Keyword.get(block_options, :page_break_before, false),
+        section: section_id,
+        layout_options: section_options
+      )
+
+    if document.theme, do: [apply_style(heading_block, document)], else: [heading_block]
+  end
+
   defp apply_style(%Block{} = block, document) do
     named_style = Keyword.get(block.options, :style)
     type_style = Map.get(document.styles, block.type, [])
@@ -351,21 +392,67 @@ defmodule PaperForge.Layout.Engine do
         do: Map.get(document.styles, named_style, []),
         else: []
 
-    %{
-      block
-      | options:
-          Keyword.merge(
-            type_style,
-            Keyword.merge(selected_style, Keyword.delete(block.options, :style))
-          )
-    }
+    merged =
+      Keyword.merge(
+        type_style,
+        Keyword.merge(selected_style, Keyword.delete(block.options, :style))
+      )
+
+    options =
+      case document.theme do
+        nil ->
+          merged
+
+        %Theme{} = theme ->
+          theme_opts = theme_block_options(block, theme)
+
+          theme_opts =
+            if Keyword.has_key?(merged, :size) and not Keyword.has_key?(merged, :line_height) do
+              Keyword.delete(theme_opts, :line_height)
+            else
+              theme_opts
+            end
+
+          Keyword.merge(theme_opts, merged)
+      end
+
+    %{block | options: options}
   end
 
-  defp paginate_resolved(source_blocks, page_options, document, options) do
+  defp theme_block_options(%Block{type: :heading} = block, theme) do
+    level = Keyword.get(block.options, :level, 1)
+    Theme.heading_options(theme, level)
+  end
+
+  defp theme_block_options(%Block{type: :paragraph}, theme), do: Theme.paragraph_options(theme)
+  defp theme_block_options(%Block{type: :table}, theme), do: Theme.table_options(theme)
+  defp theme_block_options(%Block{type: :chart}, theme), do: Theme.chart_options(theme)
+  defp theme_block_options(_block, _theme), do: []
+
+  defp resolve_initial_page_options(%Document{theme: nil}, options) do
+    @default_page_options
+    |> Keyword.merge(page_options_from(options))
+    |> Keyword.put_new(:origin, :top_left)
+  end
+
+  defp resolve_initial_page_options(%Document{theme: %Theme{} = theme}, options) do
+    @default_page_options
+    |> Keyword.merge(Theme.page_options(theme))
+    |> Keyword.merge(page_options_from(options))
+    |> Keyword.put_new(:origin, :top_left)
+  end
+
+  defp paginate_resolved(source_blocks, page_options, document, options, sidebar) do
     if navigation_sensitive?(source_blocks) do
-      paginate_until_navigation_stabilizes(source_blocks, page_options, document, options)
+      paginate_until_navigation_stabilizes(
+        source_blocks,
+        page_options,
+        document,
+        options,
+        sidebar
+      )
     else
-      {source_blocks, paginate(source_blocks, page_options, document, options)}
+      {source_blocks, paginate(source_blocks, page_options, document, options, sidebar)}
     end
   end
 
@@ -377,11 +464,12 @@ defmodule PaperForge.Layout.Engine do
          source_blocks,
          page_options,
          document,
-         options
+         options,
+         sidebar
        ) do
     Enum.reduce_while(1..4, {%{}, nil, nil}, fn _pass, {page_map, _blocks, _pages} ->
       blocks = materialize_navigation(source_blocks, page_map)
-      pages = paginate(blocks, page_options, document, options)
+      pages = paginate(blocks, page_options, document, options, sidebar)
       next_page_map = destination_page_map(pages)
 
       if next_page_map == page_map do
@@ -396,7 +484,7 @@ defmodule PaperForge.Layout.Engine do
 
       {page_map, _blocks, _pages} ->
         blocks = materialize_navigation(source_blocks, page_map)
-        {blocks, paginate(blocks, page_options, document, options)}
+        {blocks, paginate(blocks, page_options, document, options, sidebar)}
     end
   end
 
@@ -623,16 +711,19 @@ defmodule PaperForge.Layout.Engine do
     end
   end
 
-  defp paginate(blocks, page_options, document, options) do
-    page = Geometry.page!(page_options)
+  defp paginate(blocks, page_options, document, options, sidebar \\ nil) do
+    effective_page_options = apply_sidebar_to_page_options(page_options, 1, sidebar)
+    page = Geometry.page!(effective_page_options)
 
     initial = %{
-      pages: [%{options: page_options, render_options: options, placements: []}],
+      pages: [%{options: effective_page_options, render_options: options, placements: []}],
       page_number: 1,
       cursor_y: Page.content_top(page),
       bottom_y: Page.content_bottom(page),
       page: page,
-      page_options: page_options,
+      page_options: effective_page_options,
+      base_page_options: page_options,
+      sidebar: sidebar,
       render_options: options,
       document: document,
       options: options
@@ -653,49 +744,11 @@ defmodule PaperForge.Layout.Engine do
   end
 
   defp place_block(%Block{type: :visual} = block, state) do
-    state = maybe_page_break_before(block, state)
-    plan = Visual.measure(block, Page.content_width(state.page), state.document)
-    before = Keyword.get(block.options, :space_before, 0)
-    height = before + plan.height + Keyword.get(block.options, :space_after, 12)
-    ensure_fits_empty_page!(block, height, state)
-    state = fit_on_page(block, height, state)
-
-    offset =
-      case Keyword.get(block.options, :align, :left) do
-        :left -> 0
-        :center -> (Page.content_width(state.page) - plan.width) / 2
-        :right -> Page.content_width(state.page) - plan.width
-      end
-
-    if Keyword.has_key?(block.options, :y),
-      do: raise(ArgumentError, "use overlay offsets instead of absolute visual y")
-
-    left = Keyword.get(block.options, :x, Page.content_left(state.page) + offset)
-
-    if left < Page.content_left(state.page) or
-         left + plan.width >
-           Page.content_left(state.page) + Page.content_width(state.page) + 0.001,
-       do: raise(ArgumentError, "visual x exceeds page bounds")
-
-    block = %{
-      block
-      | options:
-          block.options
-          |> Keyword.put(:width, plan.width)
-          |> Keyword.put_new(:x, Page.content_left(state.page) + offset)
-    }
-
-    state =
-      add_fragment(%{state | cursor_y: state.cursor_y + before}, %{
-        id: block.id,
-        type: :visual,
-        block: block,
-        y: state.cursor_y + before,
-        height: height - before,
-        plan: plan
-      })
-
-    maybe_page_break_after(block, state)
+    if block.content in [:box, :column] and Keyword.get(block.options, :breakable, false) do
+      place_breakable_visual(block, state)
+    else
+      place_unbreakable_visual(block, state)
+    end
   end
 
   defp place_block(%Block{type: :container, children: children, options: options} = block, state) do
@@ -761,19 +814,9 @@ defmodule PaperForge.Layout.Engine do
 
   defp place_block(%Block{type: :heading} = block, state) do
     state = maybe_page_break_before(block, state)
-
-    state =
-      if Keyword.get(block.options, :keep_with_next, true) and
-           current_page_has_content?(state) do
-        required_height =
-          block_height(block, state) + Keyword.get(block.options, :min_remaining, 48)
-
-        if required_height > available_height(state), do: next_page(state), else: state
-      else
-        state
-      end
-
-    state = place_text_lines(block, paragraph_lines(block, state), state)
+    lines = paragraph_lines(block, state)
+    {state, lines} = maybe_keep_heading_with_next(block, lines, state)
+    state = place_text_lines(block, lines, state)
     maybe_page_break_after(block, state)
   end
 
@@ -796,6 +839,7 @@ defmodule PaperForge.Layout.Engine do
           if(marker == "", do: to_string(item), else: "#{marker} #{item}"),
           Keyword.merge(block.options,
             id: "#{block.id}-item-#{index}",
+            list_id: block.id,
             first_line_indent: Keyword.get(block.options, :marker_width, 24)
           )
         )
@@ -808,6 +852,7 @@ defmodule PaperForge.Layout.Engine do
   defp place_block(%Block{type: :table} = block, state) do
     state = maybe_page_break_before(block, state)
     repeat_header = Keyword.get(block.options, :repeat_header, true)
+    space_after = Keyword.get(block.options, :space_after, 14)
     measure_ctx = table_measure_context(block, state)
     {header, _header_spans} = measure_table_row(block.content.columns, measure_ctx, true, %{})
 
@@ -816,7 +861,7 @@ defmodule PaperForge.Layout.Engine do
         measure_table_row(row, measure_ctx, false, spans)
       end)
 
-    place_table_rows(rows, header, repeat_header, block, state, 1, true)
+    place_table_rows(rows, header, {repeat_header, space_after}, block, state, 1, true)
     |> then(&maybe_page_break_after(block, &1))
   end
 
@@ -947,6 +992,174 @@ defmodule PaperForge.Layout.Engine do
     maybe_page_break_after(block, state)
   end
 
+  defp place_unbreakable_visual(block, state) do
+    state = maybe_page_break_before(block, state)
+    plan = Visual.measure(block, Page.content_width(state.page), state.document)
+
+    before =
+      Keyword.get(block.options, :space_before, 0) + Keyword.get(block.options, :margin_top, 0)
+
+    after_space =
+      Keyword.get(block.options, :space_after, 12) + Keyword.get(block.options, :margin_bottom, 0)
+
+    state
+    |> then(&place_measured_visual(block, plan, before, after_space, &1))
+    |> then(&maybe_page_break_after(block, &1))
+  end
+
+  defp place_measured_visual(block, plan, before, after_space, state) do
+    height = before + plan.height + after_space
+    ensure_fits_empty_page!(block, height, state)
+    state = fit_on_page(block, height, state)
+
+    offset =
+      case Keyword.get(block.options, :align, :left) do
+        :left -> 0
+        :center -> (Page.content_width(state.page) - plan.width) / 2
+        :right -> Page.content_width(state.page) - plan.width
+      end
+
+    if Keyword.has_key?(block.options, :y),
+      do: raise(ArgumentError, "use overlay offsets instead of absolute visual y")
+
+    left = Keyword.get(block.options, :x, Page.content_left(state.page) + offset)
+
+    if left < Page.content_left(state.page) or
+         left + plan.width >
+           Page.content_left(state.page) + Page.content_width(state.page) + 0.001,
+       do: raise(ArgumentError, "visual x exceeds page bounds")
+
+    block = %{
+      block
+      | options:
+          block.options
+          |> Keyword.put(:width, plan.width)
+          |> Keyword.put_new(:x, Page.content_left(state.page) + offset)
+    }
+
+    add_fragment(%{state | cursor_y: state.cursor_y + before}, %{
+      id: block.id,
+      type: :visual,
+      block: block,
+      y: state.cursor_y + before,
+      height: height - before,
+      plan: plan
+    })
+  end
+
+  defp place_breakable_visual(block, state) do
+    state = maybe_page_break_before(block, state)
+    plan = Visual.measure(block, Page.content_width(state.page), state.document)
+
+    before =
+      Keyword.get(block.options, :space_before, 0) + Keyword.get(block.options, :margin_top, 0)
+
+    after_space =
+      Keyword.get(block.options, :space_after, 12) + Keyword.get(block.options, :margin_bottom, 0)
+
+    height = before + plan.height + after_space
+
+    if height <= available_height(state) or block.children == [] do
+      state
+      |> then(&place_measured_visual(block, plan, before, after_space, &1))
+      |> then(&maybe_page_break_after(block, &1))
+    else
+      {pad_top, pad_right, pad_bottom, pad_left} = plan.padding_sides
+      inner_width = plan.width - pad_left - pad_right
+
+      child_pairs =
+        Enum.map(block.children, fn child ->
+          {_placements, child_height} = measure_fragment([child], inner_width, state.document)
+          {child, child_height}
+        end)
+
+      spec = %{
+        block: block,
+        pad_y: pad_top + pad_bottom,
+        gap: Keyword.get(plan.options, :gap, 12),
+        before: before,
+        after_space: after_space
+      }
+
+      place_breakable_slices(child_pairs, spec, true, 1, state)
+    end
+  end
+
+  defp place_breakable_slices([], _spec, _first?, _part, state), do: state
+
+  defp place_breakable_slices(child_pairs, spec, first?, part, state) do
+    slice_before = if first?, do: spec.before, else: 0
+    avail = available_height(state) - slice_before
+
+    case take_breakable_slice(child_pairs, avail, spec.pad_y, spec.gap) do
+      {[], [{_first_child, first_height} | _]} ->
+        if current_page_has_content?(state) do
+          place_breakable_slices(child_pairs, spec, first?, part, next_page(state))
+        else
+          ensure_fits_empty_page!(spec.block, slice_before + spec.pad_y + first_height, state)
+        end
+
+      {taken, rest} ->
+        last? = rest == []
+        slice_after = if last?, do: spec.after_space, else: 0
+        slice_block = build_breakable_slice_block(spec.block, taken, part, first?, last?)
+        slice_plan = Visual.measure(slice_block, Page.content_width(state.page), state.document)
+        state = place_measured_visual(slice_block, slice_plan, slice_before, slice_after, state)
+
+        if last? do
+          maybe_page_break_after(spec.block, state)
+        else
+          place_breakable_slices(rest, spec, false, part + 1, next_page(state))
+        end
+    end
+  end
+
+  defp build_breakable_slice_block(block, children, part, first?, last?) do
+    options =
+      block.options
+      |> Keyword.drop([:height, :breakable, :page_break_before])
+      |> maybe_zero_before_spacing(first?)
+      |> maybe_zero_after_spacing(last?)
+
+    slice_id = if part == 1, do: block.id, else: "#{block.id}-part-#{part}"
+    %{block | id: slice_id, children: children, options: options}
+  end
+
+  defp maybe_zero_before_spacing(options, true), do: options
+
+  defp maybe_zero_before_spacing(options, false) do
+    options
+    |> Keyword.put(:space_before, 0)
+    |> Keyword.put(:margin_top, 0)
+  end
+
+  defp maybe_zero_after_spacing(options, true), do: options
+
+  defp maybe_zero_after_spacing(options, false) do
+    options
+    |> Keyword.put(:space_after, 0)
+    |> Keyword.put(:margin_bottom, 0)
+    |> Keyword.put(:page_break_after, false)
+  end
+
+  defp take_breakable_slice(child_pairs, avail, pad_y, gap) do
+    do_take_breakable_slice(child_pairs, avail - pad_y, gap, 0, [])
+  end
+
+  defp do_take_breakable_slice([], _budget, _gap, _used, acc) do
+    {Enum.reverse(acc), []}
+  end
+
+  defp do_take_breakable_slice([{child, h} | rest] = pairs, budget, gap, used, acc) do
+    step = if acc == [], do: h, else: gap + h
+
+    if used + step <= budget + 0.001 do
+      do_take_breakable_slice(rest, budget, gap, used + step, [child | acc])
+    else
+      {Enum.reverse(acc), pairs}
+    end
+  end
+
   defp place_footnote_lines(_block, [], state, _first?, _line_height), do: state
 
   defp place_footnote_lines(block, lines, state, first?, line_height) do
@@ -993,25 +1206,70 @@ defmodule PaperForge.Layout.Engine do
     %{state | pages: [page | remaining_pages], bottom_y: new_bottom}
   end
 
-  defp place_table_rows([], _header, _repeat_header, _block, state, _part, _first), do: state
+  defp place_table_rows([], _header, _table_opts, _block, state, _part, _first),
+    do: state
 
-  defp place_table_rows(rows, header, repeat_header, block, state, part, first?) do
+  defp place_table_rows(
+         rows,
+         header,
+         {repeat_header, _space_after} = table_opts,
+         block,
+         state,
+         part,
+         first?
+       ) do
     include_header? = repeat_header or first?
     header_height = if include_header?, do: header.height, else: 0
     available = available_height(state)
     full_height = Page.content_height(state.page) - header_height
-    first_group = Enum.take(rows, max(Map.get(hd(rows), :span_rows, 1), 1))
-    first_group_height = Enum.sum(Enum.map(first_group, & &1.height))
+    first_row = hd(rows)
+    first_group_height = first_row_group_height(first_row, rows)
 
     if current_page_has_content?(state) and first_group_height > available - header_height and
          first_group_height <= full_height do
-      place_table_rows(rows, header, repeat_header, block, next_page(state), part, first?)
+      place_table_rows(
+        rows,
+        header,
+        table_opts,
+        block,
+        next_page(state),
+        part,
+        first?
+      )
     else
-      do_place_table_rows(rows, header, repeat_header, block, state, part, first?, header_height)
+      do_place_table_rows(
+        rows,
+        header,
+        table_opts,
+        block,
+        state,
+        part,
+        first?,
+        header_height
+      )
     end
   end
 
-  defp do_place_table_rows(rows, header, repeat_header, block, state, part, first?, header_height) do
+  defp first_row_group_height(%{span_rows: span_rows, height: height}, _rows)
+       when span_rows <= 1,
+       do: height
+
+  defp first_row_group_height(first_row, rows) do
+    rows
+    |> Enum.take(max(Map.get(first_row, :span_rows, 1), 1))
+    |> Enum.reduce(0, fn row, acc -> acc + row.height end)
+  end
+
+  defp do_place_table_rows(
+         rows,
+         header,
+         {repeat_header, space_after} = table_opts,
+         block,
+         state,
+         part,
+         first?,
+         header_height
+       ) do
     include_header? = repeat_header or first?
 
     state =
@@ -1019,17 +1277,27 @@ defmodule PaperForge.Layout.Engine do
         do: next_page(state),
         else: state
 
-    {placed, remaining} = take_table_rows(rows, available_height(state) - header_height)
+    {placed, placed_height, remaining} =
+      take_table_rows(rows, available_height(state) - header_height)
 
-    {placed, remaining, state} =
-      if placed == [],
-        do: place_oversized_table_row(rows, header_height, block, state),
-        else: {placed, remaining, state}
+    {placed, placed_height, remaining, state} =
+      if placed == [] do
+        {oversized, rest_rows, next_state} =
+          place_oversized_table_row(rows, header_height, block, state)
 
-    fragment_rows = if include_header?, do: [header | placed], else: placed
-    content_height = Enum.sum(Enum.map(fragment_rows, & &1.height))
+        oversized_height = Enum.reduce(oversized, 0, fn row, acc -> acc + row.height end)
+        {oversized, oversized_height, rest_rows, next_state}
+      else
+        {placed, placed_height, remaining, state}
+      end
+
+    {fragment_rows, content_height} =
+      if include_header?,
+        do: {[header | placed], header_height + placed_height},
+        else: {placed, placed_height}
+
     final? = remaining == []
-    space_after = if final?, do: Keyword.get(block.options, :space_after, 14), else: 0
+    trailing_space = if final?, do: space_after, else: 0
 
     state =
       add_fragment(state, %{
@@ -1037,7 +1305,7 @@ defmodule PaperForge.Layout.Engine do
         type: :table,
         block: block,
         y: state.cursor_y,
-        height: content_height + space_after,
+        height: content_height + trailing_space,
         rows: fragment_rows
       })
 
@@ -1047,7 +1315,7 @@ defmodule PaperForge.Layout.Engine do
         place_table_rows(
           remaining,
           header,
-          repeat_header,
+          table_opts,
           block,
           next_page(state),
           part + 1,
@@ -1056,33 +1324,40 @@ defmodule PaperForge.Layout.Engine do
   end
 
   defp take_table_rows(rows, available) do
-    take_table_row_groups(rows, available, [])
+    take_table_row_groups(rows, available, 0, [])
   end
 
-  defp take_table_row_groups([], _available, taken), do: {Enum.reverse(taken), []}
+  defp take_table_row_groups([], _available, taken_height, taken),
+    do: {Enum.reverse(taken), taken_height, []}
 
-  defp take_table_row_groups([%{span_rows: span_rows} = row | rest] = rows, available, taken)
+  defp take_table_row_groups(
+         [%{span_rows: span_rows} = row | rest] = rows,
+         available,
+         taken_height,
+         taken
+       )
        when span_rows <= 1 do
     if row.height <= available do
-      take_table_row_groups(rest, available - row.height, [row | taken])
+      take_table_row_groups(rest, available - row.height, taken_height + row.height, [row | taken])
     else
-      {Enum.reverse(taken), rows}
+      {Enum.reverse(taken), taken_height, rows}
     end
   end
 
-  defp take_table_row_groups([row | _rest] = rows, available, taken) do
+  defp take_table_row_groups([row | _rest] = rows, available, taken_height, taken) do
     group_size = max(Map.get(row, :span_rows, 1), 1)
     group = Enum.take(rows, group_size)
-    group_height = Enum.sum(Enum.map(group, & &1.height))
+    group_height = Enum.reduce(group, 0, fn item, acc -> acc + item.height end)
 
     if length(group) == group_size and group_height <= available do
       take_table_row_groups(
         Enum.drop(rows, group_size),
         available - group_height,
+        taken_height + group_height,
         Enum.reverse(group, taken)
       )
     else
-      {Enum.reverse(taken), rows}
+      {Enum.reverse(taken), taken_height, rows}
     end
   end
 
@@ -1156,35 +1431,53 @@ defmodule PaperForge.Layout.Engine do
   defp table_measure_context(block, state) do
     widths = table_column_widths(block, state)
     widths_tuple = List.to_tuple(widths)
+    padding_x = table_padding_x(block)
+    padding_y = table_padding_y(block)
+    padding_x_twice = padding_x * 2
+    padding_y_twice = padding_y * 2
+    content_widths_tuple = widths |> Enum.map(&max(&1 - padding_x_twice, 1)) |> List.to_tuple()
     default_font = state.document.default_font
     font_registry = state.document.font_registry
     header_font_key = table_font(block, true, default_font)
     body_font_key = table_font(block, false, default_font)
     hyphenate? = Keyword.get(block.options, :hyphenate, false)
+    header_line_height = table_line_height(block, true)
+    body_line_height = table_line_height(block, false)
+
+    header_wrap =
+      table_base_text_options(
+        header_font_key,
+        table_size(block, true),
+        hyphenate?,
+        font_registry
+      )
+      |> TextWrapper.prepare()
+
+    body_wrap =
+      table_base_text_options(
+        body_font_key,
+        table_size(block, false),
+        hyphenate?,
+        font_registry
+      )
+      |> TextWrapper.prepare()
 
     %{
       widths: widths,
       widths_tuple: widths_tuple,
+      content_widths_tuple: content_widths_tuple,
       column_count: tuple_size(widths_tuple),
-      padding_x: table_padding_x(block),
-      padding_y: table_padding_y(block),
+      padding_x: padding_x,
+      padding_y: padding_y,
+      padding_x_twice: padding_x_twice,
+      padding_y_twice: padding_y_twice,
       minimum_row_height: Keyword.get(block.options, :row_height, 24),
-      header_line_height: table_line_height(block, true),
-      body_line_height: table_line_height(block, false),
-      header_text_options:
-        table_base_text_options(
-          header_font_key,
-          table_size(block, true),
-          hyphenate?,
-          font_registry
-        ),
-      body_text_options:
-        table_base_text_options(
-          body_font_key,
-          table_size(block, false),
-          hyphenate?,
-          font_registry
-        )
+      header_line_height: header_line_height,
+      body_line_height: body_line_height,
+      header_single_line_height: (header_line_height + padding_y_twice) / 1,
+      body_single_line_height: (body_line_height + padding_y_twice) / 1,
+      header_wrap: header_wrap,
+      body_wrap: body_wrap
     }
   end
 
@@ -1198,59 +1491,133 @@ defmodule PaperForge.Layout.Engine do
   end
 
   defp measure_table_row(cells, ctx, header?, active_spans) do
-    line_height = if header?, do: ctx.header_line_height, else: ctx.body_line_height
-    base_text_options = if header?, do: ctx.header_text_options, else: ctx.body_text_options
-    padding_y_twice = ctx.padding_y * 2
-    padding_x_twice = ctx.padding_x * 2
+    row_cfg =
+      if header? do
+        {ctx.header_line_height, ctx.header_single_line_height, ctx.header_wrap}
+      else
+        {ctx.body_line_height, ctx.body_single_line_height, ctx.body_wrap}
+      end
+
     no_active_spans? = map_size(active_spans) == 0
 
-    {wrapped, _next_column, new_spans, max_height, max_rowspan} =
-      Enum.reduce(cells, {[], 0, %{}, ctx.minimum_row_height, 1}, fn raw_cell,
-                                                                     {measured, column, spans,
-                                                                      row_height, row_span} ->
-        cell = normalize_table_cell(raw_cell)
-
-        column =
-          if no_active_spans?, do: column, else: next_available_column(column, active_spans)
-
-        colspan = min(cell.colspan, max(ctx.column_count - column, 1))
-        width = table_span_width(ctx.widths, ctx.widths_tuple, ctx.column_count, column, colspan)
-
-        lines =
-          TextWrapper.wrap(
-            table_cell_text(cell.content),
-            [{:width, max(width - padding_x_twice, 1)} | base_text_options]
-          )
-
-        measured_cell = %{cell | lines: lines, column: column, colspan: colspan}
-        cell_height = (length(lines) * line_height + padding_y_twice) / cell.rowspan
-
-        spans =
-          if cell.rowspan > 1,
-            do: extend_row_spans(spans, column, colspan, cell.rowspan),
-            else: spans
-
-        {
-          [measured_cell | measured],
-          column + colspan,
-          spans,
-          max(row_height, cell_height),
-          max(row_span, cell.rowspan)
-        }
-      end)
+    {measured_rev, cell_count, new_spans, max_height, max_rowspan, plain?} =
+      measure_table_cells(
+        cells,
+        0,
+        ctx,
+        row_cfg,
+        active_spans,
+        no_active_spans?,
+        {[], 0, %{}, ctx.minimum_row_height, 1, no_active_spans?}
+      )
 
     next_spans = advance_active_spans(active_spans, new_spans)
 
     {
       %{
-        cells: Enum.reverse(wrapped),
+        cells: Enum.reverse(measured_rev),
+        cell_count: cell_count,
         height: max_height,
         span_rows: max_rowspan,
         header?: header?,
+        plain?: plain?,
         index: if(header?, do: 0, else: :body)
       },
       next_spans
     }
+  end
+
+  defp measure_table_cells([], _column, _ctx, _row_cfg, _active_spans, _no_spans?, acc), do: acc
+
+  defp measure_table_cells(
+         [raw_cell | rest],
+         column,
+         ctx,
+         {line_height, single_height, wrap_ctx} = row_cfg,
+         active_spans,
+         true,
+         {measured, count, spans, row_height, row_span, plain?}
+       )
+       when not is_map(raw_cell) and column < ctx.column_count do
+    lines =
+      TextWrapper.wrap_prepared(
+        table_cell_text(raw_cell),
+        elem(ctx.content_widths_tuple, column),
+        wrap_ctx
+      )
+
+    cell_height =
+      case lines do
+        [_] -> single_height
+        _ -> (length(lines) * line_height + ctx.padding_y_twice) / 1
+      end
+
+    measured_cell = %{
+      content: raw_cell,
+      colspan: 1,
+      rowspan: 1,
+      align: nil,
+      valign: nil,
+      borders: nil,
+      border_color: nil,
+      fill_color: nil,
+      color: nil,
+      weight: nil,
+      lines: lines,
+      column: column
+    }
+
+    measure_table_cells(
+      rest,
+      column + 1,
+      ctx,
+      row_cfg,
+      active_spans,
+      true,
+      {[measured_cell | measured], count + 1, spans, max(row_height, cell_height), row_span,
+       plain?}
+    )
+  end
+
+  defp measure_table_cells(
+         [raw_cell | rest],
+         column,
+         ctx,
+         {line_height, _single_height, wrap_ctx} = row_cfg,
+         active_spans,
+         no_spans?,
+         {measured, count, spans, row_height, row_span, _plain?}
+       ) do
+    cell = normalize_table_cell(raw_cell)
+    column = if no_spans?, do: column, else: next_available_column(column, active_spans)
+    colspan = min(cell.colspan, max(ctx.column_count - column, 1))
+    width = table_span_width(ctx.widths, ctx.widths_tuple, ctx.column_count, column, colspan)
+
+    lines =
+      TextWrapper.wrap_prepared(
+        table_cell_text(cell.content),
+        max(width - ctx.padding_x_twice, 1),
+        wrap_ctx
+      )
+
+    measured_cell = %{cell | lines: lines, column: column, colspan: colspan}
+    cell_height = (length(lines) * line_height + ctx.padding_y_twice) / cell.rowspan
+
+    spans =
+      if cell.rowspan > 1,
+        do: extend_row_spans(spans, column, colspan, cell.rowspan),
+        else: spans
+
+    measure_table_cells(
+      rest,
+      column + colspan,
+      ctx,
+      row_cfg,
+      active_spans,
+      no_spans?,
+      {[measured_cell | measured], count + 1, spans, max(row_height, cell_height),
+       max(row_span, cell.rowspan), false}
+    )
   end
 
   defp table_span_width(_widths, widths_tuple, column_count, column, 1)
@@ -1297,6 +1664,7 @@ defmodule PaperForge.Layout.Engine do
       border_color: Map.get(cell, :border_color),
       fill_color: Map.get(cell, :fill_color),
       color: Map.get(cell, :color),
+      weight: Map.get(cell, :weight),
       lines: [],
       column: 0
     }
@@ -1313,11 +1681,14 @@ defmodule PaperForge.Layout.Engine do
       border_color: nil,
       fill_color: nil,
       color: nil,
+      weight: nil,
       lines: [],
       column: 0
     }
   end
 
+  defp table_cell_text(content) when is_binary(content), do: content
+  defp table_cell_text(content) when is_integer(content), do: Integer.to_string(content)
   defp table_cell_text(%Block{content: content}), do: table_cell_text(content)
 
   defp table_cell_text(blocks) when is_list(blocks) do
@@ -1413,18 +1784,18 @@ defmodule PaperForge.Layout.Engine do
   end
 
   defp place_text_lines(block, lines, state) do
-    line_height = line_height(block)
-    padding = Keyword.get(block.options, :padding, 0)
-    space_before = Keyword.get(block.options, :space_before, 0)
-    space_after = Keyword.get(block.options, :space_after, default_space_after(block))
-
-    required_height =
-      length(lines) * line_height + padding * 2 + space_before + space_after
-
+    opts = block.options
+    line_h = line_height(block)
+    padding = Keyword.get(opts, :padding, 0)
+    space_before = Keyword.get(opts, :space_before, 0)
+    space_after = Keyword.get(opts, :space_after, default_space_after(block))
+    overhead = padding * 2 + space_before + space_after
+    line_count = length(lines)
+    required_height = line_count * line_h + overhead
     full_page_height = Page.content_height(state.page)
 
     state =
-      if Keyword.get(block.options, :keep_together, false) and
+      if Keyword.get(opts, :keep_together, false) and
            required_height > available_height(state) and required_height <= full_page_height and
            current_page_has_content?(state) do
         next_page(state)
@@ -1432,14 +1803,24 @@ defmodule PaperForge.Layout.Engine do
         state
       end
 
-    ensure_fits_empty_page!(block, line_height + padding * 2 + space_before + space_after, state)
-    state = fit_text_on_page(block, lines, state)
-    {visible, remaining} = Enum.split(lines, text_capacity(block, state))
+    ensure_fits_empty_page!(block, line_h + overhead, state)
+    capacity = max(floor((available_height(state) - overhead) / line_h), 0)
+    minimum = min(line_count, Keyword.get(opts, :min_lines_at_top, 2))
+
+    {state, capacity} =
+      if current_page_has_content?(state) and (capacity == 0 or capacity < minimum) do
+        next = next_page(state)
+        {next, max(floor((available_height(next) - overhead) / line_h), 0)}
+      else
+        {state, capacity}
+      end
+
+    {visible, remaining} = Enum.split(lines, capacity)
 
     {visible, remaining, state} =
       apply_widow_orphan_control(block, visible, remaining, lines, state)
 
-    height = length(visible) * line_height + padding * 2 + space_before + space_after
+    height = length(visible) * line_h + overhead
 
     fragment = %{
       id: block.id,
@@ -1457,24 +1838,6 @@ defmodule PaperForge.Layout.Engine do
     else
       place_text_lines(block, remaining, next_page(state))
     end
-  end
-
-  defp text_capacity(block, state) do
-    overhead =
-      Keyword.get(block.options, :padding, 0) * 2 +
-        Keyword.get(block.options, :space_before, 0) +
-        Keyword.get(block.options, :space_after, default_space_after(block))
-
-    max(floor((available_height(state) - overhead) / line_height(block)), 0)
-  end
-
-  defp fit_text_on_page(block, lines, state) do
-    capacity = text_capacity(block, state)
-    minimum = min(length(lines), Keyword.get(block.options, :min_lines_at_top, 2))
-
-    if current_page_has_content?(state) and (capacity == 0 or capacity < minimum),
-      do: next_page(state),
-      else: state
   end
 
   defp fit_on_page(_block, height, state) do
@@ -1496,8 +1859,9 @@ defmodule PaperForge.Layout.Engine do
 
   defp next_page(%{pages: [%{placements: []} | _]} = state), do: state
 
-  defp next_page(%{pages: pages} = state) do
-    new_page = Geometry.page!(state.page_options)
+  defp next_page(%{pages: pages, sidebar: nil} = state) do
+    next_number = state.page_number + 1
+    new_page = state.page
 
     %{
       state
@@ -1505,8 +1869,29 @@ defmodule PaperForge.Layout.Engine do
           %{options: state.page_options, render_options: state.render_options, placements: []}
           | pages
         ],
-        page_number: state.page_number + 1,
+        page_number: next_number,
+        cursor_y: Page.content_top(new_page),
+        bottom_y: Page.content_bottom(new_page)
+    }
+  end
+
+  defp next_page(%{pages: pages} = state) do
+    next_number = state.page_number + 1
+
+    next_page_options =
+      apply_sidebar_to_page_options(state.base_page_options, next_number, state.sidebar)
+
+    new_page = Geometry.page!(next_page_options)
+
+    %{
+      state
+      | pages: [
+          %{options: next_page_options, render_options: state.render_options, placements: []}
+          | pages
+        ],
+        page_number: next_number,
         page: new_page,
+        page_options: next_page_options,
         cursor_y: Page.content_top(new_page),
         bottom_y: Page.content_bottom(new_page)
     }
@@ -1557,24 +1942,32 @@ defmodule PaperForge.Layout.Engine do
     |> apply_layout_options(state)
   end
 
+  defp apply_layout_options([], state), do: state
+
   defp apply_layout_options(options, state) do
     new_render_options =
       Keyword.merge(state.render_options, options)
 
-    new_page_options =
+    new_base_page_options =
       case page_options_from(options) do
         [] ->
-          state.page_options
+          state.base_page_options
 
         page_options ->
-          state.page_options |> Keyword.merge(page_options) |> Keyword.put_new(:origin, :top_left)
+          state.base_page_options
+          |> Keyword.merge(page_options)
+          |> Keyword.put_new(:origin, :top_left)
       end
 
-    if new_page_options == state.page_options and new_render_options == state.render_options do
+    if new_base_page_options == state.base_page_options and
+         new_render_options == state.render_options do
       state
     else
       state =
         if current_page_has_content?(state), do: next_page(state), else: state
+
+      new_page_options =
+        apply_sidebar_to_page_options(new_base_page_options, state.page_number, state.sidebar)
 
       page = Geometry.page!(new_page_options)
 
@@ -1590,6 +1983,7 @@ defmodule PaperForge.Layout.Engine do
         | pages: pages,
           page: page,
           page_options: new_page_options,
+          base_page_options: new_base_page_options,
           render_options: new_render_options,
           cursor_y: Page.content_top(page),
           bottom_y: Page.content_bottom(page)
@@ -1622,13 +2016,39 @@ defmodule PaperForge.Layout.Engine do
     end
   end
 
-  defp block_height(%Block{type: type} = block, state)
-       when type in [:paragraph, :rich_text, :heading],
-       do:
-         length(paragraph_lines(block, state)) * line_height(block) +
-           2 * Keyword.get(block.options, :padding, 0) +
-           Keyword.get(block.options, :space_before, 0) +
-           Keyword.get(block.options, :space_after, default_space_after(block))
+  defp maybe_keep_heading_with_next(block, lines, state) do
+    if Keyword.get(block.options, :keep_with_next, true) and current_page_has_content?(state) do
+      required_height =
+        heading_height_for_lines(block, lines) + Keyword.get(block.options, :min_remaining, 48)
+
+      advance_heading_if_needed(block, lines, state, required_height)
+    else
+      {state, lines}
+    end
+  end
+
+  defp advance_heading_if_needed(block, lines, state, required_height) do
+    if required_height > available_height(state) do
+      prev_width = Page.content_width(state.page)
+      next = next_page(state)
+
+      next_lines =
+        if Page.content_width(next.page) == prev_width,
+          do: lines,
+          else: paragraph_lines(block, next)
+
+      {next, next_lines}
+    else
+      {state, lines}
+    end
+  end
+
+  defp heading_height_for_lines(block, lines) do
+    length(lines) * line_height(block) +
+      2 * Keyword.get(block.options, :padding, 0) +
+      Keyword.get(block.options, :space_before, 0) +
+      Keyword.get(block.options, :space_after, default_space_after(block))
+  end
 
   defp block_height(
          %Block{type: :grid, content: %{columns: columns, cells: cells}} = block,
@@ -1736,7 +2156,8 @@ defmodule PaperForge.Layout.Engine do
 
   defp rich_line_width(line, block, document) do
     Enum.reduce(line, 0, fn %{text: text, options: options}, total ->
-      size = Keyword.get(options, :size, Keyword.get(block.options, :size, default_size(block)))
+      options = normalize_run_options(options)
+      size = effective_run_size(options, block)
 
       total +
         TextMetrics.line_width(text,
@@ -1747,12 +2168,33 @@ defmodule PaperForge.Layout.Engine do
   end
 
   defp metric_font_for_run(text, options, block, document) do
-    key = Document.resolve_text_font_key(document, Keyword.merge(block.options, options), text)
+    merged = Keyword.merge(block.options, normalize_run_options(options))
+    key = Document.resolve_text_font_key(document, merged, text)
 
     case FontRegistry.fetch(document.font_registry, key) do
       {:ok, font} -> font
       :error -> key
     end
+  end
+
+  defp normalize_run_options(options) do
+    options
+    |> maybe_alias_run_opt(:bold, :weight, :bold)
+    |> maybe_alias_run_opt(:italic, :style, :italic)
+  end
+
+  defp maybe_alias_run_opt(options, flag, target, value) do
+    if Keyword.get(options, flag, false) and not Keyword.has_key?(options, target),
+      do: Keyword.put(options, target, value),
+      else: options
+  end
+
+  defp effective_run_size(options, block) do
+    base = Keyword.get(options, :size, Keyword.get(block.options, :size, default_size(block)))
+
+    if Keyword.get(options, :superscript, false) or Keyword.get(options, :subscript, false),
+      do: base * 0.7,
+      else: base
   end
 
   defp resolved_block_width(block, page) do
@@ -1802,9 +2244,15 @@ defmodule PaperForge.Layout.Engine do
   defp default_space_after(%Block{type: :heading}), do: 10
   defp default_space_after(_block), do: 4
 
-  defp page_context(page_options, page_number, total_pages, placements, section_context) do
-    page = Geometry.page!(page_options)
-    heading = current_heading(placements)
+  defp page_context(
+         page,
+         page_number,
+         total_pages,
+         placements,
+         section_context,
+         running_heading
+       ) do
+    heading = running_heading || latest_heading(placements)
 
     %PageContext{
       page_number: page_number,
@@ -1824,11 +2272,11 @@ defmodule PaperForge.Layout.Engine do
     }
   end
 
-  defp current_heading(placements) do
-    placements
-    |> Enum.find_value(fn
-      %{type: :heading, lines: [heading | _rest]} -> heading
-      _placement -> nil
+  defp latest_heading(placements) do
+    Enum.reduce(placements, nil, fn
+      %{type: :heading, block: %Block{content: text}}, _acc when is_binary(text) -> text
+      %{type: :heading, lines: [heading | _rest]}, _acc -> heading
+      _placement, acc -> acc
     end)
   end
 
@@ -1856,6 +2304,8 @@ defmodule PaperForge.Layout.Engine do
     contexts
   end
 
+  defp render_template(page, _key, [], _context), do: page
+
   defp render_template(page, key, options, context) do
     case template_value(key, options, context) do
       nil -> page
@@ -1865,19 +2315,54 @@ defmodule PaperForge.Layout.Engine do
   end
 
   defp template_value(key, options, context) do
+    {first_key, last_key, even_key, odd_key} = template_variant_keys(key)
+
     variant_key =
       [
-        {context.page_number == 1, :"first_#{key}"},
-        {context.page_number == context.total_pages, :"last_#{key}"},
-        {rem(context.page_number, 2) == 0, :"even_#{key}"},
-        {rem(context.page_number, 2) == 1, :"odd_#{key}"}
+        {context.page_number == 1, first_key},
+        {context.page_number == context.total_pages, last_key},
+        {rem(context.page_number, 2) == 0, even_key},
+        {rem(context.page_number, 2) == 1, odd_key}
       ]
       |> Enum.find_value(key, fn {matches?, candidate} ->
         if matches? and Keyword.has_key?(options, candidate), do: candidate
       end)
 
-    Keyword.get(options, variant_key)
+    options
+    |> Keyword.get(variant_key)
+    |> resolve_conditional_template(context)
   end
+
+  defp template_variant_keys(:header),
+    do: {:first_header, :last_header, :even_header, :odd_header}
+
+  defp template_variant_keys(:footer),
+    do: {:first_footer, :last_footer, :even_footer, :odd_footer}
+
+  defp resolve_conditional_template(value, context) when is_map(value) do
+    selected_key =
+      [
+        {context.page_number == 1, :first},
+        {context.page_number == context.total_pages, :last},
+        {rem(context.page_number, 2) == 0, :even},
+        {rem(context.page_number, 2) == 1, :odd}
+      ]
+      |> Enum.find_value(:default, fn {matches?, candidate} ->
+        if matches? and Map.has_key?(value, candidate), do: candidate
+      end)
+
+    Map.get(value, selected_key)
+  end
+
+  defp resolve_conditional_template(value, context) when is_list(value) do
+    if Keyword.keyword?(value) do
+      value |> Map.new() |> resolve_conditional_template(context)
+    else
+      value
+    end
+  end
+
+  defp resolve_conditional_template(value, _context), do: value
 
   defp validate_navigation!(blocks) do
     destinations =
@@ -2016,20 +2501,29 @@ defmodule PaperForge.Layout.Engine do
 
   defp render_placement(page, %{type: type, block: block, y: y} = placement, _context, document)
        when type in [:paragraph, :heading] do
-    text = Enum.join(placement.lines, "\n")
-    level = Keyword.get(block.options, :level, 1)
+    lines = placement.lines
+    opts = block.options
+
+    {text, line_count} =
+      case lines do
+        [single] -> {single, 1}
+        many -> {Enum.join(many, "\n"), length(many)}
+      end
+
+    level = Keyword.get(opts, :level, 1)
     default_weight = if(type == :heading and level <= 2, do: :bold, else: :regular)
-    size = Keyword.get(block.options, :size, default_size(block))
+    size = Keyword.get(opts, :size, default_size(block))
+    line_h = line_height(block)
 
     destination =
       if type == :heading,
-        do: Keyword.get(block.options, :destination, block.id),
-        else: Keyword.get(block.options, :destination, false)
+        do: Keyword.get(opts, :destination, block.id),
+        else: Keyword.get(opts, :destination, false)
 
     page = maybe_render_text_destination(page, type, block, destination, y)
 
-    padding = Keyword.get(block.options, :padding, 0)
-    decorated_height = length(placement.lines) * line_height(block) + padding * 2
+    padding = Keyword.get(opts, :padding, 0)
+    decorated_height = line_count * line_h + padding * 2
 
     page = render_text_background(page, block, placement, y, decorated_height)
 
@@ -2038,13 +2532,14 @@ defmodule PaperForge.Layout.Engine do
         x: placement.x + padding,
         y: y + padding + size,
         width: max(placement.width - padding * 2, 1),
-        font: Keyword.get(block.options, :font, document.default_font),
+        font: Keyword.get(opts, :font, document.default_font),
         size: size,
-        line_height: line_height(block),
-        align: Keyword.get(block.options, :align, :left),
-        color: Keyword.get(block.options, :color, PaperForge.Color.black()),
-        weight: Keyword.get(block.options, :weight, default_weight),
-        style: Keyword.get(block.options, :style, :normal)
+        line_height: line_h,
+        align: Keyword.get(opts, :align, :left),
+        color: Keyword.get(opts, :color, PaperForge.Color.black()),
+        weight: Keyword.get(opts, :weight, default_weight),
+        style: Keyword.get(opts, :style, :normal),
+        prewrapped_lines: lines
       )
 
     maybe_render_block_link(page, block, placement, y)
@@ -2119,47 +2614,137 @@ defmodule PaperForge.Layout.Engine do
     layout = table_render_layout(page, block, y, width, measured_rows, document)
     initial_borders = {%{}, %{}, %{}, []}
 
-    {page, borders, text_ops, _row_index} =
-      Enum.reduce(measured_rows, {page, initial_borders, [], 0}, fn row,
-                                                                    {current_page, border_acc,
-                                                                     texts, row_index} ->
-        {next_page, next_borders, next_texts} =
-          render_table_row(row, row_index, current_page, border_acc, texts, layout)
-
-        {next_page, next_borders, next_texts, row_index + 1}
-      end)
+    {page, borders, text_ops} =
+      render_table_rows(measured_rows, 0, page, initial_borders, [], layout)
 
     page
     |> emit_table_borders(borders, layout)
-    |> emit_table_texts(Enum.reverse(text_ops))
+    |> Page.prepend_operations(text_ops)
   end
+
+  defp render_table_rows([], _row_index, page, borders, texts, _layout) do
+    {page, borders, texts}
+  end
+
+  defp render_table_rows(
+         [%{plain?: true} = row | rest],
+         row_index,
+         page,
+         borders,
+         texts,
+         %{fast_plain_rows?: true} = layout
+       ) do
+    row_style = table_row_style(row_index, layout)
+    row_y = elem(layout.row_offsets, row_index)
+    row_height = elem(layout.row_offsets, row_index + 1) - row_y
+    text_y = row_y + layout.padding_y + row_style.size
+    box_height = max(row_height - layout.padding_y_twice, row_style.line_height)
+
+    {next_page, next_texts} =
+      case row_style.fill do
+        nil ->
+          {page,
+           collect_plain_row_text_ops(
+             row.cells,
+             0,
+             text_y,
+             box_height,
+             row_style.base_text_opts,
+             layout,
+             texts
+           )}
+
+        fill_color ->
+          row_ctx = {row_y, row_height, text_y, box_height, fill_color, row_style.base_text_opts}
+          render_plain_filled_cells(row.cells, 0, row_ctx, layout, page, texts)
+      end
+
+    render_table_rows(rest, row_index + 1, next_page, borders, next_texts, layout)
+  end
+
+  defp render_table_rows([row | rest], row_index, page, borders, texts, layout) do
+    {next_page, next_borders, next_texts} =
+      render_table_row(row, row_index, page, borders, texts, layout)
+
+    render_table_rows(rest, row_index + 1, next_page, next_borders, next_texts, layout)
+  end
+
+  defp collect_plain_row_text_ops([], _col, _text_y, _box_h, _base_opts, _layout, acc), do: acc
+
+  defp collect_plain_row_text_ops([cell | rest], col, text_y, box_h, base_opts, layout, acc) do
+    {cell_text, prewrapped_lines} = cell_lines_and_text(cell.lines)
+
+    options = [
+      {:x, elem(layout.col_text_x, col)},
+      {:y, text_y},
+      {:width, elem(layout.col_text_widths, col)},
+      {:height, box_h},
+      {:prewrapped_lines, prewrapped_lines}
+      | base_opts
+    ]
+
+    collect_plain_row_text_ops(
+      rest,
+      col + 1,
+      text_y,
+      box_h,
+      base_opts,
+      layout,
+      [{:text_box, cell_text, options} | acc]
+    )
+  end
+
+  defp render_plain_filled_cells([], _col, _row_ctx, _layout, page, acc), do: {page, acc}
+
+  defp render_plain_filled_cells(
+         [cell | rest],
+         col,
+         {row_y, row_h, text_y, box_h, fill_color, base_opts} = row_ctx,
+         layout,
+         page,
+         acc
+       ) do
+    cell_x = elem(layout.col_offsets, col)
+    cell_w = elem(layout.col_offsets, col + 1) - cell_x
+    page = maybe_draw_table_cell_fill(page, fill_color, {cell_x, row_y, cell_w, row_h})
+    {cell_text, prewrapped_lines} = cell_lines_and_text(cell.lines)
+
+    options = [
+      {:x, elem(layout.col_text_x, col)},
+      {:y, text_y},
+      {:width, elem(layout.col_text_widths, col)},
+      {:height, box_h},
+      {:prewrapped_lines, prewrapped_lines}
+      | base_opts
+    ]
+
+    render_plain_filled_cells(
+      rest,
+      col + 1,
+      row_ctx,
+      layout,
+      page,
+      [{:text_box, cell_text, options} | acc]
+    )
+  end
+
+  defp cell_lines_and_text([single] = lines), do: {single, lines}
+  defp cell_lines_and_text([]), do: {"", [""]}
+  defp cell_lines_and_text(many), do: {Enum.join(many, "\n"), many}
 
   defp table_render_layout(page, block, y, width, measured_rows, document) do
     opts = block.options
     x = Keyword.get(opts, :x, Page.content_left(page))
+    padding_x = table_padding_x(block)
+    padding_y = table_padding_y(block)
 
-    column_count =
-      Enum.reduce(measured_rows, 1, fn row, acc -> max(acc, length(row.cells)) end)
+    {col_offsets, col_text_x, col_text_widths, col_count} =
+      build_table_column_metrics(opts, measured_rows, x, width, padding_x)
 
-    column_widths =
-      Keyword.get(opts, :column_widths) || List.duplicate(width / column_count, column_count)
-
-    col_offsets = prefix_offsets_tuple(column_widths, x)
-    row_offsets = prefix_offsets_tuple(Enum.map(measured_rows, & &1.height), y)
-    col_count = tuple_size(col_offsets) - 1
+    row_offsets = row_heights_offsets_tuple(measured_rows, y)
     row_count = tuple_size(row_offsets) - 1
-
-    body_font = Keyword.get(opts, :font, document.default_font)
-    body_size = Keyword.get(opts, :size, 9)
-    body_line_height = table_line_height(block, false)
-    body_color = Keyword.get(opts, :color, PaperForge.Color.black())
-    body_fill_color = Keyword.get(opts, :body_fill_color)
-    stripe_fill_color = Keyword.get(opts, :stripe_fill_color)
-    header_font = Keyword.get(opts, :header_font, body_font)
-    header_size = Keyword.get(opts, :header_size, body_size)
-    header_line_height = table_line_height(block, true)
-    header_color = Keyword.get(opts, :header_color, body_color)
-    header_fill_color = Keyword.get(opts, :header_fill_color, PaperForge.Color.gray(0.92))
+    default_align = Keyword.get(opts, :cell_align, :left)
+    default_valign = Keyword.get(opts, :cell_valign, :top)
     default_border_color = Keyword.get(opts, :stroke_color, PaperForge.Color.gray(0.65))
     line_width = Keyword.get(opts, :line_width, 0.5)
     borders_enabled? = is_number(line_width) and line_width > 0
@@ -2170,12 +2755,89 @@ defmodule PaperForge.Layout.Engine do
         uniform_borders_spec?(default_borders) and row_count > 0 and col_count > 0 and
         uniform_table_grid?(measured_rows, col_count, default_border_color)
 
+    {header_row_style, body_row_style, stripe_row_style} =
+      build_table_row_styles(block, opts, document, default_align)
+
+    %{
+      col_offsets: col_offsets,
+      col_text_x: col_text_x,
+      col_text_widths: col_text_widths,
+      col_count: col_count,
+      row_offsets: row_offsets,
+      row_count: row_count,
+      padding_x: padding_x,
+      padding_y: padding_y,
+      padding_y_twice: padding_y * 2,
+      header?: table_fragment_header?(block, measured_rows),
+      header_row_style: header_row_style,
+      body_row_style: body_row_style,
+      stripe_row_style: stripe_row_style,
+      default_border_color: default_border_color,
+      line_width: line_width,
+      borders_enabled?: borders_enabled?,
+      uniform_borders?: uniform_borders?,
+      fast_plain_rows?: uniform_borders? and default_valign == :top and page.origin == :top_left,
+      default_borders: default_borders,
+      default_align: default_align,
+      default_valign: default_valign,
+      origin: page.origin
+    }
+  end
+
+  defp build_table_column_metrics(opts, measured_rows, x, width, padding_x) do
+    column_count =
+      Enum.reduce(measured_rows, 1, fn row, acc ->
+        max(acc, Map.get(row, :cell_count) || length(row.cells))
+      end)
+
+    column_widths =
+      Keyword.get(opts, :column_widths) || List.duplicate(width / column_count, column_count)
+
+    col_offsets = prefix_offsets_tuple(column_widths, x)
+    col_count = tuple_size(col_offsets) - 1
+    padding_x_twice = padding_x * 2
+
+    col_text_x =
+      for(i <- 0..(col_count - 1), do: elem(col_offsets, i) + padding_x) |> List.to_tuple()
+
+    col_text_widths =
+      for(
+        i <- 0..(col_count - 1),
+        do: max(elem(col_offsets, i + 1) - elem(col_offsets, i) - padding_x_twice, 1)
+      )
+      |> List.to_tuple()
+
+    {col_offsets, col_text_x, col_text_widths, col_count}
+  end
+
+  defp build_table_row_styles(block, opts, document, default_align) do
+    body_font = Keyword.get(opts, :font, document.default_font)
+    body_size = Keyword.get(opts, :size, 9)
+    body_line_height = table_line_height(block, false)
+    body_color = Keyword.get(opts, :color, PaperForge.Color.black())
+    body_fill_color = Keyword.get(opts, :body_fill_color)
+    stripe_fill_color = resolve_stripe_fill_color(opts)
+
+    header_font = Keyword.get(opts, :header_font, body_font)
+    header_size = Keyword.get(opts, :header_size, body_size)
+    header_line_height = table_line_height(block, true)
+    header_color = Keyword.get(opts, :header_color, body_color)
+    header_fill_color = Keyword.get(opts, :header_fill_color, PaperForge.Color.gray(0.92))
+
     body_row_style = %{
       fill: body_fill_color,
       font: body_font,
       size: body_size,
       line_height: body_line_height,
-      color: body_color
+      color: body_color,
+      base_text_opts:
+        build_row_base_text_opts(
+          body_font,
+          body_size,
+          body_line_height,
+          body_color,
+          default_align
+        )
     }
 
     stripe_row_style =
@@ -2188,29 +2850,42 @@ defmodule PaperForge.Layout.Engine do
       font: header_font,
       size: header_size,
       line_height: header_line_height,
-      color: header_color
+      color: header_color,
+      base_text_opts:
+        build_row_base_text_opts(
+          header_font,
+          header_size,
+          header_line_height,
+          header_color,
+          default_align
+        )
     }
 
-    %{
-      col_offsets: col_offsets,
-      col_count: col_count,
-      row_offsets: row_offsets,
-      row_count: row_count,
-      padding_x: table_padding_x(block),
-      padding_y: table_padding_y(block),
-      header?: table_fragment_header?(block, measured_rows),
-      header_row_style: header_row_style,
-      body_row_style: body_row_style,
-      stripe_row_style: stripe_row_style,
-      default_border_color: default_border_color,
-      line_width: line_width,
-      borders_enabled?: borders_enabled?,
-      uniform_borders?: uniform_borders?,
-      default_borders: default_borders,
-      default_align: Keyword.get(opts, :cell_align, :left),
-      default_valign: Keyword.get(opts, :cell_valign, :top),
-      origin: page.origin
-    }
+    {header_row_style, body_row_style, stripe_row_style}
+  end
+
+  defp build_row_base_text_opts(font, size, line_height, color, align) do
+    opts = [size: size, line_height: line_height, color: color, align: align]
+    if font, do: [{:font, font} | opts], else: opts
+  end
+
+  defp row_heights_offsets_tuple(rows, start) do
+    row_heights_offsets_loop(rows, start, [start])
+  end
+
+  defp row_heights_offsets_loop([], _cursor, acc) do
+    acc |> Enum.reverse() |> List.to_tuple()
+  end
+
+  defp row_heights_offsets_loop([row | rest], cursor, acc) do
+    next = cursor + row.height
+    row_heights_offsets_loop(rest, next, [next | acc])
+  end
+
+  defp resolve_stripe_fill_color(opts) do
+    Keyword.get(opts, :stripe_fill_color) ||
+      Keyword.get(opts, :stripe_color) ||
+      if(Keyword.get(opts, :striped, false), do: PaperForge.Color.rgb(0.96, 0.97, 0.98))
   end
 
   defp uniform_borders_spec?(:all), do: true
@@ -2222,6 +2897,10 @@ defmodule PaperForge.Layout.Engine do
   defp uniform_borders_spec?(_other), do: false
 
   defp uniform_table_grid?([], _col_count, _default_color), do: true
+
+  defp uniform_table_grid?([%{plain?: true, cell_count: count} | rest], col_count, default_color) do
+    count == col_count and uniform_table_grid?(rest, col_count, default_color)
+  end
 
   defp uniform_table_grid?([row | rest], col_count, default_color) do
     uniform_row_cells?(row.cells, 0, col_count, default_color) and
@@ -2525,7 +3204,7 @@ defmodule PaperForge.Layout.Engine do
        ) do
     {cell_text, prewrapped_lines, line_count} =
       case cell.lines do
-        [single] -> {single, [single], 1}
+        [single] = lines -> {single, lines, 1}
         [] -> {"", [""], 1}
         many -> {Enum.join(many, "\n"), many, length(many)}
       end
@@ -2546,7 +3225,8 @@ defmodule PaperForge.Layout.Engine do
     ]
 
     options = if row_style.font, do: [{:font, row_style.font} | options], else: options
-    {cell_text, options}
+    options = if cell.weight, do: [{:weight, cell.weight} | options], else: options
+    {:text_box, cell_text, options}
   end
 
   defp table_cell_text_y(cell, row_y, cell_height, text_height, row_style, layout) do
@@ -2565,12 +3245,6 @@ defmodule PaperForge.Layout.Engine do
     do: max(cell_height - text_height - padding, padding)
 
   defp table_cell_top_offset(_cell_height, _text_height, padding, _valign), do: padding
-
-  defp emit_table_texts(page, text_ops) do
-    Enum.reduce(text_ops, page, fn {text, options}, current ->
-      Page.text_box(current, text, options)
-    end)
-  end
 
   defp render_text_background(page, block, placement, y, height) do
     fill_color =
@@ -2904,32 +3578,40 @@ defmodule PaperForge.Layout.Engine do
         _left -> x
       end
 
-    Enum.reduce(runs, {page, x}, fn %{text: text, options: options}, {current, cursor} ->
-      size = Keyword.get(options, :size, Keyword.get(block.options, :size, default_size(block)))
+    Enum.reduce(runs, {page, x}, fn %{text: text, options: raw_options}, {current, cursor} ->
+      options = normalize_run_options(raw_options)
+
+      base_size =
+        Keyword.get(options, :size, Keyword.get(block.options, :size, default_size(block)))
+
+      size = effective_run_size(options, block)
       font = Keyword.get(options, :font, Keyword.get(block.options, :font, document.default_font))
       weight = Keyword.get(options, :weight, Keyword.get(block.options, :weight, :regular))
       style = Keyword.get(options, :style, Keyword.get(block.options, :style, :regular))
       metric_font = metric_font_for_run(text, options, block, document)
       next = cursor + PaperForge.TextMetrics.line_width(text, font: metric_font, size: size)
 
+      color =
+        Keyword.get(options, :color, Keyword.get(block.options, :color, PaperForge.Color.black()))
+
+      baseline = rich_run_baseline(y + text_size(block), base_size, options)
+
+      current =
+        maybe_draw_run_background(current, options, cursor, next, y, line_height(block), size)
+
       current =
         Page.text(current, text,
           x: cursor,
-          y: y + text_size(block),
+          y: baseline,
           font: font,
           size: size,
-          color:
-            Keyword.get(
-              options,
-              :color,
-              Keyword.get(block.options, :color, PaperForge.Color.black())
-            ),
+          color: color,
           weight: weight,
           style: style
         )
 
       current =
-        case Keyword.get(options, :link) do
+        case Keyword.get(options, :link) || Keyword.get(options, :href) do
           nil ->
             current
 
@@ -2942,24 +3624,37 @@ defmodule PaperForge.Layout.Engine do
             )
         end
 
-      current =
-        decorate_run(
-          current,
-          options,
-          cursor,
-          next,
-          y + text_size(block),
-          size,
-          Keyword.get(
-            options,
-            :color,
-            Keyword.get(block.options, :color, PaperForge.Color.black())
-          )
-        )
+      current = decorate_run(current, options, cursor, next, baseline, size, color)
 
       {current, next}
     end)
     |> elem(0)
+  end
+
+  defp rich_run_baseline(base_y, base_size, options) do
+    cond do
+      Keyword.get(options, :superscript, false) -> base_y - base_size * 0.35
+      Keyword.get(options, :subscript, false) -> base_y + base_size * 0.18
+      true -> base_y
+    end
+  end
+
+  defp maybe_draw_run_background(page, options, left, right, y, line_h, size) do
+    case Keyword.get(options, :background) || Keyword.get(options, :background_color) do
+      nil ->
+        page
+
+      bg_color ->
+        Page.rectangle(page,
+          x: left - 1,
+          y: y + 1,
+          width: max(right - left, 1) + 2,
+          height: max(size * 1.2, line_h - 2),
+          fill: true,
+          fill_color: bg_color,
+          stroke: false
+        )
+    end
   end
 
   defp decorate_run(page, options, left, right, baseline, size, color) do
@@ -3056,4 +3751,187 @@ defmodule PaperForge.Layout.Engine do
   end
 
   defp grid_cell_text(cell), do: to_string(cell)
+
+  defp normalize_sidebar(nil), do: nil
+
+  defp normalize_sidebar(opts) when is_list(opts) do
+    opts |> Map.new() |> normalize_sidebar()
+  end
+
+  defp normalize_sidebar(opts) when is_map(opts) do
+    width = Map.get(opts, :width)
+
+    unless is_number(width) and width > 0 do
+      raise ArgumentError, "sidebar :width must be a positive number, got: #{inspect(width)}"
+    end
+
+    side = Map.get(opts, :side, :left)
+
+    unless side in [:left, :right] do
+      raise ArgumentError, "sidebar :side must be :left or :right, got: #{inspect(side)}"
+    end
+
+    padding = Map.get(opts, :padding, 18)
+    gap = Map.get(opts, :gap, 18)
+    inner_width = width - padding * 2
+
+    if inner_width <= 0 do
+      raise ArgumentError, "sidebar padding consumes the entire sidebar width"
+    end
+
+    pages = validate_sidebar_pages!(Map.get(opts, :pages, :all))
+    content = validate_sidebar_content!(Map.get(opts, :content))
+
+    %{
+      width: width,
+      side: side,
+      background: Map.get(opts, :background),
+      padding: padding,
+      gap: gap,
+      inner_width: inner_width,
+      pages: pages,
+      content: content
+    }
+  end
+
+  defp normalize_sidebar(other) do
+    raise ArgumentError, "sidebar must be a keyword list or map, got: #{inspect(other)}"
+  end
+
+  defp validate_sidebar_pages!(pages) when pages in [:all, :first], do: pages
+  defp validate_sidebar_pages!(%Range{} = pages), do: pages
+
+  defp validate_sidebar_pages!(pages) when is_list(pages) do
+    if Enum.all?(pages, &(is_integer(&1) and &1 > 0)) do
+      pages
+    else
+      raise ArgumentError, "sidebar :pages list must contain positive integers"
+    end
+  end
+
+  defp validate_sidebar_pages!(other) do
+    raise ArgumentError,
+          "sidebar :pages must be :all, :first, a Range, or a list of page numbers, got: #{inspect(other)}"
+  end
+
+  defp validate_sidebar_content!(nil), do: nil
+
+  defp validate_sidebar_content!(fun)
+       when is_function(fun, 1) or is_function(fun, 3),
+       do: fun
+
+  defp validate_sidebar_content!(other) do
+    raise ArgumentError,
+          "sidebar :content must be nil, a 1-arity flow builder, or a 3-arity drawer, got: #{inspect(other)}"
+  end
+
+  defp sidebar_active?(%{pages: :all}, _page_number), do: true
+  defp sidebar_active?(%{pages: :first}, page_number), do: page_number == 1
+  defp sidebar_active?(%{pages: %Range{} = range}, page_number), do: page_number in range
+  defp sidebar_active?(%{pages: pages}, page_number), do: page_number in pages
+
+  defp apply_sidebar_to_page_options(page_options, _page_number, nil), do: page_options
+
+  defp apply_sidebar_to_page_options(page_options, page_number, sidebar) do
+    if sidebar_active?(sidebar, page_number) do
+      base_page = Geometry.page!(page_options)
+      margins = base_page.margins
+      inset = sidebar.width + sidebar.gap
+
+      new_margins =
+        case sidebar.side do
+          :left ->
+            [
+              top: margins.top,
+              right: margins.right,
+              bottom: margins.bottom,
+              left: max(margins.left, inset)
+            ]
+
+          :right ->
+            [
+              top: margins.top,
+              right: max(margins.right, inset),
+              bottom: margins.bottom,
+              left: margins.left
+            ]
+        end
+
+      if base_page.width - new_margins[:left] - new_margins[:right] <= 0 do
+        raise ArgumentError, "sidebar width and gap exceed page content width"
+      end
+
+      Keyword.put(page_options, :margins, new_margins)
+    else
+      page_options
+    end
+  end
+
+  defp measure_sidebar_content(nil, _document), do: []
+
+  defp measure_sidebar_content(%{content: fun, inner_width: inner_width}, document)
+       when is_function(fun, 1) do
+    flow = Flow.new() |> fun.()
+    blocks = flow.blocks |> Enum.reverse() |> expand_blocks(nil, [], document)
+    {placements, _height} = measure_fragment(blocks, inner_width, document)
+    placements
+  end
+
+  defp measure_sidebar_content(_sidebar, _document), do: []
+
+  defp render_sidebar(page, nil, _placements, _context, _document), do: page
+
+  defp render_sidebar(page, sidebar, placements, context, document) do
+    if sidebar_active?(sidebar, context.page_number) do
+      x = if sidebar.side == :left, do: 0, else: page.width - sidebar.width
+
+      rect = %{
+        x: x,
+        y: 0,
+        width: sidebar.width,
+        height: page.height,
+        padding: sidebar.padding,
+        side: sidebar.side
+      }
+
+      page
+      |> maybe_draw_sidebar_background(rect, sidebar.background)
+      |> draw_sidebar_content(sidebar, placements, rect, context, document)
+    else
+      page
+    end
+  end
+
+  defp maybe_draw_sidebar_background(page, _rect, nil), do: page
+
+  defp maybe_draw_sidebar_background(page, rect, color) do
+    Page.rectangle(page,
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      fill: true,
+      stroke: false,
+      fill_color: color
+    )
+  end
+
+  defp draw_sidebar_content(page, %{content: nil}, _placements, _rect, _context, _document),
+    do: page
+
+  defp draw_sidebar_content(page, %{content: fun}, _placements, rect, context, _document)
+       when is_function(fun, 3) do
+    fun.(page, rect, context)
+  end
+
+  defp draw_sidebar_content(page, sidebar, placements, rect, _context, document) do
+    render_fragment(
+      page,
+      placements,
+      rect.x + sidebar.padding,
+      sidebar.padding,
+      sidebar.inner_width,
+      document
+    )
+  end
 end

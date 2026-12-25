@@ -89,3 +89,275 @@ jobs:
 
       - name: Build docs with warnings as errors
         run: mix docs --warnings-as-errors
+
+  compat:
+    name: Downstream Compat — Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - elixir: "1.15"
+            otp: "26.2"
+          - elixir: "1.16"
+            otp: "26.2"
+          - elixir: "1.17"
+            otp: "27.2"
+          - elixir: "1.18"
+            otp: "27.3"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Erlang and Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
+
+      - name: Install Hex and Rebar
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+
+      - name: Verify downstream installation, zero-warning compile & all-features smoke suite
+        run: |
+          mkdir -p /tmp/pf_compat_app
+          cat <<'EOF' > /tmp/pf_compat_app/mix.exs
+          defmodule PfCompatApp.MixProject do
+            use Mix.Project
+            def project do
+              [app: :pf_compat_app, version: "0.1.0", elixir: "~> 1.15", deps: [{:paper_forge, path: "${GITHUB_WORKSPACE}"}]]
+            end
+          end
+          EOF
+          sed -i "s|\${GITHUB_WORKSPACE}|${GITHUB_WORKSPACE}|g" /tmp/pf_compat_app/mix.exs
+          cd /tmp/pf_compat_app
+          mix deps.get
+          mix compile --warnings-as-errors
+          mix run "${GITHUB_WORKSPACE}/test/support/compat_smoke.exs"
+
+  external_compliance:
+    name: External Compliance — qpdf, Poppler & pyHanko
+    runs-on: ubuntu-latest
+
+    env:
+      MIX_ENV: test
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Erlang and Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.0"
+          elixir-version: "1.20.2"
+
+      - name: Restore dependencies cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: >-
+            ${{ runner.os }}-otp-29.0-elixir-1.20.2-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-otp-29.0-elixir-1.20.2-
+
+      - name: Install Hex and Rebar
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Install qpdf, Poppler, and pyHanko
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qpdf poppler-utils python3-venv
+          python3 -m venv /tmp/pyhanko_venv
+          /tmp/pyhanko_venv/bin/pip install --upgrade pip
+          /tmp/pyhanko_venv/bin/pip install pyhanko
+
+      - name: Export compliance and signature PDFs
+        run: mix run test/support/external_compliance_export.exs /tmp/pf_ext
+
+      - name: Validate PDF structure with qpdf
+        run: |
+          for f in pdf_a_3b.pdf pdf_ua_1.pdf factur_x.pdf pades_signed.pdf pades_multi_signed.pdf cfdi_4_0.pdf; do
+            echo "=== qpdf --check $f ==="
+            qpdf --check "/tmp/pf_ext/$f"
+          done
+
+      - name: Verify Poppler readability (pdfinfo & pdftotext)
+        run: |
+          for f in pdf_a_3b.pdf pdf_ua_1.pdf factur_x.pdf pades_signed.pdf pades_multi_signed.pdf cfdi_4_0.pdf; do
+            echo "=== pdfinfo $f ==="
+            pdfinfo "/tmp/pf_ext/$f"
+            echo "=== pdftotext $f ==="
+            text="$(pdftotext "/tmp/pf_ext/$f" -)"
+            echo "$text"
+            test -n "$text"
+          done
+
+      - name: Cryptographically verify PAdES signatures with pyHanko
+        run: |
+          /tmp/pyhanko_venv/bin/python - <<'PY'
+          from pyhanko.keys import load_cert_from_pemder
+          from pyhanko.pdf_utils.reader import PdfFileReader
+          from pyhanko.sign.validation import validate_pdf_signature
+          from pyhanko_certvalidator import ValidationContext
+
+          cert = load_cert_from_pemder("/tmp/pf_ext/signing_cert.pem")
+          vc = ValidationContext(trust_roots=[cert], allow_fetching=False)
+
+          def check_pdf(path, expected_count):
+              with open(path, "rb") as f:
+                  reader = PdfFileReader(f)
+                  sigs = reader.embedded_signatures
+                  assert len(sigs) == expected_count, (
+                      f"{path}: expected {expected_count} signature(s), got {len(sigs)}"
+                  )
+                  for idx, sig in enumerate(sigs, start=1):
+                      status = validate_pdf_signature(sig, signer_validation_context=vc)
+                      print(
+                          f"{path} sig #{idx}: intact={status.intact} "
+                          f"valid={status.valid} trusted={status.trusted}"
+                      )
+                      print(status.pretty_print_details())
+                      assert status.intact, f"{path} sig #{idx}: signature is not intact"
+                      assert status.valid, f"{path} sig #{idx}: signature is not valid"
+
+          check_pdf("/tmp/pf_ext/pades_signed.pdf", 1)
+          check_pdf("/tmp/pf_ext/pades_multi_signed.pdf", 2)
+          print("ALL PYHANKO SIGNATURE CHECKS PASSED")
+          PY
+
+  external_corpus:
+    name: External PDF Corpus — Mozilla pdf.js
+    runs-on: ubuntu-latest
+
+    env:
+      MIX_ENV: test
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Erlang and Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.0"
+          elixir-version: "1.20.2"
+
+      - name: Restore dependencies cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: >-
+            ${{ runner.os }}-otp-29.0-elixir-1.20.2-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-otp-29.0-elixir-1.20.2-
+
+      - name: Install Hex and Rebar
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Download Mozilla pdf.js real-world PDF corpus
+        run: |
+          mkdir -p /tmp/pf_corpus
+          base_url="https://raw.githubusercontent.com/mozilla/pdf.js/master/test/pdfs"
+          files=(
+            tracemonkey.pdf
+            compressed.tracemonkey-pldi-09.pdf
+            basicapi.pdf
+            annotation-line.pdf
+            canvas.pdf
+            calrgb.pdf
+            cmykjpeg.pdf
+            issue1001.pdf
+            pdf.pdf
+            sizes.pdf
+          )
+
+          downloaded=0
+          for f in "${files[@]}"; do
+            if curl -fsSL --retry 3 --retry-delay 2 "$base_url/$f" -o "/tmp/pf_corpus/$f"; then
+              if head -c 5 "/tmp/pf_corpus/$f" | grep -q "%PDF-"; then
+                downloaded=$((downloaded + 1))
+                echo "Downloaded $f"
+              else
+                echo "Skipping $f (not a PDF)"
+                rm -f "/tmp/pf_corpus/$f"
+              fi
+            else
+              echo "Warning: failed to download $f"
+              rm -f "/tmp/pf_corpus/$f"
+            fi
+          done
+
+          echo "Downloaded $downloaded external PDFs from Mozilla pdf.js"
+          if [ "$downloaded" -lt 5 ]; then
+            echo "ERROR: Expected at least 5 external PDFs, only downloaded $downloaded"
+            exit 1
+          fi
+
+          find test/fixtures -name '*.pdf' -exec cp {} /tmp/pf_corpus/ \; 2>/dev/null || true
+
+      - name: Stress-test Parser, Analyzer, and TextExtractor on external corpus
+        run: mix run test/support/external_corpus_check.exs /tmp/pf_corpus
+
+  visual_regression:
+    name: Visual Regression — pdftoppm 150 DPI
+    runs-on: ubuntu-latest
+
+    env:
+      MIX_ENV: test
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Erlang and Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.0"
+          elixir-version: "1.20.2"
+
+      - name: Restore dependencies cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: >-
+            ${{ runner.os }}-otp-29.0-elixir-1.20.2-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-otp-29.0-elixir-1.20.2-
+
+      - name: Install Hex and Rebar
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Install Poppler (pdftoppm)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils
+          command -v pdftoppm
+
+      - name: Run 150 DPI visual regression checks
+        run: mix run test/support/visual_regression.exs /tmp/pf_visual
