@@ -8,7 +8,7 @@ defmodule PaperForge.MixProject do
     [
       app: :paper_forge,
       version: @version,
-      elixir: "~> 1.19",
+      elixir: "~> 1.18",
       test_ignore_filters: [~r/test\/support\//],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -43,8 +43,8 @@ defmodule PaperForge.MixProject do
       {:jason, "~> 1.4"},
       {:earmark_parser, "~> 1.4"},
       {:telemetry, "~> 1.3"},
-      {:sign_core, "~> 0.1.4"},
-      {:soft_signer, "~> 0.1.0"},
+      {:sign_core, "~> 0.1.4", optional: true},
+      {:soft_signer, "~> 0.1.0", optional: true},
       {:stream_data, "~> 1.2", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: [:dev, :test], runtime: false}

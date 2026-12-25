@@ -2,9 +2,14 @@ defmodule PaperForge.Signature do
   @moduledoc """
   Adds and verifies cryptographic digital signatures on PDF documents.
 
-  The default provider signs incrementally with PAdES and PKCS#8 PEM material
-  using Elixir/OTP only. Select another provider per call with `:provider` or
-  configure one globally with `config :paper_forge, :signature_provider`.
+  `PaperForge.Signature.Providers.OTP` is built in and works out of the box on
+  Elixir `1.18+` with zero external dependencies for PKCS#8 PEM keys (using
+  only `:crypto` and `:public_key`). When optional `{:sign_core, "~> 0.1.4"}`
+  and `{:soft_signer, "~> 0.1.0"}` are installed, `SignCore` is selected
+  automatically to also support PKCS#12/PFX and SignCore workflows.
+
+  Select another provider per call with `:provider` or configure one globally
+  with `config :paper_forge, :signature_provider`.
 
       {:ok, signed_pdf} =
         PaperForge.Signature.sign(pdf,
@@ -24,7 +29,7 @@ defmodule PaperForge.Signature do
 
   alias PaperForge.Document
   alias PaperForge.Interoperability
-  alias PaperForge.Signature.Providers.SignCore
+  alias PaperForge.Signature.Providers.{OTP, SignCore}
 
   @type result :: {:ok, binary()} | {:error, term()}
 
@@ -131,10 +136,10 @@ defmodule PaperForge.Signature do
       when is_binary(pdf_binary_or_path) and is_list(options) do
     provider = provider(options)
 
-    if provider != SignCore do
-      delegate_verify(provider, pdf_binary_or_path, options)
-    else
+    if provider in [SignCore, OTP] do
       verify_cryptographic(pdf_binary_or_path, options)
+    else
+      delegate_verify(provider, pdf_binary_or_path, options)
     end
   end
 
@@ -843,10 +848,13 @@ defmodule PaperForge.Signature do
   end
 
   defp provider(options) do
+    default_provider =
+      if Code.ensure_loaded?(Elixir.SignCore.PDF), do: SignCore, else: OTP
+
     Keyword.get(
       options,
       :provider,
-      Application.get_env(:paper_forge, :signature_provider, SignCore)
+      Application.get_env(:paper_forge, :signature_provider, default_provider)
     )
   end
 end
