@@ -105,7 +105,7 @@ defmodule PaperForge.PDF.Editor do
 
     * `:trim_box` - `true` to match `rect`, or `[x0, y0, x1, y1]`.
     * `:bleed_box` - `true` to match `rect`, or `[x0, y0, x1, y1]`.
-    * `:parse_options` - options forwarded to `PaperForge.PDF.Parser.parse/2`.
+    * `:parse_options` - options forwarded to `PaperForge.open/2`.
   """
   @spec crop_pages(source(), page_selection(), rect(), keyword()) ::
           {:ok, Document.t()} | {:error, term()}
@@ -160,7 +160,7 @@ defmodule PaperForge.PDF.Editor do
   ## Options
 
     * `:fit` - `:contain` (default), `:stretch`, or `:center`.
-    * `:parse_options` - options forwarded to `PaperForge.PDF.Parser.parse/2`.
+    * `:parse_options` - options forwarded to `PaperForge.open/2`.
   """
   @spec resize_pages(
           source(),
@@ -1571,7 +1571,7 @@ defmodule PaperForge.PDF.Editor do
     * `:deduplicate_streams` - deduplicate identical streams by SHA-256 (default `true`).
     * `:compress_streams` - Flate-compress uncompressed streams larger than 32 bytes (default `true`).
     * `:remove_orphans` - prune objects unreachable from Root and Info (default `true`).
-    * `:parse_options` - options forwarded to `PaperForge.PDF.Parser.parse/2`.
+    * `:parse_options` - options forwarded to `PaperForge.open/2`.
   """
   @spec optimize_with_report(source(), keyword()) :: {:ok, Document.t(), map()} | {:error, term()}
   def optimize_with_report(source, options \\ []) when is_list(options) do
@@ -1773,7 +1773,7 @@ defmodule PaperForge.PDF.Editor do
     * `:margin` - sheet margin in points (default `24`).
     * `:gap` - gap between cells in points (default `12`).
     * `:border` - draw a 0.5pt border around each imposed cell (default `false`).
-    * `:parse_options` - options forwarded to `PaperForge.PDF.Parser.parse/2`.
+    * `:parse_options` - options forwarded to `PaperForge.open/2`.
   """
   @spec n_up(source(), 2 | 4 | 6 | 9 | {pos_integer(), pos_integer()}, keyword()) ::
           {:ok, Document.t()} | {:error, term()}

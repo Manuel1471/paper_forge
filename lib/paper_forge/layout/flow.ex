@@ -182,13 +182,13 @@ defmodule PaperForge.Flow do
     put_block(flow, Block.new(:component, %{name: name, assigns: Map.new(assigns)}, options))
   end
 
-  @doc "Wraps child flow blocks in a `PaperForge.Layout.Visual` `:box` container."
+  @doc "Wraps child flow blocks in a `:box` visual container."
   defdelegate box(flow, options \\ [], fun), to: Components
 
-  @doc "Arranges child flow blocks horizontally in a `PaperForge.Layout.Visual` `:row` container."
+  @doc "Arranges child flow blocks horizontally in a `:row` visual container."
   defdelegate row(flow, options \\ [], fun), to: Components
 
-  @doc "Arranges child flow blocks vertically in a `PaperForge.Layout.Visual` `:column` container."
+  @doc "Arranges child flow blocks vertically in a `:column` visual container."
   defdelegate column(flow, options \\ [], fun), to: Components
 
   @doc "Adds a themed callout box with a tinted background, border, optional title, and body."

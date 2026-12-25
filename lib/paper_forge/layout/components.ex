@@ -1,7 +1,7 @@
 defmodule PaperForge.Layout.Components do
   @moduledoc """
   High-level themed layout components built on `PaperForge.Flow` and
-  `PaperForge.Layout.Visual`.
+  `PaperForge.Flow.visual/4`.
 
   Every component takes a `PaperForge.Flow.t()` and returns an updated
   `PaperForge.Flow.t()`, so components compose naturally inside flows,
