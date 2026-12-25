@@ -33,7 +33,8 @@ defmodule PaperForge.Layout.Visual do
     validate_style!(opts)
     children = inherit(kind, block.children, opts)
     {items, natural} = contents(kind, children, inner, gap, opts, document)
-    height = Keyword.get(opts, :height, natural + pad_y)
+    min_height = Keyword.get(opts, :min_height, 0)
+    height = Keyword.get(opts, :height, max(min_height, natural + pad_y))
     positive!(height, :height)
 
     if height + 0.001 < natural + pad_y,
@@ -93,15 +94,17 @@ defmodule PaperForge.Layout.Visual do
           available
       end
 
-    width =
-      case Keyword.get(opts, :width, default) do
-        :content -> available
-        value -> positive!(value, :width)
-      end
-
+    width = resolve_width_option(Keyword.get(opts, :width, default), available)
     if width > available + 0.001, do: raise(ArgumentError, "visual width exceeds available width")
     width
   end
+
+  defp resolve_width_option(:content, available), do: available
+
+  defp resolve_width_option({:percent, pct}, available) when is_number(pct) and pct > 0,
+    do: min(available, available * pct / 100.0)
+
+  defp resolve_width_option(value, _available), do: positive!(value, :width)
 
   defp metric_font(document, opts, text) do
     key = Document.resolve_text_font_key(document, opts, text)

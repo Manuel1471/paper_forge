@@ -418,5 +418,62 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert extracted =~ "Total Due"
       assert extracted =~ "$14,880.00"
     end
+
+    test "handles sans-serif font precedence, flex child stacking, percentage widths, min-height, entities, inline code, and default th contrast" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          body { font-family: Helvetica, sans-serif; color: #0f172a; font-size: 9pt; }
+          .hero { display: flex; justify-content: space-between; }
+          .section-h { border-bottom: 2px solid #0284c7; padding-bottom: 3px; }
+          .track { background-color: #e2e8f0; height: 10px; }
+          .fill { background-color: #10b981; width: 84%; height: 10px; }
+          .sig { border: 1px solid #94a3b8; min-height: 45px; box-sizing: border-box; }
+        </style>
+      </head>
+      <body>
+        <div class="hero">
+          <div><p>Left Top</p><p>Left Bottom</p></div>
+          <span>By <strong>Elena</strong> &amp; <strong>Marcus</strong></span>
+        </div>
+        <p class="section-h">Heading With Border &middot; &ldquo;Quoted&rdquo; &ndash; v1.8 &rarr; v2.0</p>
+        <p>Run <code>mix test</code> in CI.</p>
+        <div class="track"><div class="fill"></div></div>
+        <div class="sig"><p>Signature</p></div>
+        <table>
+          <thead><tr><th>SKU</th><th>Qty</th></tr></thead>
+          <tbody><tr><td>SRV-01</td><td>4</td></tr></tbody>
+        </table>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, page_options} = PaperForge.from_html(html)
+      {doc, _report} = PaperForge.new() |> PaperForge.layout(fn _ -> flow end, page_options)
+      pdf = PaperForge.to_binary(doc)
+
+      assert String.starts_with?(pdf, "%PDF-")
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Left Top"
+      assert extracted =~ "By"
+      assert extracted =~ "Elena"
+      assert extracted =~ "·"
+      assert extracted =~ "“Quoted”"
+      assert extracted =~ "v1.8 -> v2.0"
+      assert extracted =~ "mix test"
+      assert extracted =~ "SRV-01"
+      refute extracted =~ "&middot;"
+      refute extracted =~ "&ldquo;"
+      refute extracted =~ "&rarr;"
+
+      # Verify sans-serif resolved to Helvetica (not Times-Roman) and <code> resolved to Courier
+      assert {:ok, audit} = PaperForge.audit(pdf)
+      base_fonts = Enum.map(audit.fonts, & &1.base_font)
+      assert Enum.any?(base_fonts, &String.starts_with?(&1, "Helvetica"))
+      assert Enum.any?(base_fonts, &String.starts_with?(&1, "Courier"))
+      refute Enum.any?(base_fonts, &String.starts_with?(&1, "Times"))
+    end
   end
 end

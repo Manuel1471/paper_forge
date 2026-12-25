@@ -21,11 +21,12 @@ defmodule PaperForge.Import.CSS do
     padding padding-top padding-right padding-bottom padding-left
     margin margin-top margin-right margin-bottom margin-left
     border border-top border-right border-bottom border-left
-    border-color border-width border-style border-radius border-collapse
-    box-shadow opacity width max-width height
-    display visibility flex flex-direction flex-wrap flex-grow flex-basis
+    border-color border-width border-style border-radius border-collapse border-spacing
+    box-shadow box-sizing opacity width min-width max-width height min-height max-height
+    display visibility overflow white-space word-break overflow-wrap cursor table-layout
+    flex flex-direction flex-wrap flex-grow flex-basis
     justify-content align-items gap row-gap column-gap grid-template-columns
-    list-style-type object-fit object-position hyphens widows orphans
+    list-style list-style-type object-fit object-position hyphens widows orphans
     break-before break-after break-inside page-break-before page-break-after page-break-inside
     size
   ))
@@ -246,7 +247,7 @@ defmodule PaperForge.Import.CSS do
     border = parse_border_shorthand(styles["border"])
     font_size = parse_length(styles["font-size"])
 
-    []
+    [space_after: 0]
     |> put_box_background(styles["background"], styles["background-color"])
     |> put_box_padding(styles)
     |> maybe_put(:margin_top, margin_top)
@@ -256,8 +257,9 @@ defmodule PaperForge.Import.CSS do
     |> put_first_length(:border_radius, styles["border-radius"])
     |> put_box_shadow(styles["box-shadow"])
     |> put_opacity(styles["opacity"])
-    |> put_width(styles["width"])
+    |> put_box_width(styles["width"])
     |> put_length(:height, styles["height"])
+    |> put_length(:min_height, styles["min-height"])
     |> put_color(:color, styles["color"])
     |> put_font(styles["font-family"])
     |> put_length(:size, styles["font-size"])
@@ -303,6 +305,7 @@ defmodule PaperForge.Import.CSS do
         background background-color border border-top border-right border-bottom border-left
         border-color border-width border-radius box-shadow opacity
         padding padding-top padding-right padding-bottom padding-left
+        height min-height
         break-inside page-break-inside
       ),
       &Map.has_key?(styles, &1)
@@ -1177,6 +1180,24 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
+  defp put_box_width(options, nil), do: options
+
+  defp put_box_width(options, value) when value in ["100%", "100.0%"],
+    do: Keyword.put(options, :width, :content)
+
+  defp put_box_width(options, value) do
+    trimmed = String.trim(value)
+
+    if String.ends_with?(trimmed, "%") do
+      case parse_bare_float(String.trim_trailing(trimmed, "%")) do
+        pct when is_number(pct) and pct > 0 -> Keyword.put(options, :width, {:percent, pct})
+        _ -> options
+      end
+    else
+      put_length(options, :width, trimmed)
+    end
+  end
+
   defp put_width(options, nil), do: options
 
   defp put_width(options, value) when value in ["100%", "100.0%"],
@@ -1228,14 +1249,14 @@ defmodule PaperForge.Import.CSS do
 
     font =
       cond do
-        String.contains?(family, "times") or String.contains?(family, "serif") ->
-          :times_roman
-
-        String.contains?(family, "courier") or String.contains?(family, "monospace") ->
+        Enum.any?(~w(courier monospace), &String.contains?(family, &1)) ->
           :courier
 
-        String.contains?(family, "helvetica") or String.contains?(family, "sans-serif") ->
+        Enum.any?(~w(helvetica sans-serif arial inter system-ui), &String.contains?(family, &1)) ->
           :helvetica
+
+        Enum.any?(~w(times serif), &String.contains?(family, &1)) ->
+          :times_roman
 
         true ->
           nil

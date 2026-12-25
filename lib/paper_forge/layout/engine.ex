@@ -142,11 +142,7 @@ defmodule PaperForge.Layout.Engine do
             "visual children use local flow coordinates; page navigation and absolute x/y are unsupported"
     end
 
-    case Keyword.get(opts, :width, width) do
-      :content -> :ok
-      value when is_number(value) and value > 0 and value <= width -> :ok
-      _ -> raise ArgumentError, "child width exceeds its visual cell"
-    end
+    validate_local_width!(Keyword.get(opts, :width, width), width)
 
     %{
       block
@@ -154,6 +150,19 @@ defmodule PaperForge.Layout.Engine do
         children: Enum.map(block.children, &local_block!(&1, width))
     }
   end
+
+  defp validate_local_width!(:content, _width), do: :ok
+
+  defp validate_local_width!({:percent, pct}, _width)
+       when is_number(pct) and pct > 0 and pct <= 100,
+       do: :ok
+
+  defp validate_local_width!(value, width)
+       when is_number(value) and value > 0 and value <= width,
+       do: :ok
+
+  defp validate_local_width!(_value, _width),
+    do: raise(ArgumentError, "child width exceeds its visual cell")
 
   @doc false
   def render_fragment(page, placements, x, y, width, document) do
