@@ -255,7 +255,7 @@ defmodule PaperForge.Signature.Providers.OTP do
   end
 
   defp extract_leaf_info(leaf_der, cert_ders) do
-    cert = :public_key.pkix_decode_cert(leaf_der, :otp)
+    cert = :public_key.pkix_decode_cert(leaf_der, :plain)
     tbs = elem(cert, 1)
     serial = elem(tbs, 2)
     issuer_der = :public_key.der_encode(:Name, elem(tbs, 4))
