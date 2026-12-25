@@ -159,6 +159,9 @@ defmodule PaperForge.Import.CSS do
     "none" => :none
   }
 
+  @css_cache_table :paper_forge_css_cache
+  @css_cache_max_entries 256
+
   @spec parse(binary(), keyword()) :: {:ok, list()} | {:error, term()}
   def parse(source, options \\ []) when is_binary(source) do
     strict? = Keyword.get(options, :strict, true)
@@ -166,6 +169,74 @@ defmodule PaperForge.Import.CSS do
     source
     |> String.replace(~r{/\*.*?\*/}s, "")
     |> parse_stylesheet_blocks(strict?)
+  end
+
+  @doc false
+  @spec parse_and_index_cached(binary(), keyword()) ::
+          {:ok, map(), keyword()} | {:error, term()}
+  def parse_and_index_cached(css, options \\ []) when is_binary(css) do
+    strict? = Keyword.get(options, :strict, true)
+    table = ensure_css_cache_table()
+    key = {:erlang.phash2({css, strict?}), byte_size(css)}
+
+    case lookup_css_cache(table, key, css, strict?) do
+      {:hit, indexed, page_opts} ->
+        {:ok, indexed, page_opts}
+
+      :miss ->
+        parse_and_cache(table, key, css, strict?, options)
+    end
+  end
+
+  defp lookup_css_cache(table, key, css, strict?) do
+    case :ets.lookup(table, key) do
+      [{^key, ^css, ^strict?, indexed, page_opts}] -> {:hit, indexed, page_opts}
+      _ -> :miss
+    end
+  rescue
+    ArgumentError -> :miss
+  end
+
+  defp parse_and_cache(table, key, css, strict?, options) do
+    case parse(css, options) do
+      {:ok, rules} ->
+        indexed = index_rules(rules)
+        page_opts = page_options(rules)
+        maybe_insert_css_cache(table, {key, css, strict?, indexed, page_opts})
+        {:ok, indexed, page_opts}
+
+      error ->
+        error
+    end
+  end
+
+  defp maybe_insert_css_cache(table, entry) do
+    if :ets.info(table, :size) >= @css_cache_max_entries do
+      :ets.delete_all_objects(table)
+    end
+
+    :ets.insert(table, entry)
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp ensure_css_cache_table do
+    case :ets.whereis(@css_cache_table) do
+      :undefined -> create_css_cache_table()
+      _ref -> @css_cache_table
+    end
+  end
+
+  defp create_css_cache_table do
+    :ets.new(@css_cache_table, [
+      :named_table,
+      :public,
+      :set,
+      {:read_concurrency, true}
+    ])
+  rescue
+    ArgumentError -> @css_cache_table
   end
 
   @spec declarations(binary(), boolean()) :: {:ok, map()} | {:error, term()}
@@ -223,6 +294,7 @@ defmodule PaperForge.Import.CSS do
     initial = %{
       root_vars: %{},
       has_non_root_vars?: false,
+      needs_context?: false,
       by_id: %{},
       by_class: %{},
       by_tag: %{},
@@ -244,6 +316,7 @@ defmodule PaperForge.Import.CSS do
       root_vars: acc.root_vars,
       has_vars?: acc.has_non_root_vars? or has_root_vars?,
       has_non_root_vars?: acc.has_non_root_vars?,
+      needs_context?: acc.needs_context?,
       preresolved?: preresolve?,
       by_id: finalize_bucket_map(acc.by_id, preresolve?, acc.root_vars),
       by_class: finalize_bucket_map(acc.by_class, preresolve?, acc.root_vars),
@@ -268,14 +341,17 @@ defmodule PaperForge.Import.CSS do
   end
 
   defp index_single_rule(
-         {%{kind: :rule, ast: {:selector, subject, _chain, pseudo}} = rule, idx},
+         {%{kind: :rule, ast: {:selector, subject, chain, pseudo}} = rule, idx},
          acc
        ) do
     has_non_root_vars? =
       acc.has_non_root_vars? or has_custom_properties?(rule.normal) or
         has_custom_properties?(rule.important)
 
-    acc = %{acc | has_non_root_vars?: has_non_root_vars?}
+    needs_context? =
+      acc.needs_context? or chain != [] or compound_needs_context?(subject)
+
+    acc = %{acc | has_non_root_vars?: has_non_root_vars?, needs_context?: needs_context?}
 
     case pseudo do
       :before -> %{acc | before_rules: [{rule, idx} | acc.before_rules]}
@@ -298,11 +374,14 @@ defmodule PaperForge.Import.CSS do
 
   defp index_legacy_selector(trimmed, decls, rule, idx, acc) do
     case parse_selector(trimmed) do
-      {:selector, subject, _chain, nil} ->
+      {:selector, subject, chain, nil} ->
         has_non_root_vars? = acc.has_non_root_vars? or has_custom_properties?(decls)
 
+        needs_context? =
+          acc.needs_context? or chain != [] or compound_needs_context?(subject)
+
         bucket_selector_rule(
-          %{acc | has_non_root_vars?: has_non_root_vars?},
+          %{acc | has_non_root_vars?: has_non_root_vars?, needs_context?: needs_context?},
           subject,
           {rule, idx}
         )
@@ -311,6 +390,18 @@ defmodule PaperForge.Import.CSS do
         acc
     end
   end
+
+  defp compound_needs_context?(%{pseudos: pseudos}) do
+    Enum.any?(pseudos, &pseudo_needs_context?/1)
+  end
+
+  defp pseudo_needs_context?(:first_child), do: true
+  defp pseudo_needs_context?(:last_child), do: true
+  defp pseudo_needs_context?(:only_child), do: true
+  defp pseudo_needs_context?(:empty), do: true
+  defp pseudo_needs_context?({:nth_child, _, _}), do: true
+  defp pseudo_needs_context?({:not, inner}), do: compound_needs_context?(inner)
+  defp pseudo_needs_context?(_), do: false
 
   defp bucket_selector_rule(acc, %{ids: [id | _]}, entry) do
     %{acc | by_id: Map.update(acc.by_id, id, [entry], &[entry | &1])}
@@ -1117,9 +1208,13 @@ defmodule PaperForge.Import.CSS do
   end
 
   defp split_important(value) do
-    case Regex.run(~r/^(.*?)\s*!\s*important$/is, value, capture: :all_but_first) do
-      [clean] -> {String.trim(clean), true}
-      _ -> {value, false}
+    if :binary.match(value, "!") == :nomatch do
+      {value, false}
+    else
+      case Regex.run(~r/^(.*?)\s*!\s*important$/is, value, capture: :all_but_first) do
+        [clean] -> {String.trim(clean), true}
+        _ -> {value, false}
+      end
     end
   end
 

@@ -10,42 +10,12 @@ defmodule PaperForge.Import.HTML do
   """
 
   alias PaperForge.{Color, Flow, Page}
-  alias PaperForge.Import.{CSS, XML}
+  alias PaperForge.Import.{CSS, HTMLParser}
 
   @container_tags ~w(div section article header footer main aside nav figure dl details)
   @inline_tags ~w(strong b em i u s del sup sub mark a span code small q cite abbr time)
   @ignored_tags ~w(style script head title meta link)
   @visual_wrapper_keys ~w(border-top border-right border-bottom border-left border-radius box-shadow)
-
-  @html_entities %{
-    "&nbsp;" => " ",
-    "&middot;" => "·",
-    "&ndash;" => "–",
-    "&mdash;" => "—",
-    "&ldquo;" => "“",
-    "&rdquo;" => "”",
-    "&lsquo;" => "‘",
-    "&rsquo;" => "’",
-    "&laquo;" => "«",
-    "&raquo;" => "»",
-    "&copy;" => "©",
-    "&reg;" => "®",
-    "&trade;" => "™",
-    "&bull;" => "•",
-    "&hellip;" => "...",
-    "&euro;" => "€",
-    "&pound;" => "£",
-    "&yen;" => "¥",
-    "&times;" => "×",
-    "&deg;" => "°",
-    "&plusmn;" => "±",
-    "&sect;" => "§",
-    "&para;" => "¶",
-    "&rarr;" => "->",
-    "&larr;" => "<-",
-    "&uarr;" => "^",
-    "&darr;" => "v"
-  }
 
   @doc """
   Imports HTML and CSS into a `%PaperForge.Flow{}`.
@@ -63,13 +33,11 @@ defmodule PaperForge.Import.HTML do
   """
   @spec parse_document(binary(), keyword()) :: {:ok, Flow.t(), keyword()} | {:error, term()}
   def parse_document(source, options \\ []) when is_binary(source) do
-    wrapped = "<paperforge-root>#{preprocess_html(source)}</paperforge-root>"
-
-    with {:ok, root} <- scan(wrapped),
-         {:ok, rules} <- css_rules(root, options) do
-      nodes = root |> element_content() |> Enum.map(&normalize/1) |> enrich_nodes([])
-      page_options = rules |> CSS.page_options() |> finalize_page_options()
-      compile_flow(nodes, rules, page_options)
+    with {:ok, nodes} <- HTMLParser.parse(source),
+         {:ok, indexed, raw_page_options} <- css_index(nodes, options) do
+      prepared = if indexed.needs_context?, do: enrich_nodes(nodes, []), else: nodes
+      page_options = finalize_page_options(raw_page_options)
+      compile_flow(prepared, indexed, page_options)
     end
   end
 
@@ -82,13 +50,12 @@ defmodule PaperForge.Import.HTML do
       Enum.reduce(nodes, {[], 0, []}, fn node, {acc, idx, prev_siblings} ->
         if element_node?(node) do
           next_idx = idx + 1
-          classes = parse_classes(node.attrs["class"])
+          classes = Map.get(node, :classes, [])
           summary = node_summary(node, classes, next_idx, sibling_count)
           children = enrich_nodes(node.children, [summary | ancestors])
 
           enriched =
             node
-            |> Map.put(:classes, classes)
             |> Map.put(:children, children)
             |> Map.put(:index, next_idx)
             |> Map.put(:sibling_count, sibling_count)
@@ -116,25 +83,6 @@ defmodule PaperForge.Import.HTML do
       sibling_count: sibling_count,
       children_empty?: node_empty?(node)
     }
-  end
-
-  defp parse_classes(nil), do: []
-  defp parse_classes(""), do: []
-
-  defp parse_classes(str) when is_binary(str) do
-    parts =
-      if :binary.match(str, "\t") == :nomatch and :binary.match(str, "\n") == :nomatch and
-           :binary.match(str, "\r") == :nomatch do
-        :binary.split(str, " ", [:global, :trim_all])
-      else
-        :binary.split(str, [" ", "\t", "\n", "\r"], [:global, :trim_all])
-      end
-
-    case parts do
-      [] -> []
-      [single] -> [single]
-      many -> Enum.uniq(many)
-    end
   end
 
   defp node_empty?(%{children: children}) do
@@ -240,96 +188,47 @@ defmodule PaperForge.Import.HTML do
     end)
   end
 
-  # -- HTML scanning & normalization --
+  # -- Embedded CSS extraction --
 
-  defp preprocess_html(source) do
-    source
-    |> String.replace(~r/<!DOCTYPE[^>]*>/i, "")
-    |> String.replace(~r/<(hr|br)(\s[^>]*)?(?<!\/)>/i, "<\\1\\2/>")
-    |> replace_html_entities()
+  defp css_index(nodes, options) do
+    embedded = collect_style_css(nodes)
+    external = Keyword.get(options, :css, "")
+
+    combined =
+      case {embedded, external} do
+        {"", ext} -> ext
+        {emb, ""} -> emb
+        {emb, ext} -> emb <> "\n" <> ext
+      end
+
+    CSS.parse_and_index_cached(combined, strict: Keyword.get(options, :strict_css, true))
   end
 
-  defp replace_html_entities(source) do
-    if :binary.match(source, "&") == :nomatch do
-      source
-    else
-      Regex.replace(~r/&[a-z]+;/, source, &Map.get(@html_entities, &1, &1))
+  defp collect_style_css(nodes) do
+    case do_collect_styles(nodes, []) do
+      [] -> ""
+      [single] -> single
+      many -> many |> Enum.reverse() |> Enum.join("\n")
     end
   end
 
-  defp scan(source) do
-    {:ok, XML.parse!(source)}
-  rescue
-    _ -> {:error, :invalid_html}
-  catch
-    :exit, _ -> {:error, :invalid_html}
+  defp do_collect_styles([], acc), do: acc
+
+  defp do_collect_styles([%{tag: "style", children: children} | rest], acc) do
+    text = Enum.map_join(children, "", &Map.get(&1, :text, ""))
+    do_collect_styles(rest, [text | acc])
   end
 
-  defp css_rules(root, options) do
-    embedded =
-      root
-      |> element_content()
-      |> collect_elements(:style)
-      |> Enum.map_join("\n", &element_text/1)
+  defp do_collect_styles([%{children: []} | rest], acc), do: do_collect_styles(rest, acc)
 
-    external = Keyword.get(options, :css, "")
-    CSS.parse(embedded <> "\n" <> external, strict: Keyword.get(options, :strict_css, true))
-  end
-
-  defp normalize({:xmlText, _parents, _pos, _language, value, _type}) do
-    %{tag: "#text", attrs: %{}, children: [], text: to_string(value), raw: nil}
-  end
-
-  defp normalize({:xmlElement, name, _, _, _, _, _, _, _, _, _, _} = element) do
-    tag = name |> to_string() |> String.downcase()
-
-    %{
-      tag: tag,
-      attrs: attributes(element),
-      children: element |> element_content() |> Enum.map(&normalize/1),
-      text: nil,
-      raw: if(tag == "svg", do: XML.serialize(element), else: nil)
-    }
-  end
-
-  defp normalize(_), do: %{tag: "#text", attrs: %{}, children: [], text: "", raw: nil}
-
-  defp attributes({:xmlElement, _, _, _, _, _, _, attributes, _, _, _, _}) do
-    Map.new(attributes, fn {:xmlAttribute, name, _, _, _, _, _, _, value, _} ->
-      {name |> to_string() |> String.downcase(), to_string(value)}
-    end)
-  end
-
-  defp element_content({:xmlElement, _, _, _, _, _, _, _, content, _, _, _}), do: content
-  defp element_content(_), do: []
-
-  defp collect_elements(nodes, name) do
-    Enum.flat_map(nodes, fn
-      {:xmlElement, elem_name, _, _, _, _, _, _, _, _, _, _} = element ->
-        if elem_name == name or to_string(elem_name) == to_string(name) do
-          [element]
-        else
-          collect_elements(element_content(element), name)
-        end
-
-      _ ->
-        []
-    end)
-  end
-
-  defp element_text(element) do
-    element
-    |> element_content()
-    |> Enum.map_join("", fn
-      {:xmlText, _, _, _, value, _} -> to_string(value)
-      child -> element_text(child)
-    end)
+  defp do_collect_styles([%{children: children} | rest], acc) do
+    acc = do_collect_styles(children, acc)
+    do_collect_styles(rest, acc)
   end
 
   # -- Flow compilation --
 
-  defp compile_flow(nodes, rules, page_options) do
-    indexed = CSS.index_rules(rules)
+  defp compile_flow(nodes, indexed, page_options) do
     flow = render_nodes(Flow.new(), nodes, indexed, %{})
     {:ok, flow, page_options}
   rescue
@@ -351,7 +250,7 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp render_node(flow, %{tag: "#text", text: value}, _rules, inherited, _item_mode?) do
-    trimmed = value |> String.replace(~r/\s+/, " ") |> String.trim()
+    trimmed = collapse_and_trim(value)
 
     if trimmed == "" do
       flow
@@ -742,8 +641,7 @@ defmodule PaperForge.Import.HTML do
       text =
         children
         |> Enum.map_join("", &plain_text/1)
-        |> String.replace(~r/\s+/, " ")
-        |> String.trim()
+        |> collapse_and_trim()
         |> apply_text_transform(styles["text-transform"])
 
       if text == "", do: flow, else: Flow.paragraph(flow, text, opts)
@@ -861,7 +759,7 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp collect_runs(%{tag: "#text", text: value}, _rules, _inherited, run_opts, _base_size) do
-    collapsed = String.replace(value, ~r/\s+/, " ")
+    collapsed = collapse_whitespace(value)
 
     if collapsed == "" do
       []
@@ -1162,8 +1060,7 @@ defmodule PaperForge.Import.HTML do
     inner =
       node.children
       |> Enum.map_join("", &plain_text/1)
-      |> String.replace(~r/\s+/, " ")
-      |> String.trim()
+      |> collapse_and_trim()
 
     "“" <> inner <> "”"
   end
@@ -1171,8 +1068,7 @@ defmodule PaperForge.Import.HTML do
   defp plain_text(node) do
     node.children
     |> Enum.map_join("", &plain_text/1)
-    |> String.replace(~r/\s+/, " ")
-    |> String.trim()
+    |> collapse_and_trim()
   end
 
   defp styled_text(node, styles) do
@@ -1189,8 +1085,67 @@ defmodule PaperForge.Import.HTML do
 
   defp apply_text_transform(value, _), do: value
 
-  defp whitespace_text?(%{tag: "#text", text: value}), do: String.trim(value) == ""
+  defp whitespace_text?(%{tag: "#text", text: value}), do: ascii_blank?(value)
   defp whitespace_text?(_), do: false
+
+  defp ascii_blank?(""), do: true
+
+  defp ascii_blank?(<<ch, rest::binary>>) when ch in [?\s, ?\t, ?\n, ?\r, ?\f, ?\v],
+    do: ascii_blank?(rest)
+
+  defp ascii_blank?(_), do: false
+
+  defp collapse_and_trim(value) when is_binary(value) do
+    if ascii_blank?(value) do
+      ""
+    else
+      value |> collapse_whitespace() |> trim_ascii_space()
+    end
+  end
+
+  defp collapse_whitespace(bin) when is_binary(bin) do
+    if needs_ws_collapse?(bin, false) do
+      bin |> do_collapse_ws(false, []) |> Enum.reverse() |> IO.iodata_to_binary()
+    else
+      bin
+    end
+  end
+
+  defp needs_ws_collapse?("", _prev_space?), do: false
+
+  defp needs_ws_collapse?(<<ch, _::binary>>, _prev_space?)
+       when ch in [?\n, ?\r, ?\t, ?\f, ?\v],
+       do: true
+
+  defp needs_ws_collapse?(<<?\s, _::binary>>, true), do: true
+  defp needs_ws_collapse?(<<?\s, rest::binary>>, false), do: needs_ws_collapse?(rest, true)
+
+  defp needs_ws_collapse?(<<_ch, rest::binary>>, _prev_space?),
+    do: needs_ws_collapse?(rest, false)
+
+  defp do_collapse_ws("", _in_ws?, acc), do: acc
+
+  defp do_collapse_ws(<<ch, rest::binary>>, true, acc)
+       when ch in [?\s, ?\t, ?\n, ?\r, ?\f, ?\v] do
+    do_collapse_ws(rest, true, acc)
+  end
+
+  defp do_collapse_ws(<<ch, rest::binary>>, false, acc)
+       when ch in [?\s, ?\t, ?\n, ?\r, ?\f, ?\v] do
+    do_collapse_ws(rest, true, [" " | acc])
+  end
+
+  defp do_collapse_ws(<<ch, rest::binary>>, _in_ws?, acc) do
+    do_collapse_ws(rest, false, [<<ch>> | acc])
+  end
+
+  defp trim_ascii_space(""), do: ""
+  defp trim_ascii_space(<<" ", rest::binary>>), do: trim_ascii_space(rest)
+
+  defp trim_ascii_space(bin) do
+    size = byte_size(bin)
+    if :binary.at(bin, size - 1) == ?\s, do: binary_part(bin, 0, size - 1), else: bin
+  end
 
   defp break_before?(styles),
     do: styles["page-break-before"] == "always" or styles["break-before"] in ["page", "always"]
