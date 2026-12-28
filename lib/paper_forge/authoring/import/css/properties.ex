@@ -165,41 +165,41 @@ defmodule PaperForge.Import.CSS.Properties do
   def to_options(styles, options) do
     px_ratio = Values.extract_px_ratio(options)
     custom_fonts = Keyword.get(options, :custom_fonts, %{})
-    bg_value = styles["background-color"] || styles["background"]
+    bg_value = :maps.get("background-color", styles, nil) || :maps.get("background", styles, nil)
     {margin_top, margin_bottom} = Values.parse_vertical_margins(styles, px_ratio)
-    font_size = Values.do_parse_length(styles["font-size"], 10.0, px_ratio)
+    font_size = Values.do_parse_length(:maps.get("font-size", styles, nil), 10.0, px_ratio)
 
     []
-    |> cons_color(:color, styles["color"])
+    |> cons_color(:color, :maps.get("color", styles, nil))
     |> cons_color(:fill_color, bg_value)
     |> maybe_cons(:size, font_size)
     |> maybe_cons(:space_before, margin_top)
     |> maybe_cons(:space_after, margin_bottom)
-    |> cons_width(styles["width"], styles["max-width"], px_ratio)
-    |> cons_length(:height, styles["height"], px_ratio)
-    |> cons_first_length(:padding, styles["padding"], px_ratio)
-    |> cons_line_height(styles["line-height"], font_size, px_ratio)
+    |> cons_width(:maps.get("width", styles, nil), :maps.get("max-width", styles, nil), px_ratio)
+    |> cons_length(:height, :maps.get("height", styles, nil), px_ratio)
+    |> cons_first_length(:padding, :maps.get("padding", styles, nil), px_ratio)
+    |> cons_line_height(:maps.get("line-height", styles, nil), font_size, px_ratio)
     |> cons_options_border(styles, px_ratio)
-    |> cons_font(styles["font-family"], custom_fonts)
-    |> cons_fit(styles["object-fit"])
-    |> put_object_position(styles["object-position"])
-    |> cons_boolean(:hyphenate, styles["hyphens"], "auto")
+    |> cons_font(:maps.get("font-family", styles, nil), custom_fonts)
+    |> cons_fit(:maps.get("object-fit", styles, nil))
+    |> put_object_position(:maps.get("object-position", styles, nil))
+    |> cons_boolean(:hyphenate, :maps.get("hyphens", styles, nil), "auto")
     |> cons_boolean(
       :keep_together,
-      styles["break-inside"] || styles["page-break-inside"],
+      :maps.get("break-inside", styles, nil) || :maps.get("page-break-inside", styles, nil),
       "avoid"
     )
-    |> cons_integer(:min_lines_at_top, styles["widows"])
-    |> cons_integer(:min_lines_at_bottom, styles["orphans"])
-    |> cons_enum(:weight, styles["font-weight"], @font_weight_values)
-    |> cons_enum(:style, styles["font-style"], @font_style_values)
+    |> cons_integer(:min_lines_at_top, :maps.get("widows", styles, nil))
+    |> cons_integer(:min_lines_at_bottom, :maps.get("orphans", styles, nil))
+    |> cons_enum(:weight, :maps.get("font-weight", styles, nil), @font_weight_values)
+    |> cons_enum(:style, :maps.get("font-style", styles, nil), @font_style_values)
     |> put_align_valign(styles)
-    |> cons_text_decoration(styles["text-decoration"])
-    |> cons_enum(:text_overflow, styles["text-overflow"], @text_overflow_values)
-    |> cons_length(:word_spacing, styles["word-spacing"], px_ratio)
-    |> cons_enum(:white_space, styles["white-space"], @white_space_values)
-    |> cons_text_indent(styles["text-indent"], font_size, px_ratio)
-    |> cons_grid_col_span(styles["grid-column"])
+    |> cons_text_decoration(:maps.get("text-decoration", styles, nil))
+    |> cons_enum(:text_overflow, :maps.get("text-overflow", styles, nil), @text_overflow_values)
+    |> cons_length(:word_spacing, :maps.get("word-spacing", styles, nil), px_ratio)
+    |> cons_enum(:white_space, :maps.get("white-space", styles, nil), @white_space_values)
+    |> cons_text_indent(:maps.get("text-indent", styles, nil), font_size, px_ratio)
+    |> cons_grid_col_span(:maps.get("grid-column", styles, nil))
   end
 
   @spec inline_options(map(), keyword()) :: keyword()
@@ -211,13 +211,16 @@ defmodule PaperForge.Import.CSS.Properties do
     custom_fonts = Keyword.get(options, :custom_fonts, %{})
 
     []
-    |> cons_color(:color, styles["color"])
-    |> cons_length(:size, styles["font-size"], px_ratio)
-    |> cons_font(styles["font-family"], custom_fonts)
-    |> cons_enum(:weight, styles["font-weight"], @font_weight_values)
-    |> cons_enum(:style, styles["font-style"], @font_style_values)
-    |> cons_text_decoration(styles["text-decoration"])
-    |> cons_color(:background_color, styles["background-color"] || styles["background"])
+    |> cons_color(:color, :maps.get("color", styles, nil))
+    |> cons_length(:size, :maps.get("font-size", styles, nil), px_ratio)
+    |> cons_font(:maps.get("font-family", styles, nil), custom_fonts)
+    |> cons_enum(:weight, :maps.get("font-weight", styles, nil), @font_weight_values)
+    |> cons_enum(:style, :maps.get("font-style", styles, nil), @font_style_values)
+    |> cons_text_decoration(:maps.get("text-decoration", styles, nil))
+    |> cons_color(
+      :background_color,
+      :maps.get("background-color", styles, nil) || :maps.get("background", styles, nil)
+    )
   end
 
   @spec vertical_margins(map(), keyword()) :: {float() | nil, float() | nil}
@@ -236,12 +239,16 @@ defmodule PaperForge.Import.CSS.Properties do
     custom_fonts = Keyword.get(options, :custom_fonts, %{})
     {margin_top, margin_bottom} = Values.parse_vertical_margins(styles, px_ratio)
     {gap, row_gap} = Values.parse_gaps(styles, px_ratio)
-    font_size = Values.do_parse_length(styles["font-size"], 10.0, px_ratio)
+    font_size = Values.do_parse_length(:maps.get("font-size", styles, nil), 10.0, px_ratio)
 
     [space_after: 0]
     |> cons_box_background(styles)
-    |> cons_enum(:background_size, styles["background-size"], @background_size_values)
-    |> cons_background_position(styles["background-position"])
+    |> cons_enum(
+      :background_size,
+      :maps.get("background-size", styles, nil),
+      @background_size_values
+    )
+    |> cons_background_position(:maps.get("background-position", styles, nil))
     |> cons_box_padding(styles, px_ratio)
     |> maybe_cons(:margin_top, margin_top)
     |> maybe_cons(:margin_bottom, margin_bottom)
@@ -249,39 +256,43 @@ defmodule PaperForge.Import.CSS.Properties do
     |> cons_box_border(styles, px_ratio)
     |> cons_side_borders(styles, px_ratio)
     |> cons_border_radius(styles, px_ratio)
-    |> cons_box_shadow(styles["box-shadow"], px_ratio)
-    |> cons_opacity(styles["opacity"])
-    |> cons_transform_rotate(styles["transform"])
-    |> cons_box_width(styles["width"], styles["display"], px_ratio)
-    |> cons_length_or_percent(:min_width, styles["min-width"], px_ratio)
-    |> cons_length_or_percent(:max_width, styles["max-width"], px_ratio)
+    |> cons_box_shadow(:maps.get("box-shadow", styles, nil), px_ratio)
+    |> cons_opacity(:maps.get("opacity", styles, nil))
+    |> cons_transform_rotate(:maps.get("transform", styles, nil))
+    |> cons_box_width(
+      :maps.get("width", styles, nil),
+      :maps.get("display", styles, nil),
+      px_ratio
+    )
+    |> cons_length_or_percent(:min_width, :maps.get("min-width", styles, nil), px_ratio)
+    |> cons_length_or_percent(:max_width, :maps.get("max-width", styles, nil), px_ratio)
     |> cons_position_options(styles, px_ratio)
-    |> cons_length(:height, styles["height"], px_ratio)
-    |> cons_length(:min_height, styles["min-height"], px_ratio)
-    |> cons_length(:max_height, styles["max-height"], px_ratio)
-    |> cons_enum(:overflow, styles["overflow"], @overflow_values)
-    |> cons_enum(:text_overflow, styles["text-overflow"], @text_overflow_values)
-    |> cons_enum(:white_space, styles["white-space"], @white_space_values)
-    |> cons_color(:color, styles["color"])
-    |> cons_font(styles["font-family"], custom_fonts)
+    |> cons_length(:height, :maps.get("height", styles, nil), px_ratio)
+    |> cons_length(:min_height, :maps.get("min-height", styles, nil), px_ratio)
+    |> cons_length(:max_height, :maps.get("max-height", styles, nil), px_ratio)
+    |> cons_enum(:overflow, :maps.get("overflow", styles, nil), @overflow_values)
+    |> cons_enum(:text_overflow, :maps.get("text-overflow", styles, nil), @text_overflow_values)
+    |> cons_enum(:white_space, :maps.get("white-space", styles, nil), @white_space_values)
+    |> cons_color(:color, :maps.get("color", styles, nil))
+    |> cons_font(:maps.get("font-family", styles, nil), custom_fonts)
     |> maybe_cons(:size, font_size)
-    |> cons_line_height(styles["line-height"], font_size, px_ratio)
+    |> cons_line_height(:maps.get("line-height", styles, nil), font_size, px_ratio)
     |> cons_boolean(
       :keep_together,
-      styles["break-inside"] || styles["page-break-inside"],
+      :maps.get("break-inside", styles, nil) || :maps.get("page-break-inside", styles, nil),
       "avoid"
     )
     |> maybe_cons(:gap, gap)
     |> maybe_cons(:row_gap, row_gap)
-    |> cons_flex_wrap(styles["flex-wrap"])
-    |> cons_enum(:justify, styles["justify-content"], @justify_values)
-    |> cons_enum(:valign, styles["align-items"], @align_items_values)
-    |> cons_enum(:align_self, styles["align-self"], @align_self_values)
-    |> cons_grid_col_span(styles["grid-column"])
-    |> cons_grid_row_span(styles["grid-row"])
-    |> cons_grid_area(styles["grid-area"])
-    |> cons_grid_row_heights(styles["grid-template-rows"], px_ratio)
-    |> cons_grid_areas(styles["grid-template-areas"])
+    |> cons_flex_wrap(:maps.get("flex-wrap", styles, nil))
+    |> cons_enum(:justify, :maps.get("justify-content", styles, nil), @justify_values)
+    |> cons_enum(:valign, :maps.get("align-items", styles, nil), @align_items_values)
+    |> cons_enum(:align_self, :maps.get("align-self", styles, nil), @align_self_values)
+    |> cons_grid_col_span(:maps.get("grid-column", styles, nil))
+    |> cons_grid_row_span(:maps.get("grid-row", styles, nil))
+    |> cons_grid_area(:maps.get("grid-area", styles, nil))
+    |> cons_grid_row_heights(:maps.get("grid-template-rows", styles, nil), px_ratio)
+    |> cons_grid_areas(:maps.get("grid-template-areas", styles, nil))
   end
 
   @spec has_box_styling?(map()) :: boolean()
@@ -317,12 +328,12 @@ defmodule PaperForge.Import.CSS.Properties do
 
     to_options(table, options)
     |> rename_option(:fill_color, :body_fill_color)
-    |> put_color(:stroke_color, table["border-color"])
-    |> put_length(:line_width, table["border-width"], px_ratio)
-    |> put_border_style(table["border-style"])
-    |> put_first_length(:border_spacing, table["border-spacing"], px_ratio)
+    |> put_color(:stroke_color, :maps.get("border-color", table, nil))
+    |> put_length(:line_width, :maps.get("border-width", table, nil), px_ratio)
+    |> put_border_style(:maps.get("border-style", table, nil))
+    |> put_first_length(:border_spacing, :maps.get("border-spacing", table, nil), px_ratio)
     |> put_color(:header_fill_color, background_value(header))
-    |> put_color(:header_color, header["color"])
+    |> put_color(:header_color, :maps.get("color", header, nil))
     |> put_color(:body_fill_color, background_value(cell))
     |> put_color(:stripe_fill_color, background_value(stripe))
     |> put_first_length(:padding, first_style([cell, header, table], "padding"), px_ratio)
@@ -335,7 +346,8 @@ defmodule PaperForge.Import.CSS.Properties do
     |> put_enum(:cell_valign, first_style([cell, header], "vertical-align"), @valign_values)
   end
 
-  defp background_value(styles), do: styles["background-color"] || styles["background"]
+  defp background_value(styles),
+    do: :maps.get("background-color", styles, nil) || :maps.get("background", styles, nil)
 
   defp first_style(style_maps, key) do
     Enum.find_value(style_maps, &Map.get(&1, key))
@@ -396,10 +408,10 @@ defmodule PaperForge.Import.CSS.Properties do
   end
 
   defp cons_options_border(options, styles, px_ratio) do
-    raw_border = styles["border"]
-    border_color = styles["border-color"]
-    border_width = styles["border-width"]
-    border_style = styles["border-style"]
+    raw_border = :maps.get("border", styles, nil)
+    border_color = :maps.get("border-color", styles, nil)
+    border_width = :maps.get("border-width", styles, nil)
+    border_style = :maps.get("border-style", styles, nil)
 
     if is_nil(raw_border) and is_nil(border_color) and is_nil(border_width) and
          is_nil(border_style) do
@@ -421,10 +433,10 @@ defmodule PaperForge.Import.CSS.Properties do
   end
 
   defp cons_box_border(options, styles, px_ratio) do
-    raw_border = styles["border"]
-    style_val = styles["border-style"]
-    width_val = styles["border-width"]
-    color_val = styles["border-color"]
+    raw_border = :maps.get("border", styles, nil)
+    style_val = :maps.get("border-style", styles, nil)
+    width_val = :maps.get("border-width", styles, nil)
+    color_val = :maps.get("border-color", styles, nil)
 
     if is_nil(raw_border) and is_nil(style_val) and is_nil(width_val) and is_nil(color_val) do
       options
@@ -472,10 +484,10 @@ defmodule PaperForge.Import.CSS.Properties do
 
   defp cons_side_borders(options, styles, px_ratio) do
     options
-    |> maybe_cons_side_border(:border_top, styles["border-top"], px_ratio)
-    |> maybe_cons_side_border(:border_right, styles["border-right"], px_ratio)
-    |> maybe_cons_side_border(:border_bottom, styles["border-bottom"], px_ratio)
-    |> maybe_cons_side_border(:border_left, styles["border-left"], px_ratio)
+    |> maybe_cons_side_border(:border_top, :maps.get("border-top", styles, nil), px_ratio)
+    |> maybe_cons_side_border(:border_right, :maps.get("border-right", styles, nil), px_ratio)
+    |> maybe_cons_side_border(:border_bottom, :maps.get("border-bottom", styles, nil), px_ratio)
+    |> maybe_cons_side_border(:border_left, :maps.get("border-left", styles, nil), px_ratio)
   end
 
   defp maybe_cons_side_border(options, _opt_key, nil, _px_ratio), do: options
@@ -583,9 +595,9 @@ defmodule PaperForge.Import.CSS.Properties do
   end
 
   defp cons_box_background(options, styles) do
-    background = styles["background"]
-    bg_color = styles["background-color"]
-    bg_image = styles["background-image"]
+    background = :maps.get("background", styles, nil)
+    bg_color = :maps.get("background-color", styles, nil)
+    bg_image = :maps.get("background-image", styles, nil)
 
     cons_bg_image_or_gradient(options, bg_image, background, bg_color)
   end
@@ -619,16 +631,16 @@ defmodule PaperForge.Import.CSS.Properties do
 
   defp cons_box_padding(options, styles, px_ratio) do
     options =
-      case styles["padding"] do
+      case :maps.get("padding", styles, nil) do
         nil -> options
         pad -> cons_padding_shorthand(options, pad, px_ratio)
       end
 
     options
-    |> cons_length(:padding_top, styles["padding-top"], px_ratio)
-    |> cons_length(:padding_right, styles["padding-right"], px_ratio)
-    |> cons_length(:padding_bottom, styles["padding-bottom"], px_ratio)
-    |> cons_length(:padding_left, styles["padding-left"], px_ratio)
+    |> cons_length(:padding_top, :maps.get("padding-top", styles, nil), px_ratio)
+    |> cons_length(:padding_right, :maps.get("padding-right", styles, nil), px_ratio)
+    |> cons_length(:padding_bottom, :maps.get("padding-bottom", styles, nil), px_ratio)
+    |> cons_length(:padding_left, :maps.get("padding-left", styles, nil), px_ratio)
   end
 
   defp cons_padding_shorthand(options, pad, px_ratio) do
@@ -642,13 +654,13 @@ defmodule PaperForge.Import.CSS.Properties do
 
   defp cons_border_radius(options, styles, px_ratio) do
     {base_tl, base_tr, base_br, base_bl} =
-      Values.parse_border_radius_shorthand(styles["border-radius"], px_ratio)
+      Values.parse_border_radius_shorthand(:maps.get("border-radius", styles, nil), px_ratio)
 
     corners = [
-      corner_radius(styles["border-top-left-radius"], base_tl, px_ratio),
-      corner_radius(styles["border-top-right-radius"], base_tr, px_ratio),
-      corner_radius(styles["border-bottom-right-radius"], base_br, px_ratio),
-      corner_radius(styles["border-bottom-left-radius"], base_bl, px_ratio)
+      corner_radius(:maps.get("border-top-left-radius", styles, nil), base_tl, px_ratio),
+      corner_radius(:maps.get("border-top-right-radius", styles, nil), base_tr, px_ratio),
+      corner_radius(:maps.get("border-bottom-right-radius", styles, nil), base_br, px_ratio),
+      corner_radius(:maps.get("border-bottom-left-radius", styles, nil), base_bl, px_ratio)
     ]
 
     if Enum.all?(corners, &is_nil/1) do
@@ -672,9 +684,11 @@ defmodule PaperForge.Import.CSS.Properties do
   defp cons_auto_margin_align(options, styles)
        when is_map_key(styles, "margin") or is_map_key(styles, "margin-left") or
               is_map_key(styles, "margin-right") do
-    {shorthand_left, shorthand_right} = Values.parse_margin_horizontal_tokens(styles["margin"])
-    left_auto? = auto_token?(styles["margin-left"] || shorthand_left)
-    right_auto? = auto_token?(styles["margin-right"] || shorthand_right)
+    {shorthand_left, shorthand_right} =
+      Values.parse_margin_horizontal_tokens(:maps.get("margin", styles, nil))
+
+    left_auto? = auto_token?(:maps.get("margin-left", styles, nil) || shorthand_left)
+    right_auto? = auto_token?(:maps.get("margin-right", styles, nil) || shorthand_right)
 
     cond do
       left_auto? and right_auto? -> [{:align, :center} | options]
@@ -771,10 +785,10 @@ defmodule PaperForge.Import.CSS.Properties do
        when is_binary(pos) do
     if pos == "absolute" or String.downcase(String.trim(pos)) == "absolute" do
       [{:position, :absolute} | options]
-      |> cons_length(:top, styles["top"], px_ratio)
-      |> cons_length(:right, styles["right"], px_ratio)
-      |> cons_length(:bottom, styles["bottom"], px_ratio)
-      |> cons_length(:left, styles["left"], px_ratio)
+      |> cons_length(:top, :maps.get("top", styles, nil), px_ratio)
+      |> cons_length(:right, :maps.get("right", styles, nil), px_ratio)
+      |> cons_length(:bottom, :maps.get("bottom", styles, nil), px_ratio)
+      |> cons_length(:left, :maps.get("left", styles, nil), px_ratio)
     else
       options
     end
@@ -804,12 +818,12 @@ defmodule PaperForge.Import.CSS.Properties do
   defp put_align_valign(options, styles) do
     if Map.has_key?(styles, "object-position") do
       options
-      |> put_enum(:align, styles["text-align"], @text_align_values)
-      |> put_enum(:valign, styles["vertical-align"], @valign_values)
+      |> put_enum(:align, :maps.get("text-align", styles, nil), @text_align_values)
+      |> put_enum(:valign, :maps.get("vertical-align", styles, nil), @valign_values)
     else
       options
-      |> cons_enum(:align, styles["text-align"], @text_align_values)
-      |> cons_enum(:valign, styles["vertical-align"], @valign_values)
+      |> cons_enum(:align, :maps.get("text-align", styles, nil), @text_align_values)
+      |> cons_enum(:valign, :maps.get("vertical-align", styles, nil), @valign_values)
     end
   end
 

@@ -29,7 +29,7 @@ defmodule PaperForge.Import.CSS.PageRules do
     built_variants = build_page_variants(page_variants, vars, px_ratio)
 
     []
-    |> put_page_size(page_styles["size"], px_ratio)
+    |> put_page_size(:maps.get("size", page_styles, nil), px_ratio)
     |> put_page_margins(page_styles, px_ratio)
     |> put_page_margin_boxes(margin_boxes)
     |> put_page_variants(built_variants)
@@ -79,7 +79,12 @@ defmodule PaperForge.Import.CSS.PageRules do
   defp merge_page_margin_boxes(box_acc, boxes, vars) do
     Enum.reduce(boxes, box_acc, fn {box_key, box_decls}, acc ->
       resolved = Cascade.resolve_style_vars(box_decls, vars)
-      entry = %{content: parse_page_content(resolved["content"]), styles: resolved}
+
+      entry = %{
+        content: parse_page_content(:maps.get("content", resolved, nil)),
+        styles: resolved
+      }
+
       Map.put(acc, box_key, entry)
     end)
   end
@@ -93,7 +98,7 @@ defmodule PaperForge.Import.CSS.PageRules do
 
       variant_map =
         []
-        |> put_page_size(resolved["size"], px_ratio)
+        |> put_page_size(:maps.get("size", resolved, nil), px_ratio)
         |> put_page_margins(resolved, px_ratio)
         |> put_page_margin_boxes(boxes)
         |> Map.new()
@@ -104,10 +109,10 @@ defmodule PaperForge.Import.CSS.PageRules do
 
   defp build_font_face(decls) do
     %{}
-    |> maybe_put_map(:family, Values.strip_quotes_or_nil(decls["font-family"]))
-    |> maybe_put_map(:src, extract_font_src(decls["src"]))
-    |> maybe_put_map(:weight, decls["font-weight"])
-    |> maybe_put_map(:style, decls["font-style"])
+    |> maybe_put_map(:family, Values.strip_quotes_or_nil(:maps.get("font-family", decls, nil)))
+    |> maybe_put_map(:src, extract_font_src(:maps.get("src", decls, nil)))
+    |> maybe_put_map(:weight, :maps.get("font-weight", decls, nil))
+    |> maybe_put_map(:style, :maps.get("font-style", decls, nil))
   end
 
   defp maybe_put_map(map, _key, nil), do: map

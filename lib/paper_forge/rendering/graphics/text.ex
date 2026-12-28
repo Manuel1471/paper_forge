@@ -166,12 +166,13 @@ defmodule PaperForge.Graphics.Text do
         text,
         x,
         y,
-        {font, nil, resource_name},
+        {font, font_instance, resource_name},
         size,
         %Color{space: :gray, components: [0]},
         {_width, :left, :ltr}
       )
-      when font in @win_ansi_fonts do
+      when font in @win_ansi_fonts and
+             (is_nil(font_instance) or font_instance.kind == :builtin) do
     if plain_pdf_ascii?(text) do
       [
         "q\n0 g\nBT\n/",
@@ -551,17 +552,26 @@ defmodule PaperForge.Graphics.Text do
     end
   end
 
-  defp plain_pdf_ascii?(<<a, b, c, d, rest::binary>>)
-       when is_plain_pdf_ascii(a) and is_plain_pdf_ascii(b) and
-              is_plain_pdf_ascii(c) and is_plain_pdf_ascii(d),
-       do: plain_pdf_ascii?(rest)
+  @doc false
+  @spec plain_pdf_ascii?(binary()) :: boolean()
+  def plain_pdf_ascii?(<<a, b, c, d, e, f, g, h, rest::binary>>)
+      when is_plain_pdf_ascii(a) and is_plain_pdf_ascii(b) and
+             is_plain_pdf_ascii(c) and is_plain_pdf_ascii(d) and
+             is_plain_pdf_ascii(e) and is_plain_pdf_ascii(f) and
+             is_plain_pdf_ascii(g) and is_plain_pdf_ascii(h),
+      do: plain_pdf_ascii?(rest)
 
-  defp plain_pdf_ascii?(<<byte, rest::binary>>)
-       when is_plain_pdf_ascii(byte),
-       do: plain_pdf_ascii?(rest)
+  def plain_pdf_ascii?(<<a, b, c, d, rest::binary>>)
+      when is_plain_pdf_ascii(a) and is_plain_pdf_ascii(b) and
+             is_plain_pdf_ascii(c) and is_plain_pdf_ascii(d),
+      do: plain_pdf_ascii?(rest)
 
-  defp plain_pdf_ascii?(<<>>), do: true
-  defp plain_pdf_ascii?(_binary), do: false
+  def plain_pdf_ascii?(<<byte, rest::binary>>)
+      when is_plain_pdf_ascii(byte),
+      do: plain_pdf_ascii?(rest)
+
+  def plain_pdf_ascii?(<<>>), do: true
+  def plain_pdf_ascii?(_binary), do: false
 
   defp calculate_x(_text, x, _width, :left, _font, _size), do: x
 

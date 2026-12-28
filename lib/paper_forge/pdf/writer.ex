@@ -58,16 +58,14 @@ defmodule PaperForge.Writer do
     {
       object_section,
       entries,
-      next_offset
+      next_offset,
+      maximum_object_id
     } =
       encode_objects(
         objects,
         byte_size(header),
         security
       )
-
-    maximum_object_id =
-      maximum_object_id(objects)
 
     cross_reference =
       encode_cross_reference(entries)
@@ -282,6 +280,9 @@ defmodule PaperForge.Writer do
     {:error, reason}
   end
 
+  defp pdf_header(%Document{pdf_version: "1.4"}), do: "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"
+  defp pdf_header(%Document{pdf_version: "1.7"}), do: "%PDF-1.7\n%\xE2\xE3\xCF\xD3\n"
+
   defp pdf_header(%Document{} = document) do
     IO.iodata_to_binary([
       "%PDF-",
@@ -292,22 +293,23 @@ defmodule PaperForge.Writer do
   end
 
   defp encode_objects(objects, initial_offset, security) do
-    {encoded_objects, entries, next_offset, _prev_id, sorted?} =
+    {encoded_objects, entries, next_offset, _prev_id, sorted?, max_id} =
       Enum.reduce(
         objects,
-        {[], [], initial_offset, 0, true},
-        fn object, {encoded_objects, entries, current_offset, prev_id, sorted?} ->
+        {[], [], initial_offset, 0, true, 0},
+        fn object, {encoded_objects, entries, current_offset, prev_id, sorted?, max_id} ->
           encoded_object = encode_object(object, security)
           updated_offset = current_offset + IO.iodata_length(encoded_object)
           next_entries = [{object.id, current_offset, object.generation} | entries]
           next_sorted? = sorted? and object.id > prev_id
+          next_max_id = if object.id > max_id, do: object.id, else: max_id
 
           {[encoded_object | encoded_objects], next_entries, updated_offset, object.id,
-           next_sorted?}
+           next_sorted?, next_max_id}
         end
       )
 
-    {Enum.reverse(encoded_objects), finalize_entries(entries, sorted?), next_offset}
+    {Enum.reverse(encoded_objects), finalize_entries(entries, sorted?), next_offset, max_id}
   end
 
   defp finalize_entries(entries, true), do: Enum.reverse(entries)

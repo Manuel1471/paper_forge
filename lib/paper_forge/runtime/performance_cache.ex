@@ -18,7 +18,6 @@ defmodule PaperForge.PerformanceCache do
   @spec fetch(atom(), term(), (-> term()), pos_integer()) :: term()
   def fetch(namespace, key, producer, limit \\ @default_limit)
       when is_atom(namespace) and is_function(producer, 0) and is_integer(limit) and limit > 0 do
-    ensure_tables()
     pid = self()
     entry_key = {:entry, pid, namespace, key}
 
@@ -28,6 +27,7 @@ defmodule PaperForge.PerformanceCache do
         value
 
       :miss ->
+        ensure_tables()
         value = producer.()
         ensure_monitored(pid)
         increment_stat(pid, namespace, @misses_pos)

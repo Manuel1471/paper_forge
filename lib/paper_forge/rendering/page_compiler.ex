@@ -13,6 +13,7 @@ defmodule PaperForge.PageCompiler do
   alias PaperForge.Font
   alias PaperForge.FontRegistry
   alias PaperForge.Fonts.Builtin
+  alias PaperForge.Fonts.WinAnsi
   alias PaperForge.Graphics.Circle
   alias PaperForge.Graphics.Image, as: ImageGraphics
   alias PaperForge.Graphics.Line
@@ -26,11 +27,27 @@ defmodule PaperForge.PageCompiler do
   alias PaperForge.Images.WebP
   alias PaperForge.Page
   alias PaperForge.PageResources
+  alias PaperForge.Serializer
 
   @default_color Color.black()
   @default_text_size 12
   @default_text_alignment :left
   @default_text_direction :ltr
+
+  @win_ansi_fonts [
+    :helvetica,
+    :helvetica_bold,
+    :helvetica_oblique,
+    :helvetica_bold_oblique,
+    :times_roman,
+    :times_bold,
+    :times_italic,
+    :times_bold_italic,
+    :courier,
+    :courier_bold,
+    :courier_oblique,
+    :courier_bold_oblique
+  ]
 
   @empty_text_options {
     :missing,
@@ -83,6 +100,8 @@ defmodule PaperForge.PageCompiler do
   @spec compile_for_document(Page.t(), Document.t()) ::
           {Document.t(), binary(), PageResources.t(), [Page.operation()], [Page.operation()]}
   def compile_for_document(%Page{} = page, %Document{} = document) do
+    fast_ctx = {simple_font_document?(document), %{}, %{}, nil, nil}
+
     {document, commands, resources, annotations, navigation} =
       compile_ops_loop(
         Enum.reverse(page.operations),
@@ -90,9 +109,9 @@ defmodule PaperForge.PageCompiler do
         document,
         PageResources.new(),
         %{},
+        fast_ctx,
         [],
-        [],
-        []
+        {[], []}
       )
 
     {
@@ -159,9 +178,9 @@ defmodule PaperForge.PageCompiler do
          document,
          resources,
          _font_cache,
+         _fast_ctx,
          rev_cmds,
-         rev_annots,
-         rev_navs
+         {rev_annots, rev_navs}
        ) do
     {
       document,
@@ -173,14 +192,72 @@ defmodule PaperForge.PageCompiler do
   end
 
   defp compile_ops_loop(
+         [
+           {:text_box, _text,
+            [
+              {:x, x},
+              {:y, y},
+              {:width, width},
+              {:height, height},
+              {:prewrapped_lines, [single_line]},
+              {:font, font_key},
+              {:size, size},
+              {:line_height, line_height},
+              {:color, %Color{space: :gray, components: [0]}},
+              {:align, align}
+            ]} = op
+           | rest
+         ],
+         page,
+         document,
+         resources,
+         font_cache,
+         {true, _, _, _, _} = fast_ctx,
+         rev_cmds,
+         side_acc
+       )
+       when is_binary(single_line) and font_key in @win_ansi_fonts and
+              align in [:left, :justify] do
+    if valid_fast_cell_metrics?(x, y, width, height, size, line_height) do
+      {document, cmd, resources, font_cache, next_fast_ctx} =
+        compile_fast_cell_text(page, document, resources, font_cache, fast_ctx, op)
+
+      compile_ops_loop(
+        rest,
+        page,
+        document,
+        resources,
+        font_cache,
+        next_fast_ctx,
+        [cmd | rev_cmds],
+        side_acc
+      )
+    else
+      {updated_document, command, updated_resources, updated_font_cache} =
+        compile_operation(page, document, resources, font_cache, op)
+
+      compile_ops_loop(
+        rest,
+        page,
+        updated_document,
+        updated_resources,
+        updated_font_cache,
+        fast_ctx,
+        [[command, "\n"] | rev_cmds],
+        side_acc
+      )
+    end
+  end
+
+  defp compile_ops_loop(
          [{type, _, _} = op | rest],
          page,
          document,
          resources,
          font_cache,
+         fast_ctx,
          rev_cmds,
-         rev_annots,
-         rev_navs
+         {rev_annots, rev_navs}
        )
        when type in [:link, :link_to, :note, :highlight, :annotation] do
     compile_ops_loop(
@@ -189,9 +266,9 @@ defmodule PaperForge.PageCompiler do
       document,
       resources,
       font_cache,
+      fast_ctx,
       ["\n" | rev_cmds],
-      [op | rev_annots],
-      rev_navs
+      {[op | rev_annots], rev_navs}
     )
   end
 
@@ -201,9 +278,9 @@ defmodule PaperForge.PageCompiler do
          document,
          resources,
          font_cache,
+         fast_ctx,
          rev_cmds,
-         rev_annots,
-         rev_navs
+         {rev_annots, rev_navs}
        )
        when type in [:destination, :bookmark] do
     compile_ops_loop(
@@ -212,9 +289,9 @@ defmodule PaperForge.PageCompiler do
       document,
       resources,
       font_cache,
+      fast_ctx,
       ["\n" | rev_cmds],
-      rev_annots,
-      [op | rev_navs]
+      {rev_annots, [op | rev_navs]}
     )
   end
 
@@ -224,11 +301,11 @@ defmodule PaperForge.PageCompiler do
          document,
          resources,
          font_cache,
+         fast_ctx,
          rev_cmds,
-         rev_annots,
-         rev_navs
+         side_acc
        ) do
-    {updated_document, command, updated_resources, updated_cache} =
+    {updated_document, command, updated_resources, updated_font_cache} =
       compile_operation(page, document, resources, font_cache, op)
 
     compile_ops_loop(
@@ -236,12 +313,102 @@ defmodule PaperForge.PageCompiler do
       page,
       updated_document,
       updated_resources,
-      updated_cache,
+      updated_font_cache,
+      fast_ctx,
       [[command, "\n"] | rev_cmds],
-      rev_annots,
-      rev_navs
+      side_acc
     )
   end
+
+  defp valid_fast_cell_metrics?(x, y, width, height, size, line_height) do
+    valid_fast_metrics?(x, y, width, size, line_height) and
+      (is_nil(height) or (is_number(height) and height >= line_height))
+  end
+
+  defp compile_fast_cell_text(
+         page,
+         document,
+         resources,
+         font_cache,
+         {true, x_cache, prefix_cache, last_y, last_y_str},
+         {:text_box, _text,
+          [
+            {:x, x},
+            {:y, y},
+            {:width, _width},
+            {:height, _height},
+            {:prewrapped_lines, [single_line]},
+            {:font, font_key},
+            {:size, size},
+            {:line_height, _line_height},
+            {:color, _color},
+            {:align, _align}
+          ]}
+       ) do
+    {document, _font, resource_name, resources, font_cache} =
+      resolve_cached_font(document, resources, font_cache, font_key, single_line)
+
+    {prefix, prefix_cache} = fetch_fast_text_prefix(prefix_cache, resource_name, size)
+    {x_str, x_cache} = fetch_fast_num(x_cache, x)
+
+    {y_str, next_last_y, next_last_y_str} =
+      if y == last_y do
+        {last_y_str, last_y, last_y_str}
+      else
+        encoded_y = encode_fast_num(Coordinates.point_y(page.height, y, page.origin))
+        {encoded_y, y, encoded_y}
+      end
+
+    cmd =
+      if Text.plain_pdf_ascii?(single_line) do
+        [prefix, x_str, " ", y_str, " Tm\n(", single_line, ") Tj\nET\nQ\n"]
+      else
+        encoded_text =
+          single_line
+          |> WinAnsi.encode!(font_key)
+          |> Serializer.encode()
+
+        [prefix, x_str, " ", y_str, " Tm\n", encoded_text, " Tj\nET\nQ\n"]
+      end
+
+    {document, cmd, resources, font_cache,
+     {true, x_cache, prefix_cache, next_last_y, next_last_y_str}}
+  end
+
+  defp fetch_fast_text_prefix(cache, resource_name, size) do
+    key = {resource_name, size}
+
+    case cache do
+      %{^key => prefix} ->
+        {prefix, cache}
+
+      _ ->
+        prefix =
+          IO.iodata_to_binary([
+            "q\n0 g\nBT\n/",
+            resource_name,
+            " ",
+            encode_fast_num(size),
+            " Tf\n1 0 0 1 "
+          ])
+
+        {prefix, Map.put(cache, key, prefix)}
+    end
+  end
+
+  defp fetch_fast_num(cache, value) do
+    case cache do
+      %{^value => encoded} ->
+        {encoded, cache}
+
+      _ ->
+        encoded = encode_fast_num(value)
+        {encoded, Map.put(cache, value, encoded)}
+    end
+  end
+
+  defp encode_fast_num(value) when is_integer(value), do: Integer.to_string(value)
+  defp encode_fast_num(value) when is_float(value), do: Serializer.encode_float(value)
 
   defp compile_operation(
          page,

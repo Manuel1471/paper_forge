@@ -413,7 +413,7 @@ defmodule PaperForge.Import.HTML do
     text =
       entry.content
       |> resolve_page_content(ctx)
-      |> apply_text_transform(entry.styles["text-transform"])
+      |> apply_text_transform(:maps.get("text-transform", entry.styles, nil))
 
     if text == "" do
       page
@@ -551,7 +551,10 @@ defmodule PaperForge.Import.HTML do
 
   defp render_node(flow, node, ctx, inherited, item_mode?) do
     styles = CSS.styles_for(node, ctx.rules, inherited)
-    hidden? = styles["display"] == "none" or styles["visibility"] == "hidden"
+
+    hidden? =
+      :maps.get("display", styles, nil) == "none" or
+        :maps.get("visibility", styles, nil) == "hidden"
 
     if hidden? do
       {flow, ctx}
@@ -571,8 +574,8 @@ defmodule PaperForge.Import.HTML do
        when is_map_key(styles, "counter-reset") or is_map_key(styles, "counter-increment") do
     counters =
       ctx.counters
-      |> apply_counter_reset(styles["counter-reset"])
-      |> apply_counter_increment(styles["counter-increment"])
+      |> apply_counter_reset(:maps.get("counter-reset", styles, nil))
+      |> apply_counter_increment(:maps.get("counter-increment", styles, nil))
 
     %{ctx | counters: counters, has_counters?: true}
   end
@@ -679,7 +682,7 @@ defmodule PaperForge.Import.HTML do
     options =
       styles
       |> CSS.to_options(ctx.css_opts)
-      |> Keyword.put(:type, list_type(styles["list-style-type"], tag))
+      |> Keyword.put(:type, list_type(:maps.get("list-style-type", styles, nil), tag))
 
     {Flow.list(flow, Enum.reverse(items_rev), options), next_ctx}
   end
@@ -821,7 +824,7 @@ defmodule PaperForge.Import.HTML do
        do: true
 
   defp needs_visual_wrapper?(styles) do
-    position_absolute?(styles) or has_linear_gradient?(styles["background"])
+    position_absolute?(styles) or has_linear_gradient?(:maps.get("background", styles, nil))
   end
 
   defp has_linear_gradient?(bg) when is_binary(bg), do: String.contains?(bg, "linear-gradient")
@@ -865,7 +868,7 @@ defmodule PaperForge.Import.HTML do
   # -- Native Box Model containers (flex, grid, box) --
 
   defp render_container(flow, node, ctx, styles, item_mode?) do
-    case styles["display"] do
+    case :maps.get("display", styles, nil) do
       "flex" -> render_flex_container(flow, node, ctx, styles, item_mode?)
       "grid" -> render_grid_container(flow, node, ctx, styles, item_mode?)
       _ -> render_block_container(flow, node, ctx, styles, item_mode?)
@@ -880,7 +883,7 @@ defmodule PaperForge.Import.HTML do
       |> Keyword.put_new(:padding, 0)
       |> Keyword.put_new(:gap, 0)
 
-    if styles["flex-direction"] == "column" do
+    if :maps.get("flex-direction", styles, nil) == "column" do
       {children_flow, next_ctx} = render_container_children(Flow.new(), node, ctx, styles)
       {Flow.visual(flow, :column, children_flow, box_opts), next_ctx}
     else
@@ -900,7 +903,8 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp render_grid_container(flow, node, ctx, styles, item_mode?) do
-    {columns, col_widths} = CSS.parse_grid_columns(styles["grid-template-columns"], ctx.css_opts)
+    {columns, col_widths} =
+      CSS.parse_grid_columns(:maps.get("grid-template-columns", styles, nil), ctx.css_opts)
 
     grid_opts =
       styles
@@ -982,7 +986,7 @@ defmodule PaperForge.Import.HTML do
 
   defp maybe_put_inline_block_align(box_opts, styles) do
     if inline_block?(styles) and is_nil(box_opts[:align]) do
-      case normalized_text_align(styles["text-align"]) do
+      case normalized_text_align(:maps.get("text-align", styles, nil)) do
         :center -> Keyword.put(box_opts, :align, :center)
         :right -> Keyword.put(box_opts, :align, :right)
         _ -> box_opts
@@ -1152,7 +1156,7 @@ defmodule PaperForge.Import.HTML do
         children
         |> Enum.map_join("", &plain_text/1)
         |> collapse_and_trim()
-        |> apply_text_transform(styles["text-transform"])
+        |> apply_text_transform(:maps.get("text-transform", styles, nil))
 
       if text == "", do: flow, else: Flow.paragraph(flow, text, opts)
     end
@@ -1171,7 +1175,8 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp resolve_visible_pseudo(p_styles, content, ctx) do
-    if p_styles["display"] == "none" or p_styles["visibility"] == "hidden" do
+    if :maps.get("display", p_styles, nil) == "none" or
+         :maps.get("visibility", p_styles, nil) == "hidden" do
       nil
     else
       resolved =
@@ -1186,7 +1191,7 @@ defmodule PaperForge.Import.HTML do
   defp pseudo_runs(nil, _css_opts), do: []
 
   defp pseudo_runs(%{"content" => content} = p_styles, css_opts) do
-    text = apply_text_transform(content, p_styles["text-transform"])
+    text = apply_text_transform(content, :maps.get("text-transform", p_styles, nil))
     opts = inline_css_options(p_styles, css_opts)
     if opts == [], do: [text], else: [{text, opts}]
   end
@@ -1194,7 +1199,7 @@ defmodule PaperForge.Import.HTML do
   defp maybe_render_pseudo_block(flow, nil, _css_opts), do: flow
 
   defp maybe_render_pseudo_block(flow, %{"content" => content} = p_styles, css_opts) do
-    text = apply_text_transform(content, p_styles["text-transform"])
+    text = apply_text_transform(content, :maps.get("text-transform", p_styles, nil))
     p_opts = p_styles |> CSS.to_options(css_opts) |> Keyword.put_new(:space_after, 0)
 
     if CSS.has_box_styling?(p_styles) or position_absolute?(p_styles) do
@@ -1222,7 +1227,7 @@ defmodule PaperForge.Import.HTML do
   defp pseudo_plain_text(nil), do: ""
 
   defp pseudo_plain_text(%{"content" => content} = p_styles),
-    do: apply_text_transform(content, p_styles["text-transform"])
+    do: apply_text_transform(content, :maps.get("text-transform", p_styles, nil))
 
   defp resolve_flex_column_widths(children, ctx, parent_styles) do
     items = Enum.reject(children, &whitespace_text?/1)
@@ -1282,7 +1287,7 @@ defmodule PaperForge.Import.HTML do
   defp inline_or_text?(%{tag: tag}), do: tag in @inline_tags
 
   defp build_rich_runs(children, ctx, parent_styles) do
-    base_size = CSS.parse_length(parent_styles["font-size"], ctx.css_opts) || 10.0
+    base_size = CSS.parse_length(:maps.get("font-size", parent_styles, nil), ctx.css_opts) || 10.0
 
     children
     |> Enum.flat_map(&collect_runs(&1, ctx, parent_styles, [], base_size))
@@ -1360,7 +1365,7 @@ defmodule PaperForge.Import.HTML do
   defp inline_tag_options(%{tag: "a", attrs: attrs}, _base_size) do
     base = [color: Color.rgb255(37, 99, 235), underline: true]
 
-    case Map.get(attrs, "href") do
+    case :maps.get("href", attrs, nil) do
       href when is_binary(href) and href != "" -> Keyword.put(base, :link, href)
       _ -> base
     end
@@ -1443,7 +1448,12 @@ defmodule PaperForge.Import.HTML do
     parsed =
       Enum.map(rows, fn {row, footer?} ->
         row_styles = CSS.styles_for(row, ctx.rules, inherited)
-        row_bg_color = CSS.parse_color(row_styles["background-color"] || row_styles["background"])
+
+        row_bg_color =
+          CSS.parse_color(
+            :maps.get("background-color", row_styles, nil) ||
+              :maps.get("background", row_styles, nil)
+          )
 
         row.children
         |> Enum.filter(&(&1.tag in ["th", "td"]))
@@ -1500,9 +1510,9 @@ defmodule PaperForge.Import.HTML do
     |> table_col_nodes()
     |> Enum.flat_map(fn col ->
       col_styles = CSS.styles_for(col, ctx.rules, inherited)
-      raw_width = col_styles["width"] || col.attrs["width"]
+      raw_width = :maps.get("width", col_styles, nil) || :maps.get("width", col.attrs, nil)
       spec = CSS.parse_table_col_width(raw_width, ctx.css_opts)
-      List.duplicate(spec, parse_span(col.attrs["span"]))
+      List.duplicate(spec, parse_span(:maps.get("span", col.attrs, nil)))
     end)
   end
 
@@ -1530,16 +1540,16 @@ defmodule PaperForge.Import.HTML do
     first_row.children
     |> Enum.filter(&(&1.tag in ["th", "td"]))
     |> Enum.flat_map(fn cell ->
-      span = parse_span(cell.attrs["colspan"])
+      span = parse_span(:maps.get("colspan", cell.attrs, nil))
       cell_styles = CSS.styles_for(cell, ctx.rules, row_styles)
-      raw_width = cell_styles["width"] || cell.attrs["width"]
+      raw_width = :maps.get("width", cell_styles, nil) || :maps.get("width", cell.attrs, nil)
       spec = if span == 1, do: CSS.parse_table_col_width(raw_width, ctx.css_opts), else: nil
       List.duplicate(spec, span)
     end)
   end
 
   defp resolve_table_total_width(table_node, inherited, ctx) do
-    raw = inherited["width"] || table_node.attrs["width"]
+    raw = :maps.get("width", inherited, nil) || :maps.get("width", table_node.attrs, nil)
 
     case CSS.parse_table_col_width(raw, ctx.css_opts) do
       {:percent, pct} -> ctx.content_width * pct / 100.0
@@ -1650,8 +1660,8 @@ defmodule PaperForge.Import.HTML do
 
     built =
       Flow.cell(styled_text(cell, cell_styles),
-        colspan: parse_span(cell.attrs["colspan"]),
-        rowspan: parse_span(cell.attrs["rowspan"]),
+        colspan: parse_span(:maps.get("colspan", cell.attrs, nil)),
+        rowspan: parse_span(:maps.get("rowspan", cell.attrs, nil)),
         align: cell_options[:align],
         valign: cell_options[:valign],
         fill_color: fill,
@@ -1697,16 +1707,24 @@ defmodule PaperForge.Import.HTML do
   # -- Divider, lists, text & utility helpers --
 
   defp divider_options(styles, css_opts) do
-    border = CSS.parse_border_shorthand(styles["border-top"] || styles["border"], css_opts)
+    border =
+      CSS.parse_border_shorthand(
+        :maps.get("border-top", styles, nil) || :maps.get("border", styles, nil),
+        css_opts
+      )
+
     opts = CSS.to_options(styles, css_opts)
 
     color =
-      CSS.parse_color(styles["border-color"] || styles["color"]) ||
+      CSS.parse_color(:maps.get("border-color", styles, nil) || :maps.get("color", styles, nil)) ||
         border[:color] ||
         Color.gray(0.8)
 
     width =
-      CSS.parse_length(styles["border-width"] || styles["height"], css_opts) ||
+      CSS.parse_length(
+        :maps.get("border-width", styles, nil) || :maps.get("height", styles, nil),
+        css_opts
+      ) ||
         border[:width] || 0.75
 
     style = if border[:style] in [:solid, :dashed, :dotted], do: border[:style], else: :solid
@@ -1748,7 +1766,7 @@ defmodule PaperForge.Import.HTML do
   defp styled_text(node, styles) do
     node
     |> plain_text()
-    |> apply_text_transform(styles["text-transform"])
+    |> apply_text_transform(:maps.get("text-transform", styles, nil))
   end
 
   defp apply_text_transform(value, "uppercase"), do: String.upcase(value)
@@ -1822,10 +1840,14 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp break_before?(styles),
-    do: styles["page-break-before"] == "always" or styles["break-before"] in ["page", "always"]
+    do:
+      :maps.get("page-break-before", styles, nil) == "always" or
+        :maps.get("break-before", styles, nil) in ["page", "always"]
 
   defp break_after?(styles),
-    do: styles["page-break-after"] == "always" or styles["break-after"] in ["page", "always"]
+    do:
+      :maps.get("page-break-after", styles, nil) == "always" or
+        :maps.get("break-after", styles, nil) in ["page", "always"]
 
   defp maybe_put(options, _key, nil), do: options
   defp maybe_put(options, key, value), do: Keyword.put(options, key, value)

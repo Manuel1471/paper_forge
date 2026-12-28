@@ -15,6 +15,8 @@ defmodule PaperForge.PDF.TextExtractor do
 
   @white [0, 9, 10, 12, 13, 32]
   @delimiters @white ++ [?(, ?), ?<, ?>, ?[, ?], ?/, ?%]
+
+  defguardp is_plain_ascii_lit(c) when c < 128 and c not in [?), ?\\, ?(, ?\r]
   @before_bt_delimiters @white ++ [?), ?>, ?]]
   @parallel_page_threshold 16
 
@@ -1379,6 +1381,59 @@ defmodule PaperForge.PDF.TextExtractor do
   defp eval_stream(<<c, rest::binary>>, operands, state) when c in @white,
     do: eval_stream(rest, operands, state)
 
+  defp eval_stream(<<"(", rest::binary>>, operands, state) do
+    {token, tail} = take_literal(rest)
+    eval_stream(tail, [token | operands], state)
+  end
+
+  defp eval_stream(<<d, w, rest::binary>>, operands, state)
+       when d in ?0..?9 and w in @white do
+    eval_stream(rest, [<<d>> | operands], state)
+  end
+
+  defp eval_stream(<<d1, d2, w, rest::binary>>, operands, state)
+       when d1 in ?0..?9 and d2 in ?0..?9 and w in @white do
+    eval_stream(rest, [<<d1, d2>> | operands], state)
+  end
+
+  defp eval_stream(<<d1, d2, d3, w, rest::binary>>, operands, state)
+       when d1 in ?0..?9 and d2 in ?0..?9 and d3 in ?0..?9 and w in @white do
+    eval_stream(rest, [<<d1, d2, d3>> | operands], state)
+  end
+
+  defp eval_stream(<<"Tj", w, rest::binary>>, operands, state) when w in @white do
+    eval_stream(rest, [], apply_op("Tj", operands, state))
+  end
+
+  defp eval_stream(<<"TJ", w, rest::binary>>, operands, state) when w in @white do
+    eval_stream(rest, [], apply_op("TJ", operands, state))
+  end
+
+  defp eval_stream(<<"Tm", w, rest::binary>>, operands, state) when w in @white do
+    eval_stream(rest, [], apply_op("Tm", operands, state))
+  end
+
+  defp eval_stream(<<"Tf", w, rest::binary>>, operands, state) when w in @white do
+    eval_stream(rest, [], apply_op("Tf", operands, state))
+  end
+
+  defp eval_stream(<<"Td", w, rest::binary>>, operands, state) when w in @white do
+    eval_stream(rest, [], apply_op("Td", operands, state))
+  end
+
+  defp eval_stream(<<"TD", w, rest::binary>>, operands, state) when w in @white do
+    eval_stream(rest, [], apply_op("TD", operands, state))
+  end
+
+  defp eval_stream(<<"ET", w, rest::binary>>, _operands, state) when w in @white do
+    skip_to_bt(rest, exit_text(state))
+  end
+
+  defp eval_stream(<<"/", a, b, w, rest::binary>>, operands, state)
+       when a not in @delimiters and b not in @delimiters and a != ?# and b != ?# and w in @white do
+    eval_stream(rest, [{:name, <<a, b>>} | operands], state)
+  end
+
   defp eval_stream(<<"%", rest::binary>>, operands, state),
     do: eval_stream(skip_line(rest), operands, state)
 
@@ -1387,11 +1442,6 @@ defmodule PaperForge.PDF.TextExtractor do
 
   defp eval_stream(<<">>", rest::binary>>, operands, state),
     do: eval_stream(rest, [:dict_close | operands], state)
-
-  defp eval_stream(<<"(", rest::binary>>, operands, state) do
-    {token, tail} = take_literal(rest)
-    eval_stream(tail, [token | operands], state)
-  end
 
   defp eval_stream(<<"<", rest::binary>>, operands, state) do
     {hex, tail} = take_hex(rest)
@@ -1481,6 +1531,11 @@ defmodule PaperForge.PDF.TextExtractor do
     {word, rest}
   end
 
+  defp scan_word_len(<<a, b, c, d, rest::binary>>, len)
+       when a not in @delimiters and b not in @delimiters and
+              c not in @delimiters and d not in @delimiters,
+       do: scan_word_len(rest, len + 4)
+
   defp scan_word_len(<<c, rest::binary>>, len) when c not in @delimiters,
     do: scan_word_len(rest, len + 1)
 
@@ -1530,6 +1585,18 @@ defmodule PaperForge.PDF.TextExtractor do
         {{:string, text}, rest}
     end
   end
+
+  defp scan_plain_literal(<<a, b, c, d, e, f, g, h, rest::binary>>, len, ascii?)
+       when is_plain_ascii_lit(a) and is_plain_ascii_lit(b) and
+              is_plain_ascii_lit(c) and is_plain_ascii_lit(d) and
+              is_plain_ascii_lit(e) and is_plain_ascii_lit(f) and
+              is_plain_ascii_lit(g) and is_plain_ascii_lit(h),
+       do: scan_plain_literal(rest, len + 8, ascii?)
+
+  defp scan_plain_literal(<<a, b, c, d, rest::binary>>, len, ascii?)
+       when is_plain_ascii_lit(a) and is_plain_ascii_lit(b) and
+              is_plain_ascii_lit(c) and is_plain_ascii_lit(d),
+       do: scan_plain_literal(rest, len + 4, ascii?)
 
   defp scan_plain_literal(<<")", _rest::binary>>, len, true), do: {:ascii, len}
   defp scan_plain_literal(<<")", _rest::binary>>, len, false), do: {:plain, len}
@@ -2208,16 +2275,55 @@ defmodule PaperForge.PDF.TextExtractor do
   end
 
   defp decode_winansi(bytes) do
-    if ascii_only?(bytes) do
-      bytes
-    else
-      for <<byte <- bytes>>, into: "", do: decode_winansi_byte(byte)
-    end
+    decode_winansi_scan(bytes, bytes, 0, 0, [])
   end
 
-  defp ascii_only?(<<>>), do: true
-  defp ascii_only?(<<byte, rest::binary>>) when byte < 128, do: ascii_only?(rest)
-  defp ascii_only?(_), do: false
+  defp decode_winansi_scan(
+         orig,
+         <<a, b, c, d, e, f, g, h, rest::binary>>,
+         start,
+         pos,
+         acc
+       )
+       when a < 128 and b < 128 and c < 128 and d < 128 and
+              e < 128 and f < 128 and g < 128 and h < 128 do
+    decode_winansi_scan(orig, rest, start, pos + 8, acc)
+  end
+
+  defp decode_winansi_scan(orig, <<a, b, c, d, rest::binary>>, start, pos, acc)
+       when a < 128 and b < 128 and c < 128 and d < 128 do
+    decode_winansi_scan(orig, rest, start, pos + 4, acc)
+  end
+
+  defp decode_winansi_scan(orig, <<byte, rest::binary>>, start, pos, acc) when byte < 128 do
+    decode_winansi_scan(orig, rest, start, pos + 1, acc)
+  end
+
+  defp decode_winansi_scan(orig, <<byte, rest::binary>>, start, pos, acc) do
+    decoded = decode_winansi_byte(byte)
+
+    acc =
+      if pos > start do
+        [decoded, binary_part(orig, start, pos - start) | acc]
+      else
+        [decoded | acc]
+      end
+
+    decode_winansi_scan(orig, rest, pos + 1, pos + 1, acc)
+  end
+
+  defp decode_winansi_scan(orig, <<>>, 0, _pos, []), do: orig
+
+  defp decode_winansi_scan(orig, <<>>, start, pos, acc) do
+    acc =
+      if pos > start do
+        [binary_part(orig, start, pos - start) | acc]
+      else
+        acc
+      end
+
+    acc |> Enum.reverse() |> IO.iodata_to_binary()
+  end
 
   defp decode_winansi_byte(byte) when byte < 128, do: <<byte>>
 

@@ -440,29 +440,29 @@ defmodule PaperForge.Import.CSS.Values do
 
   @spec parse_vertical_margins(map(), float()) :: {float() | nil, float() | nil}
   def parse_vertical_margins(styles, px_ratio) do
-    case styles["margin"] do
+    case :maps.get("margin", styles, nil) do
       nil ->
-        {do_parse_length(styles["margin-top"], 10.0, px_ratio),
-         do_parse_length(styles["margin-bottom"], 10.0, px_ratio)}
+        {do_parse_length(:maps.get("margin-top", styles, nil), 10.0, px_ratio),
+         do_parse_length(:maps.get("margin-bottom", styles, nil), 10.0, px_ratio)}
 
       shorthand ->
         {st, _sr, sb, _sl} = parse_four_sides(shorthand, px_ratio)
 
-        {do_parse_length(styles["margin-top"], 10.0, px_ratio) || st,
-         do_parse_length(styles["margin-bottom"], 10.0, px_ratio) || sb}
+        {do_parse_length(:maps.get("margin-top", styles, nil), 10.0, px_ratio) || st,
+         do_parse_length(:maps.get("margin-bottom", styles, nil), 10.0, px_ratio) || sb}
     end
   end
 
   @spec parse_margin_sides(map(), float()) ::
           {float() | nil, float() | nil, float() | nil, float() | nil}
   def parse_margin_sides(styles, px_ratio) do
-    {st, sr, sb, sl} = parse_four_sides(styles["margin"], px_ratio)
+    {st, sr, sb, sl} = parse_four_sides(:maps.get("margin", styles, nil), px_ratio)
 
     {
-      do_parse_length(styles["margin-top"], 10.0, px_ratio) || st,
-      do_parse_length(styles["margin-right"], 10.0, px_ratio) || sr,
-      do_parse_length(styles["margin-bottom"], 10.0, px_ratio) || sb,
-      do_parse_length(styles["margin-left"], 10.0, px_ratio) || sl
+      do_parse_length(:maps.get("margin-top", styles, nil), 10.0, px_ratio) || st,
+      do_parse_length(:maps.get("margin-right", styles, nil), 10.0, px_ratio) || sr,
+      do_parse_length(:maps.get("margin-bottom", styles, nil), 10.0, px_ratio) || sb,
+      do_parse_length(:maps.get("margin-left", styles, nil), 10.0, px_ratio) || sl
     }
   end
 
@@ -481,9 +481,12 @@ defmodule PaperForge.Import.CSS.Values do
 
   @spec parse_gaps(map(), float()) :: {float() | nil, float() | nil}
   def parse_gaps(styles, px_ratio) do
-    {shorthand_row, shorthand_col} = parse_gap_shorthand(styles["gap"], px_ratio)
-    col_gap = do_parse_length(styles["column-gap"], 10.0, px_ratio) || shorthand_col
-    row_gap = do_parse_length(styles["row-gap"], 10.0, px_ratio) || shorthand_row
+    {shorthand_row, shorthand_col} = parse_gap_shorthand(:maps.get("gap", styles, nil), px_ratio)
+
+    col_gap =
+      do_parse_length(:maps.get("column-gap", styles, nil), 10.0, px_ratio) || shorthand_col
+
+    row_gap = do_parse_length(:maps.get("row-gap", styles, nil), 10.0, px_ratio) || shorthand_row
     {col_gap, row_gap}
   end
 

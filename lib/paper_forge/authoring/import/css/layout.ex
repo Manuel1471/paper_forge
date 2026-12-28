@@ -23,14 +23,18 @@ defmodule PaperForge.Import.CSS.Layout do
     px_ratio = Values.extract_px_ratio(options)
 
     cond do
-      is_binary(styles["width"]) ->
-        parse_column_width_token(styles["width"], px_ratio)
+      is_binary(:maps.get("width", styles, nil)) ->
+        parse_column_width_token(:maps.get("width", styles, nil), px_ratio)
 
-      is_binary(styles["flex-basis"]) ->
-        parse_flex_basis_column_width(styles["flex-basis"], styles["flex-grow"], px_ratio)
+      is_binary(:maps.get("flex-basis", styles, nil)) ->
+        parse_flex_basis_column_width(
+          :maps.get("flex-basis", styles, nil),
+          :maps.get("flex-grow", styles, nil),
+          px_ratio
+        )
 
-      is_binary(styles["flex"]) ->
-        parse_flex_column_width(styles["flex"], px_ratio)
+      is_binary(:maps.get("flex", styles, nil)) ->
+        parse_flex_column_width(:maps.get("flex", styles, nil), px_ratio)
 
       true ->
         parse_flex_grow_or_display_width(styles)
@@ -191,9 +195,12 @@ defmodule PaperForge.Import.CSS.Layout do
   end
 
   defp parse_flex_grow_or_display_width(styles) do
-    case Values.parse_positive_float(styles["flex-grow"]) do
-      n when is_number(n) -> {:fr, n}
-      nil -> if(inline_block_display?(styles["display"]), do: :intrinsic, else: nil)
+    case Values.parse_positive_float(:maps.get("flex-grow", styles, nil)) do
+      n when is_number(n) ->
+        {:fr, n}
+
+      nil ->
+        if(inline_block_display?(:maps.get("display", styles, nil)), do: :intrinsic, else: nil)
     end
   end
 
