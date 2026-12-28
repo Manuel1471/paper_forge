@@ -2,6 +2,7 @@ defmodule PaperForge.PDF.Parser do
   @moduledoc false
   alias PaperForge.{Document, FontRegistry, ImageRegistry, Reference}
   alias PaperForge.PDF.{Filters, Reader, Syntax}
+  alias PaperForge.PDF.Parser.Repair
   alias PaperForge.Runtime.{CircuitBreaker, Guard}
 
   @spec parse(binary(), keyword()) :: {:ok, Document.t()} | {:error, term()}
@@ -28,9 +29,71 @@ defmodule PaperForge.PDF.Parser do
 
   defp parse_with_limits(pdf, options) do
     limits = parse_limits(pdf, options)
-    version = header_version(pdf)
-    {objects, trailer, structure} = Reader.read(pdf, limits, options)
+    repair_mode = parse_repair_mode(options)
 
+    if repair_mode == false do
+      version = header_version(pdf)
+      {objects, trailer, structure} = Reader.read(pdf, limits, options)
+      build_document(pdf, version, objects, trailer, structure, limits)
+    else
+      parse_with_repair(pdf, limits, options)
+    end
+  catch
+    {:pdf_error, reason} -> {:error, reason}
+  end
+
+  defp parse_with_repair(pdf, limits, options) do
+    {trimmed, version, header_offset} =
+      case Repair.locate_header(pdf) do
+        {:ok, trimmed, version, header_offset} -> {trimmed, version, header_offset}
+        {:error, reason} -> Syntax.fail(reason)
+      end
+
+    try do
+      {objects, trailer, structure} = Reader.read(trimmed, limits, options)
+      structure = maybe_mark_header_repair(structure, objects, header_offset)
+      build_document(pdf, version, objects, trailer, structure, limits)
+    catch
+      {:pdf_error, reason} ->
+        if repairable_error?(reason) do
+          recover_and_build(pdf, trimmed, version, header_offset, reason, limits, options)
+        else
+          Syntax.fail(reason)
+        end
+    end
+  end
+
+  defp recover_and_build(pdf, trimmed, version, header_offset, reason, limits, options) do
+    repair_opts = [
+      limits: limits,
+      reason: reason,
+      header_offset: header_offset,
+      password: Keyword.get(options, :password)
+    ]
+
+    case Repair.recover(trimmed, repair_opts) do
+      {:ok, {objects, trailer, structure}} ->
+        build_document(pdf, version, objects, trailer, structure, limits)
+
+      {:error, repair_error} ->
+        Syntax.fail(repair_error)
+    end
+  end
+
+  defp maybe_mark_header_repair(structure, _objects, 0), do: structure
+
+  defp maybe_mark_header_repair(structure, objects, header_offset) do
+    Map.merge(structure, %{
+      repaired?: true,
+      repair_info: %{
+        recovered_objects: map_size(objects),
+        reason: :garbage_header_prefix,
+        header_offset: header_offset
+      }
+    })
+  end
+
+  defp build_document(pdf, version, objects, trailer, structure, limits) do
     if map_size(objects) > limits.max_objects,
       do: Syntax.fail({:max_objects_exceeded, limits.max_objects})
 
@@ -66,9 +129,29 @@ defmodule PaperForge.PDF.Parser do
     }
 
     {:ok, document}
-  catch
-    {:pdf_error, reason} -> {:error, reason}
   end
+
+  defp parse_repair_mode(options) do
+    case Keyword.get(options, :repair, false) do
+      mode when mode in [false, true, :auto] -> mode
+      _ -> Syntax.fail(:invalid_repair_option)
+    end
+  end
+
+  defp repairable_error?(:password_required), do: false
+  defp repairable_error?(:invalid_password), do: false
+  defp repairable_error?(:invalid_parse_limits), do: false
+  defp repairable_error?(:invalid_repair_option), do: false
+  defp repairable_error?(:invalid_pdf_header), do: false
+  defp repairable_error?(:unsupported_crypt_filter), do: false
+  defp repairable_error?(:unsupported_embedded_file_crypt_filter), do: false
+  defp repairable_error?({:unsupported_encryption, _}), do: false
+  defp repairable_error?({:max_file_size_exceeded, _}), do: false
+  defp repairable_error?({:max_objects_exceeded, _}), do: false
+  defp repairable_error?({:max_total_decoded_bytes_exceeded, _}), do: false
+  defp repairable_error?({:max_stream_size_exceeded, _}), do: false
+  defp repairable_error?({:max_depth_exceeded, _}), do: false
+  defp repairable_error?(_), do: true
 
   defp inspect_objects(objects, limits) do
     max_stream_size = limits.max_stream_size

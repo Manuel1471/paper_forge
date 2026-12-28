@@ -11,7 +11,8 @@ defmodule PaperForge.PDF.Editor do
   - Privacy & security: `scrub_metadata/2`, `sanitize/2`
   - Page composition: `insert_pages/4`, `replace_pages/4`, `n_up/3`
   - Optimization: `optimize/2`, `optimize_with_report/2`
-  - Navigation: `set_outlines/3`
+  - Navigation & presentation: `set_outlines/3`, `set_page_labels/3`, `set_viewer_preferences/3`
+  - Attachments & repair: `add_attachment/4`, `remove_attachments/2`, `repair/2`
   """
 
   alias PaperForge.{
@@ -28,6 +29,7 @@ defmodule PaperForge.PDF.Editor do
     Writer
   }
 
+  alias PaperForge.PDF.Editor.Advanced
   alias PaperForge.PDF.{Filters, Graph, Inspection, Parser, Transformation}
 
   @type source :: Document.t() | binary() | Path.t()
@@ -1991,6 +1993,51 @@ defmodule PaperForge.PDF.Editor do
       draw
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # 12. Advanced Operations (Repair, Attachments, Page Labels, Viewer Prefs)
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Rebuilds a damaged or valid PDF with a fresh cross-reference table and deterministic `/ID`.
+  """
+  defdelegate repair(source, options \\ []), to: Advanced
+
+  @doc "Same as `repair/2`, raising on error."
+  defdelegate repair!(source, options \\ []), to: Advanced
+
+  @doc """
+  Embeds a file into an existing PDF's `/Catalog /Names /EmbeddedFiles` tree,
+  preserving existing attachments.
+  """
+  defdelegate add_attachment(source, filename, data, options \\ []), to: Advanced
+
+  @doc "Same as `add_attachment/4`, raising on error."
+  defdelegate add_attachment!(source, filename, data, options \\ []), to: Advanced
+
+  @doc """
+  Removes embedded file attachments from a PDF (all by default, or specific `:names`).
+  """
+  defdelegate remove_attachments(source, options \\ []), to: Advanced
+
+  @doc "Same as `remove_attachments/2`, raising on error."
+  defdelegate remove_attachments!(source, options \\ []), to: Advanced
+
+  @doc """
+  Writes the PDF `/Catalog /PageLabels` number tree.
+  """
+  defdelegate set_page_labels(source, specs, options \\ []), to: Advanced
+
+  @doc "Same as `set_page_labels/3`, raising on error."
+  defdelegate set_page_labels!(source, specs, options \\ []), to: Advanced
+
+  @doc """
+  Sets `/Catalog /ViewerPreferences` and optional `/PageLayout` / `/PageMode` entries.
+  """
+  defdelegate set_viewer_preferences(source, prefs, options \\ []), to: Advanced
+
+  @doc "Same as `set_viewer_preferences/3`, raising on error."
+  defdelegate set_viewer_preferences!(source, prefs, options \\ []), to: Advanced
 
   # ---------------------------------------------------------------------------
   # Shared Helpers

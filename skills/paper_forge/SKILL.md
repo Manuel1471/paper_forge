@@ -48,9 +48,9 @@ Zero external binaries (`openssl` is never required):
 
 `PaperForge` exposes consistent tagged-tuple and bang `!` pairs accepting either a `%PaperForge.Document{}` or a raw PDF binary/path:
 
-- **Open, Audit & Extract**: `PaperForge.open/2`, `PaperForge.audit/2` (`audit!/2`), `PaperForge.inspect_document/1` (`fetch_inspection/2`), `PaperForge.fetch_text/2` (`extract_text!/2`, `layout: true` for positioned AI/RAG spans), `PaperForge.diff/3`; and on specialized modules: `PaperForge.PDF.Inspection.extract_tables/2`, `extract_attachments/1`, `PaperForge.PDF.Analyzer.extract_images/2`, `extract_links/2`, and `search_text/3`.
+- **Open, Audit & Extract**: `PaperForge.open/2` (`repair: true | :auto` for damaged XRefs), `PaperForge.audit/2` (`audit!/2`), `PaperForge.inspect_document/1` (`fetch_inspection/2`), `PaperForge.fetch_text/2` (`extract_text!/2`, `layout: true`, `reading_order: :auto | :columns | :layout | :stream` with XY-Cut multi-column ordering & Type3 font decoding), `PaperForge.PDF.TextExtractor.extract_markdown/2` (RAG-ready GFM Markdown), `PaperForge.diff/3`; and on specialized modules: `PaperForge.PDF.Inspection.extract_tables/2`, `extract_attachments/1`, `PaperForge.PDF.Analyzer.extract_structured/2` (single-pass intelligence), `extract_fonts/2`, `extract_page_labels/2`, `extract_metadata/2`, `extract_images/2`, `extract_links/2`, and `search_text/3`.
 - **Safe Redaction**: `PaperForge.redact/2` (`redact!/2`) physically removes matched PII (`:emails`, `:credit_cards`, `:ssn`, `:curp`, `:rfc`, `:phones`, custom regex, `scrub_metadata: true`) from content streams and Form XObjects.
-- **Editing, Imposition & Optimization**: `PaperForge.merge/2`, `PaperForge.split/2`, `PaperForge.overlay/3` (plus `!` variants), `PaperForge.Interoperability.import_pages/2`, `PaperForge.PDF.Transformation` (`delete_pages/2`, `reorder_pages/2`, `rotate_pages/3`, `update_metadata/2`, `normalize/1`, `add_watermark/3`), and `PaperForge.PDF.Editor` (`optimize/2`, `optimize_with_report/2`, `n_up/3`, `crop_pages/4`, `resize_pages/4`, `stamp_pages/3`, `add_page_numbers/2`, `add_bates_numbers/3`, `fill_form/3`, `flatten_forms/2`, `add_annotation/4`, `remove_annotations/2`, `scrub_metadata/2`, `sanitize/2`, `insert_pages/4`, `replace_pages/4`, `set_outlines/3`).
+- **Editing, Repair, Imposition & Optimization**: `PaperForge.merge/2`, `PaperForge.split/2`, `PaperForge.overlay/3` (plus `!` variants), `PaperForge.Interoperability.import_pages/2`, `PaperForge.PDF.Transformation` (`delete_pages/2`, `reorder_pages/2`, `rotate_pages/3`, `update_metadata/2`, `normalize/1`, `add_watermark/3`), and `PaperForge.PDF.Editor` (`repair/2`, `add_attachment/4`, `remove_attachments/2`, `set_page_labels/2`, `set_viewer_preferences/2`, `optimize/2`, `optimize_with_report/2` with SHA-256 stream deduplication, `n_up/3`, `crop_pages/4`, `resize_pages/4`, `stamp_pages/3`, `add_page_numbers/2`, `add_bates_numbers/3`, `fill_form/3`, `flatten_forms/2`, `add_annotation/4`, `remove_annotations/2`, `scrub_metadata/2`, `sanitize/2`, `insert_pages/4`, `replace_pages/4`, `set_outlines/3`).
 
 ## 5. Production Integrations, Streaming & Observability
 
@@ -83,8 +83,8 @@ Add to Claude Code, Cursor, Antigravity, or Gemini CLI MCP config:
 4. `render_declarative` — Compile and render `.paperforge` declarative JSON templates with data bindings.
 5. `render_cfdi` — Parse CFDI 4.0 XML and render its official SAT printable PDF representation.
 6. `audit_pdf` — Run deep structural, DPI preflight, security threat, and bloat audits on a PDF.
-7. `extract_pdf` — Extract text (plain or positioned layout), tables, images, links, or attachments.
-8. `edit_pdf` — Stamp, watermark, impose (`n_up`), crop, resize, merge, split, redact, sanitize, or optimize PDFs.
+7. `extract_pdf` — Extract text (plain or XY-Cut layout), GFM Markdown, single-pass structured intelligence, tables, fonts, page labels, metadata, links, attachments, or search matches.
+8. `edit_pdf` — Repair damaged PDFs, attach/remove files, set page labels, stamp, watermark, impose (`n_up`), merge, split, redact, sanitize, diff, or optimize PDFs with stream deduplication.
 9. `sign_pdf` — Apply pure-OTP PAdES digital signatures (PKCS#8/PKCS#12, RSA/ECDSA, visible, multiple, TSA/LTV).
 10. `verify_signatures` — Cryptographically verify `/ByteRange` digests, PKCS#7 signatures, and X.509 trust chains.
 11. `prepare_compliance` — Prepare and validate PDF/A-3b, Factur-X, and PDF/UA-1 compliance.

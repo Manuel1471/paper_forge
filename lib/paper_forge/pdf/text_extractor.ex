@@ -1,7 +1,16 @@
 defmodule PaperForge.PDF.TextExtractor do
-  @moduledoc false
+  @moduledoc """
+  High-speed PDF text, layout span, table, and structured Markdown extractor.
+
+  Supports geometric XY-Cut multi-column reading order (`reading_order: :auto | :columns | :layout | :stream`),
+  `/ToUnicode` CMaps, full `/Subtype /Type3` font decoding (`/Encoding` `/Differences`,
+  Adobe Glyph List, `/CharProcs`, `/FontMatrix`, `/Widths`), and RAG-ready
+  GitHub-Flavored Markdown extraction (`extract_markdown/2`).
+  """
   import Bitwise
-  alias PaperForge.PDF.{Filters, Graph, Syntax}
+  alias PaperForge.Document
+  alias PaperForge.PDF.{Filters, Graph, Parser, Syntax}
+  alias PaperForge.PDF.TextExtractor.ReadingOrder
   alias PaperForge.Stream
 
   @white [0, 9, 10, 12, 13, 32]
@@ -41,6 +50,169 @@ defmodule PaperForge.PDF.TextExtractor do
   }
 
   @identity {1.0, 0.0, 0.0, 1.0, 0.0, 0.0}
+  @valid_reading_orders [:auto, :stream, :layout, :columns]
+  @default_font_matrix_a 0.001
+
+  # Standard Adobe Glyph List (AGL / AGLFN) mappings for Type3 and custom /Differences fonts.
+  @agl_glyphs %{
+    "space" => " ",
+    "nbspace" => "\u00A0",
+    "nonbreakingspace" => "\u00A0",
+    "exclam" => "!",
+    "quotedbl" => "\"",
+    "numbersign" => "#",
+    "dollar" => "$",
+    "percent" => "%",
+    "ampersand" => "&",
+    "quotesingle" => "'",
+    "parenleft" => "(",
+    "parenright" => ")",
+    "asterisk" => "*",
+    "plus" => "+",
+    "comma" => ",",
+    "hyphen" => "-",
+    "minus" => "-",
+    "period" => ".",
+    "slash" => "/",
+    "zero" => "0",
+    "one" => "1",
+    "two" => "2",
+    "three" => "3",
+    "four" => "4",
+    "five" => "5",
+    "six" => "6",
+    "seven" => "7",
+    "eight" => "8",
+    "nine" => "9",
+    "colon" => ":",
+    "semicolon" => ";",
+    "less" => "<",
+    "equal" => "=",
+    "greater" => ">",
+    "question" => "?",
+    "at" => "@",
+    "bracketleft" => "[",
+    "backslash" => "\\",
+    "bracketright" => "]",
+    "asciicircum" => "^",
+    "underscore" => "_",
+    "grave" => "`",
+    "braceleft" => "{",
+    "bar" => "|",
+    "braceright" => "}",
+    "asciitilde" => "~",
+    "fi" => "fi",
+    "fl" => "fl",
+    "ff" => "ff",
+    "ffi" => "ffi",
+    "ffl" => "ffl",
+    "Euro" => "€",
+    "sterling" => "£",
+    "yen" => "¥",
+    "cent" => "¢",
+    "currency" => "¤",
+    "section" => "§",
+    "copyright" => "©",
+    "registered" => "®",
+    "trademark" => "™",
+    "degree" => "°",
+    "plusminus" => "±",
+    "multiply" => "×",
+    "divide" => "÷",
+    "bullet" => "•",
+    "ellipsis" => "…",
+    "endash" => "–",
+    "emdash" => "—",
+    "quoteleft" => "‘",
+    "quoteright" => "’",
+    "quotedblleft" => "“",
+    "quotedblright" => "”",
+    "quotesinglbase" => "‚",
+    "quotedblbase" => "„",
+    "guilsinglleft" => "‹",
+    "guilsinglright" => "›",
+    "guillemotleft" => "«",
+    "guillemotright" => "»",
+    "dagger" => "†",
+    "daggerdbl" => "‡",
+    "perthousand" => "‰",
+    "periodcentered" => "·",
+    "middot" => "·",
+    "exclamdown" => "¡",
+    "questiondown" => "¿",
+    "AE" => "Æ",
+    "ae" => "æ",
+    "OE" => "Œ",
+    "oe" => "œ",
+    "germandbls" => "ß",
+    "Eth" => "Ð",
+    "eth" => "ð",
+    "Thorn" => "Þ",
+    "thorn" => "þ",
+    "Oslash" => "Ø",
+    "oslash" => "ø",
+    "Lslash" => "Ł",
+    "lslash" => "ł",
+    "Agrave" => "À",
+    "Aacute" => "Á",
+    "Acircumflex" => "Â",
+    "Atilde" => "Ã",
+    "Adieresis" => "Ä",
+    "Aring" => "Å",
+    "Ccedilla" => "Ç",
+    "Egrave" => "È",
+    "Eacute" => "É",
+    "Ecircumflex" => "Ê",
+    "Edieresis" => "Ë",
+    "Igrave" => "Ì",
+    "Iacute" => "Í",
+    "Icircumflex" => "Î",
+    "Idieresis" => "Ï",
+    "Ntilde" => "Ñ",
+    "Ograve" => "Ò",
+    "Oacute" => "Ó",
+    "Ocircumflex" => "Ô",
+    "Otilde" => "Õ",
+    "Odieresis" => "Ö",
+    "Ugrave" => "Ù",
+    "Uacute" => "Ú",
+    "Ucircumflex" => "Û",
+    "Udieresis" => "Ü",
+    "Yacute" => "Ý",
+    "Ydieresis" => "Ÿ",
+    "Scaron" => "Š",
+    "Zcaron" => "Ž",
+    "agrave" => "à",
+    "aacute" => "á",
+    "acircumflex" => "â",
+    "atilde" => "ã",
+    "adieresis" => "ä",
+    "aring" => "å",
+    "ccedilla" => "ç",
+    "egrave" => "è",
+    "eacute" => "é",
+    "ecircumflex" => "ê",
+    "edieresis" => "ë",
+    "igrave" => "ì",
+    "iacute" => "í",
+    "icircumflex" => "î",
+    "idieresis" => "ï",
+    "ntilde" => "ñ",
+    "ograve" => "ò",
+    "oacute" => "ó",
+    "ocircumflex" => "ô",
+    "otilde" => "õ",
+    "odieresis" => "ö",
+    "ugrave" => "ù",
+    "uacute" => "ú",
+    "ucircumflex" => "û",
+    "udieresis" => "ü",
+    "yacute" => "ý",
+    "ydieresis" => "ÿ",
+    "scaron" => "š",
+    "zcaron" => "ž",
+    ".notdef" => ""
+  }
 
   defdelegate extract_text(document, options \\ []), to: __MODULE__, as: :extract
 
@@ -52,6 +224,10 @@ defmodule PaperForge.PDF.TextExtractor do
     * `:pages` — `:all` (default), a `Range`, or a list of 1-based page numbers
     * `:format` — `:pages` (default, returns list of page maps) or `:text` (joined binary)
     * `:layout` — `false` (default) or `true` to include positioned `:spans`
+    * `:reading_order` — `:auto` (default; preserves single-column behavior and applies
+      geometric XY-Cut column ordering when clear vertical gutters are present),
+      `:stream` (raw PDF content stream order), `:layout` (top-to-bottom, left-to-right),
+      or `:columns` (force XY-Cut column ordering)
     * `:concurrency` — maximum parallel page-chunk workers; defaults to `1` (sequential,
       safe inside Oban or Phoenix LiveView workers without saturating BEAM schedulers).
       Pass `concurrency: :auto` to scale across `System.schedulers_online()` or a positive
@@ -61,6 +237,7 @@ defmodule PaperForge.PDF.TextExtractor do
     pages = Graph.pages!(document)
     selected = select_pages(pages, Keyword.get(options, :pages, :all))
     layout? = Keyword.get(options, :layout, false)
+    reading_order = validate_reading_order!(options)
     concurrency = validate_concurrency!(options)
 
     unless is_boolean(layout?) do
@@ -68,7 +245,9 @@ defmodule PaperForge.PDF.TextExtractor do
     end
 
     patterns = compile_stream_patterns()
-    extracted = extract_selected_pages(document, selected, layout?, concurrency, patterns)
+
+    extracted =
+      extract_selected_pages(document, selected, layout?, reading_order, concurrency, patterns)
 
     case Keyword.get(options, :format, :pages) do
       :pages -> extracted
@@ -76,6 +255,61 @@ defmodule PaperForge.PDF.TextExtractor do
       other -> raise ArgumentError, "invalid text extraction format: #{inspect(other)}"
     end
   end
+
+  @doc """
+  Extracts structured GitHub-Flavored Markdown from a parsed `%PaperForge.Document{}`
+  or raw PDF binary.
+
+  Infers `#` / `##` / `###` headings from font-size tiers relative to the document's
+  median body font size, orders multi-column pages via geometric XY-Cut (`reading_order: :auto`),
+  groups body lines into paragraphs, and renders detected tables as GFM Markdown tables.
+
+  ## Options
+
+    * `:pages` — `:all` (default), a `Range`, or a list of 1-based page numbers
+    * `:reading_order` — `:auto` (default), `:columns`, `:layout`, or `:stream`
+    * `:row_tolerance` — vertical table clustering tolerance in points (default `3.0`)
+    * `:min_rows` — minimum rows to qualify as a table (default `2`)
+    * `:min_columns` — minimum columns per row (default `2`)
+    * `:column_gap` — minimum horizontal gap between table columns in points (default `8.0`)
+    * `:concurrency` — parallel worker count (default `1`)
+  """
+  @spec extract_markdown(Document.t() | binary(), keyword()) :: {:ok, binary()} | {:error, term()}
+  def extract_markdown(source, options \\ [])
+
+  def extract_markdown(pdf, options) when is_binary(pdf) and is_list(options) do
+    case Parser.parse(pdf, options) do
+      {:ok, document} -> extract_markdown(document, options)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def extract_markdown(%Document{} = document, options) when is_list(options) do
+    reading_order = validate_reading_order!(options)
+    table_opts = build_table_opts!(options)
+
+    extract_opts =
+      Keyword.merge(options, layout: true, format: :pages, reading_order: reading_order)
+
+    pages = extract(document, extract_opts)
+
+    all_spans = Enum.flat_map(pages, & &1.spans)
+    body_size = median_body_font_size(all_spans)
+
+    markdown =
+      pages
+      |> Enum.map(&page_to_markdown(&1.spans, body_size, table_opts))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n\n")
+
+    {:ok, markdown}
+  rescue
+    e in ArgumentError -> {:error, e.message}
+  catch
+    {:paper_forge_error, reason} -> {:error, reason}
+  end
+
+  def extract_markdown(_source, _options), do: {:error, :invalid_document}
 
   @doc """
   Extracts reconstructed tables from a parsed PDF `document`.
@@ -91,24 +325,33 @@ defmodule PaperForge.PDF.TextExtractor do
       integer `N > 1` to opt into parallel page-chunk extraction on documents with 16+ pages.
   """
   def extract_tables(document, options \\ []) when is_list(options) do
-    row_tolerance = validate_non_neg_number!(options, :row_tolerance, 3.0)
-    min_rows = validate_pos_integer!(options, :min_rows, 2)
-    min_columns = validate_pos_integer!(options, :min_columns, 2)
-    column_gap = validate_non_neg_number!(options, :column_gap, 8.0)
+    table_opts = build_table_opts!(options)
     concurrency = validate_concurrency!(options)
 
     pages = Graph.pages!(document)
     selected = select_pages(pages, Keyword.get(options, :pages, :all))
     patterns = compile_stream_patterns()
 
-    table_opts = %{
-      row_tolerance: row_tolerance,
-      min_rows: min_rows,
-      min_columns: min_columns,
-      column_gap: column_gap
-    }
-
     extract_selected_tables(document, selected, table_opts, concurrency, patterns)
+  end
+
+  defp build_table_opts!(options) do
+    %{
+      row_tolerance: validate_non_neg_number!(options, :row_tolerance, 3.0),
+      min_rows: validate_pos_integer!(options, :min_rows, 2),
+      min_columns: validate_pos_integer!(options, :min_columns, 2),
+      column_gap: validate_non_neg_number!(options, :column_gap, 8.0)
+    }
+  end
+
+  defp validate_reading_order!(options) do
+    order = Keyword.get(options, :reading_order, :auto)
+
+    if order in @valid_reading_orders do
+      order
+    else
+      raise ArgumentError, "invalid reading_order option: #{inspect(order)}"
+    end
   end
 
   defp validate_concurrency!(options) do
@@ -129,7 +372,7 @@ defmodule PaperForge.PDF.TextExtractor do
     }
   end
 
-  defp extract_selected_pages(document, selected, layout?, concurrency, patterns) do
+  defp extract_selected_pages(document, selected, layout?, reading_order, concurrency, patterns) do
     page_count = length(selected)
 
     if page_count >= @parallel_page_threshold and concurrency > 1 do
@@ -139,21 +382,33 @@ defmodule PaperForge.PDF.TextExtractor do
       selected
       |> Enum.chunk_every(chunk_size)
       |> run_parallel_chunks(concurrency, fn chunk ->
-        extract_page_chunk(document, chunk, initial_cache, layout?, patterns)
+        extract_page_chunk(document, chunk, initial_cache, layout?, reading_order, patterns)
       end)
     else
-      extract_page_chunk(document, selected, %{}, layout?, patterns)
+      extract_page_chunk(document, selected, %{}, layout?, reading_order, patterns)
     end
   end
 
-  defp extract_page_chunk(document, chunk, initial_cache, layout?, patterns) do
+  defp extract_page_chunk(document, chunk, initial_cache, layout?, reading_order, patterns) do
+    collect_spans? = layout? or reading_order != :stream
+
     {rev_extracted, _font_cache} =
       Enum.reduce(chunk, {[], initial_cache}, fn {page, number}, {acc, font_cache} ->
-        {text, spans, next_cache} = extract_page(document, page, font_cache, layout?, patterns)
+        {stream_text, raw_spans, next_cache} =
+          extract_page(document, page, font_cache, collect_spans?, patterns)
+
+        {ordered_spans, reordered?} =
+          if collect_spans? do
+            ReadingOrder.order(raw_spans, reading_order)
+          else
+            {[], false}
+          end
+
+        text = if reordered?, do: ReadingOrder.spans_to_text(ordered_spans), else: stream_text
 
         entry =
           if layout? do
-            %{page: number, text: text, spans: sort_spans(spans)}
+            %{page: number, text: text, spans: ordered_spans}
           else
             %{page: number, text: text}
           end
@@ -192,7 +447,13 @@ defmodule PaperForge.PDF.TextExtractor do
     Enum.reverse(rev_tables)
   end
 
-  defp build_page_tables(spans, number, %{
+  defp build_page_tables(spans, number, table_opts) do
+    spans
+    |> build_page_table_regions(table_opts)
+    |> Enum.map(fn region -> %{page: number, rows: region.rows} end)
+  end
+
+  defp build_page_table_regions(spans, %{
          row_tolerance: row_tolerance,
          min_rows: min_rows,
          min_columns: min_columns,
@@ -202,11 +463,221 @@ defmodule PaperForge.PDF.TextExtractor do
     |> Enum.reject(&(String.trim(&1.text) == ""))
     |> sort_spans()
     |> cluster_rows(row_tolerance)
-    |> Enum.map(&split_row_columns(&1, column_gap))
-    |> detect_table_regions(min_rows, min_columns)
-    |> Enum.map(fn region ->
-      %{page: number, rows: align_table_region(region, column_gap)}
+    |> Enum.map(fn row_spans ->
+      {row_spans, split_row_columns(row_spans, column_gap)}
     end)
+    |> detect_table_regions_with_spans(min_rows, min_columns)
+    |> Enum.map(fn {region_spans, cell_rows} ->
+      ys = Enum.map(region_spans, & &1.y)
+      xs = Enum.map(region_spans, & &1.x)
+      x1s = Enum.map(region_spans, &(&1.x + ReadingOrder.span_width(&1)))
+
+      %{
+        rows: align_table_region(cell_rows, column_gap),
+        min_y: Enum.min(ys),
+        max_y: Enum.max(ys),
+        min_x: Enum.min(xs),
+        max_x: Enum.max(x1s)
+      }
+    end)
+  end
+
+  defp detect_table_regions_with_spans(rows, min_rows, min_columns) do
+    {regions, current} =
+      Enum.reduce(rows, {[], []}, fn {_row_spans, cells} = item, {regions, current} ->
+        if length(cells) >= min_columns do
+          {regions, [item | current]}
+        else
+          {flush_table_region_with_spans(regions, current, min_rows), []}
+        end
+      end)
+
+    regions
+    |> flush_table_region_with_spans(current, min_rows)
+    |> Enum.reverse()
+  end
+
+  defp flush_table_region_with_spans(regions, current, min_rows)
+       when length(current) >= min_rows do
+    ordered = Enum.reverse(current)
+    all_spans = Enum.flat_map(ordered, &elem(&1, 0))
+    cell_rows = Enum.map(ordered, &elem(&1, 1))
+    [{all_spans, cell_rows} | regions]
+  end
+
+  defp flush_table_region_with_spans(regions, _current, _min_rows), do: regions
+
+  # --- Markdown Structuring ---
+
+  defp median_body_font_size(spans) do
+    sizes =
+      spans
+      |> Enum.reject(&(String.trim(&1.text) == ""))
+      |> Enum.flat_map(fn span ->
+        if is_number(span.font_size) and span.font_size > 0 do
+          weight = max(String.length(String.trim(span.text)), 1)
+          List.duplicate(span.font_size * 1.0, min(weight, 40))
+        else
+          []
+        end
+      end)
+      |> Enum.sort()
+
+    case sizes do
+      [] -> 12.0
+      list -> Enum.at(list, div(length(list), 2))
+    end
+  end
+
+  defp page_to_markdown([], _body_size, _table_opts), do: ""
+
+  defp page_to_markdown(spans, body_size, table_opts) do
+    non_empty = Enum.reject(spans, &(String.trim(&1.text) == ""))
+    tables = build_page_table_regions(non_empty, table_opts)
+    indexed_tables = Enum.with_index(tables)
+
+    {items, _emitted} =
+      Enum.reduce(non_empty, {[], MapSet.new()}, fn span, state ->
+        classify_markdown_span(span, indexed_tables, state)
+      end)
+
+    items
+    |> Enum.reverse()
+    |> build_markdown_blocks(body_size)
+    |> Enum.join("\n\n")
+  end
+
+  defp classify_markdown_span(span, indexed_tables, {acc, emitted}) do
+    case find_enclosing_table(span, indexed_tables) do
+      nil ->
+        {[{:span, span} | acc], emitted}
+
+      {table, idx} ->
+        if MapSet.member?(emitted, idx),
+          do: {acc, emitted},
+          else: {[{:table, table.rows} | acc], MapSet.put(emitted, idx)}
+    end
+  end
+
+  defp find_enclosing_table(span, indexed_tables) do
+    Enum.find(indexed_tables, fn {table, _idx} ->
+      span.y >= table.min_y - 3.0 and span.y <= table.max_y + 3.0 and
+        span.x >= table.min_x - 3.0 and span.x <= table.max_x + 3.0
+    end)
+  end
+
+  defp build_markdown_blocks(items, body_size) do
+    items
+    |> Enum.chunk_by(&elem(&1, 0))
+    |> Enum.flat_map(fn
+      [{:table, _} | _] = table_items ->
+        Enum.map(table_items, fn {:table, rows} -> render_gfm_table(rows) end)
+
+      span_items ->
+        span_items
+        |> Enum.map(&elem(&1, 1))
+        |> spans_to_markdown_blocks(body_size)
+    end)
+  end
+
+  defp spans_to_markdown_blocks(spans, body_size) do
+    spans
+    |> group_ordered_lines()
+    |> Enum.map(&classify_line(&1, body_size))
+    |> merge_paragraph_lines()
+    |> Enum.map(&render_markdown_block/1)
+  end
+
+  defp group_ordered_lines([]), do: []
+
+  defp group_ordered_lines([first | rest]) do
+    {lines, current} =
+      Enum.reduce(rest, {[], [first]}, fn span, {acc, [prev | _] = group} ->
+        if abs(span.y - prev.y) <= 3.0 and span.x >= prev.x - 1.0 do
+          {acc, [span | group]}
+        else
+          {[Enum.reverse(group) | acc], [span]}
+        end
+      end)
+
+    Enum.reverse([Enum.reverse(current) | lines])
+  end
+
+  defp classify_line(line_spans, body_size) do
+    text = line_spans |> ReadingOrder.spans_to_text() |> String.trim()
+    y = hd(line_spans).y
+
+    font_size =
+      line_spans
+      |> Enum.map(&(&1.font_size * 1.0))
+      |> Enum.max(fn -> body_size end)
+
+    ratio = if body_size > 0, do: font_size / body_size, else: 1.0
+
+    kind =
+      cond do
+        ratio >= 1.5 -> {:heading, 1}
+        ratio >= 1.2 -> {:heading, 2}
+        ratio >= 1.08 and font_size - body_size >= 1.5 -> {:heading, 3}
+        true -> :paragraph
+      end
+
+    %{kind: kind, text: text, y: y, font_size: font_size}
+  end
+
+  defp merge_paragraph_lines(lines) do
+    {blocks, current} =
+      Enum.reduce(lines, {[], nil}, fn line, {acc, current} ->
+        merge_line_into_blocks(line, acc, current)
+      end)
+
+    blocks = if current, do: [current | blocks], else: blocks
+    Enum.reverse(blocks)
+  end
+
+  defp merge_line_into_blocks(%{kind: {:heading, _}} = line, acc, nil) do
+    {[line | acc], nil}
+  end
+
+  defp merge_line_into_blocks(%{kind: {:heading, _}} = line, acc, current) do
+    {[line, current | acc], nil}
+  end
+
+  defp merge_line_into_blocks(%{kind: :paragraph} = line, acc, nil) do
+    {acc, line}
+  end
+
+  defp merge_line_into_blocks(%{kind: :paragraph} = line, acc, current) do
+    vertical_gap = current.y - line.y
+    max_line_gap = max(current.font_size * 1.8, 16.0)
+
+    if vertical_gap > 0 and vertical_gap <= max_line_gap do
+      merged = %{current | text: current.text <> " " <> line.text, y: line.y}
+      {acc, merged}
+    else
+      {[current | acc], line}
+    end
+  end
+
+  defp render_markdown_block(%{kind: {:heading, level}, text: text}) do
+    String.duplicate("#", level) <> " " <> text
+  end
+
+  defp render_markdown_block(%{kind: :paragraph, text: text}), do: text
+
+  defp render_gfm_table([]), do: ""
+
+  defp render_gfm_table([header | body]) do
+    col_count = length(header)
+    header_line = format_gfm_row(header)
+    sep_line = "| " <> Enum.map_join(1..col_count, " | ", fn _ -> "---" end) <> " |"
+    body_lines = Enum.map(body, &format_gfm_row/1)
+    Enum.join([header_line, sep_line | body_lines], "\n")
+  end
+
+  defp format_gfm_row(cells) do
+    escaped = Enum.map(cells, &String.replace(&1, "|", "\\|"))
+    "| " <> Enum.join(escaped, " | ") <> " |"
   end
 
   defp warm_font_cache(_document, []), do: %{}
@@ -306,27 +777,6 @@ defmodule PaperForge.PDF.TextExtractor do
 
     %{x: x, text: text}
   end
-
-  defp detect_table_regions(rows, min_rows, min_columns) do
-    {regions, current} =
-      Enum.reduce(rows, {[], []}, fn row, {regions, current} ->
-        if length(row) >= min_columns do
-          {regions, [row | current]}
-        else
-          {flush_table_region(regions, current, min_rows), []}
-        end
-      end)
-
-    regions
-    |> flush_table_region(current, min_rows)
-    |> Enum.reverse()
-  end
-
-  defp flush_table_region(regions, current, min_rows) when length(current) >= min_rows do
-    [Enum.reverse(current) | regions]
-  end
-
-  defp flush_table_region(regions, _current, _min_rows), do: regions
 
   defp align_table_region(region, column_gap) do
     anchors =
@@ -505,15 +955,150 @@ defmodule PaperForge.PDF.TextExtractor do
         _ -> %{map: %{}, lengths: [1]}
       end
 
-    if map_size(cmap.map) == 0 do
-      :win_ansi_fast
-    else
-      encoding = Graph.resolve!(document, font_dict["Encoding"])
-      %{cmap: cmap.map, lengths: cmap.lengths, encoding: encoding_kind(encoding)}
+    encoding = Graph.resolve!(document, font_dict["Encoding"])
+    subtype = font_dict["Subtype"]
+    type3? = subtype == {:name, "Type3"}
+    differences = parse_encoding_differences(encoding)
+
+    cond do
+      type3? ->
+        build_type3_font_entry(document, font_dict, cmap, encoding, differences)
+
+      map_size(cmap.map) == 0 and map_size(differences) == 0 ->
+        :win_ansi_fast
+
+      map_size(cmap.map) == 0 ->
+        %{
+          cmap: %{},
+          lengths: [1],
+          encoding: encoding_kind(encoding),
+          differences: differences
+        }
+
+      true ->
+        %{
+          cmap: cmap.map,
+          lengths: cmap.lengths,
+          encoding: encoding_kind(encoding),
+          differences: differences
+        }
     end
   end
 
   defp build_font_entry(_document, _), do: :win_ansi_fast
+
+  defp build_type3_font_entry(document, font_dict, cmap, encoding, differences) do
+    char_procs = Graph.resolve!(document, font_dict["CharProcs"])
+    font_matrix = Graph.resolve!(document, font_dict["FontMatrix"])
+    widths = Graph.resolve!(document, font_dict["Widths"])
+    first_char = parse_first_char(font_dict["FirstChar"])
+    matrix_a = extract_font_matrix_a(font_matrix)
+    width_map = build_width_map(widths, first_char)
+
+    # Merge any glyph names present in /CharProcs if not already mapped via /Differences
+    merged_differences = merge_char_procs_fallback(differences, char_procs)
+
+    %{
+      type3?: true,
+      cmap: cmap.map,
+      lengths: cmap.lengths,
+      encoding: encoding_kind(encoding),
+      differences: merged_differences,
+      font_matrix_a: matrix_a,
+      widths: width_map
+    }
+  end
+
+  defp parse_encoding_differences(%{"Differences" => diffs}) when is_list(diffs) do
+    {map, _code} =
+      Enum.reduce(diffs, {%{}, 0}, fn
+        n, {acc, _code} when is_integer(n) and n >= 0 and n <= 255 ->
+          {acc, n}
+
+        {:name, glyph_name}, {acc, code} when code >= 0 and code <= 255 ->
+          decoded = glyph_name_to_unicode(glyph_name)
+          next_acc = if decoded != nil, do: Map.put(acc, code, decoded), else: acc
+          {next_acc, code + 1}
+
+        _, state ->
+          state
+      end)
+
+    map
+  end
+
+  defp parse_encoding_differences(_), do: %{}
+
+  defp merge_char_procs_fallback(differences, char_procs) when is_map(char_procs) do
+    # If /Differences already mapped codes, keep them; otherwise no numeric code exists
+    # on /CharProcs alone unless named like "gNN" or single ASCII char.
+    Enum.reduce(char_procs, differences, fn {glyph_name, _ref}, acc ->
+      case glyph_name do
+        <<byte>> when byte >= 32 and byte <= 126 ->
+          Map.put_new(acc, byte, <<byte>>)
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  defp merge_char_procs_fallback(differences, _), do: differences
+
+  defp glyph_name_to_unicode(name) when is_binary(name) do
+    case Map.fetch(@agl_glyphs, name) do
+      {:ok, unicode} ->
+        unicode
+
+      :error ->
+        decode_dynamic_glyph_name(name)
+    end
+  end
+
+  defp decode_dynamic_glyph_name(<<ch>>) when ch >= 32 and ch <= 126, do: <<ch>>
+
+  defp decode_dynamic_glyph_name(<<"uni", hex::binary-size(4)>>) do
+    decode_hex_codepoint(hex)
+  end
+
+  defp decode_dynamic_glyph_name(<<"u", hex::binary>>) when byte_size(hex) in 4..6 do
+    decode_hex_codepoint(hex)
+  end
+
+  defp decode_dynamic_glyph_name(name) do
+    # Strip Adobe glyph variants like "A.sc" or "fi.alt"
+    case String.split(name, ".", parts: 2) do
+      [base, _suffix] when base != "" and base != name -> glyph_name_to_unicode(base)
+      _ -> nil
+    end
+  end
+
+  defp decode_hex_codepoint(hex) do
+    case Integer.parse(hex, 16) do
+      {cp, ""} when cp > 0 and cp <= 0x10FFFF and cp not in 0xD800..0xDFFF ->
+        <<cp::utf8>>
+
+      _ ->
+        nil
+    end
+  end
+
+  defp parse_first_char(n) when is_integer(n) and n >= 0, do: n
+  defp parse_first_char(_), do: 0
+
+  defp extract_font_matrix_a([a | _]) when is_number(a) and a != 0, do: abs(a * 1.0)
+  defp extract_font_matrix_a(_), do: @default_font_matrix_a
+
+  defp build_width_map(widths, first_char) when is_list(widths) do
+    widths
+    |> Enum.with_index(first_char)
+    |> Enum.reduce(%{}, fn
+      {w, code}, acc when is_number(w) -> Map.put(acc, code, w * 1.0)
+      _, acc -> acc
+    end)
+  end
+
+  defp build_width_map(_, _), do: %{}
 
   defp encoding_kind({:name, "Identity-H"}), do: :identity
   defp encoding_kind({:name, "Identity-V"}), do: :identity
@@ -1434,31 +2019,58 @@ defmodule PaperForge.PDF.TextExtractor do
   defp append_decoded(state, token) do
     case string_bytes(token) do
       {:ok, bytes} ->
-        append_chunk(state, decode_text(bytes, state.font_entry))
+        chunk = decode_text(bytes, state.font_entry)
+        width = compute_type3_width(bytes, state.font_entry, state.font_size)
+        append_chunk(state, chunk, width)
 
       :error ->
         state
     end
   end
 
-  defp append_chunk(state, ""), do: state
+  defp append_chunk(state, chunk, width \\ nil)
+  defp append_chunk(state, "", _width), do: state
 
-  defp append_chunk(%{collect_spans?: false} = state, chunk) do
+  defp append_chunk(%{collect_spans?: false} = state, chunk, _width) do
     %{state | current_block: [chunk | state.current_block]}
   end
 
-  defp append_chunk(state, chunk) do
+  defp append_chunk(state, chunk, width) do
     {x, y} = current_position(state)
 
-    span = %{
-      text: chunk,
-      x: x,
-      y: y,
-      font_size: state.font_size
-    }
+    span =
+      %{
+        text: chunk,
+        x: x,
+        y: y,
+        font_size: state.font_size
+      }
+      |> maybe_put_span_width(width)
 
     %{state | current_block: [chunk | state.current_block], spans: [span | state.spans]}
   end
+
+  defp maybe_put_span_width(span, nil), do: span
+  defp maybe_put_span_width(span, w) when is_number(w) and w > 0, do: Map.put(span, :width, w)
+  defp maybe_put_span_width(span, _), do: span
+
+  defp compute_type3_width(
+         bytes,
+         %{type3?: true, widths: widths, font_matrix_a: matrix_a},
+         font_size
+       )
+       when map_size(widths) > 0 do
+    size = if is_number(font_size) and font_size > 0, do: font_size * 1.0, else: 10.0
+
+    total =
+      for <<byte <- bytes>>, reduce: 0.0 do
+        acc -> acc + Map.get(widths, byte, 0.0) * matrix_a * size
+      end
+
+    if total > 0.0, do: Float.round(total, 3), else: nil
+  end
+
+  defp compute_type3_width(_bytes, _font_entry, _font_size), do: nil
 
   defp flush_block(%{current_block: []} = state), do: state
 
@@ -1492,11 +2104,26 @@ defmodule PaperForge.PDF.TextExtractor do
 
   defp decode_text(bytes, :win_ansi_fast), do: decode_winansi(bytes)
 
-  defp decode_text(bytes, %{cmap: cmap, lengths: lengths, encoding: encoding}) do
-    decode_with_cmap(bytes, cmap, lengths, encoding, [])
+  defp decode_text(bytes, %{cmap: cmap, lengths: lengths, encoding: encoding} = font) do
+    if map_size(cmap) > 0 do
+      decode_with_cmap(bytes, cmap, lengths, encoding, [])
+    else
+      decode_with_differences(bytes, Map.get(font, :differences, %{}))
+    end
   end
 
   defp decode_text(bytes, _font), do: decode_winansi(bytes)
+
+  defp decode_with_differences(bytes, diffs) when map_size(diffs) == 0, do: decode_winansi(bytes)
+
+  defp decode_with_differences(bytes, diffs) do
+    for <<byte <- bytes>>, into: "" do
+      case Map.fetch(diffs, byte) do
+        {:ok, unicode} -> unicode
+        :error -> decode_winansi(<<byte>>)
+      end
+    end
+  end
 
   defp decode_with_cmap(<<>>, _cmap, _lengths, _encoding, acc) do
     acc |> Enum.reverse() |> IO.iodata_to_binary()

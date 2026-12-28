@@ -139,21 +139,29 @@ send_download(conn, {:binary, pdf_binary},
 )
 ```
 
-### 3. Open, Analyze, Edit & Optimize an Existing PDF
+### 3. Open, Repair, Analyze, Extract & Edit an Existing PDF
 
 ```elixir
-alias PaperForge.PDF.{Editor, Inspection}
+alias PaperForge.PDF.{Analyzer, Editor, Inspection, TextExtractor}
 
-{:ok, pdf} = PaperForge.open("statement.pdf", password: "secret")
+# Open (auto-repairs damaged/corrupt XRef tables with repair: true)
+{:ok, pdf} = PaperForge.open("statement.pdf", password: "secret", repair: true)
 
-# Audit geometry, fonts, image effective DPI preflight, threats & bloat
+# Single-pass document intelligence (pages, fonts, labels, metadata, links, images, tables)
 {:ok, report} = PaperForge.audit(pdf)
+{:ok, structured} = Analyzer.extract_structured(pdf)
+
+# Multi-column XY-Cut reading order, Type3 font decoding & RAG-ready Markdown
+{:ok, markdown} = TextExtractor.extract_markdown(pdf, reading_order: :auto)
 tables = Inspection.extract_tables(pdf)
 
-# Stamp, impose 2-up booklet/handout, and optimize streams/objects
-{:ok, stamped} = Editor.stamp_pages(pdf, "CONFIDENTIAL", angle: 45, opacity: 0.2)
+# Repair, attach files, set logical page labels, stamp, impose 2-up & deduplicate streams
+{:ok, repaired} = Editor.repair("damaged.pdf")
+{:ok, with_xml} = Editor.add_attachment(pdf, "invoice.xml", xml_bytes, mime_type: "application/xml")
+{:ok, labeled} = Editor.set_page_labels(with_xml, [{1, style: :roman_lower}, {3, style: :decimal, prefix: "A-"}])
+{:ok, stamped} = Editor.stamp_pages(labeled, "CONFIDENTIAL", angle: 45, opacity: 0.2)
 {:ok, handout} = Editor.n_up(stamped, 2, size: :a4, border: true)
-{:ok, compact} = Editor.optimize(handout, level: :standard)
+{:ok, compact, opt_report} = Editor.optimize_with_report(handout, deduplicate_streams: true)
 
 # Cryptographically verify PAdES /ByteRange + PKCS#7 signatures with X.509 trust store
 {:ok, [%{valid?: true, trusted?: true}]} =

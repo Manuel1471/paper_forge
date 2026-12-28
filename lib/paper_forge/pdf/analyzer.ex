@@ -38,6 +38,34 @@ defmodule PaperForge.PDF.Analyzer do
   @pdf_white [0, 9, 10, 12, 13, 32]
   @pdf_delim [?(, ?), ?<, ?>, ?[, ?], ?{, ?}, ?/, ?%]
 
+  @info_key_map [
+    {"Title", :title},
+    {"Author", :author},
+    {"Subject", :subject},
+    {"Keywords", :keywords},
+    {"Creator", :creator},
+    {"Producer", :producer},
+    {"CreationDate", :creation_date},
+    {"ModDate", :modification_date},
+    {"Trapped", :trapped}
+  ]
+
+  @roman_numerals [
+    {1000, "M"},
+    {900, "CM"},
+    {500, "D"},
+    {400, "CD"},
+    {100, "C"},
+    {90, "XC"},
+    {50, "L"},
+    {40, "XL"},
+    {10, "X"},
+    {9, "IX"},
+    {5, "V"},
+    {4, "IV"},
+    {1, "I"}
+  ]
+
   @type source :: Document.t() | binary()
 
   @doc """
@@ -112,6 +140,93 @@ defmodule PaperForge.PDF.Analyzer do
          {:ok, document} <- parse_source(source, options) do
       run_safely(fn -> do_search_text(document, query, case_sensitive?, options) end)
     end
+  end
+
+  @doc """
+  Returns a detailed per-font inventory across selected pages, including
+  `name`, `base_font`, `subtype`, `embedded?`, `subset?`, `encoding`, and `pages`.
+
+  ## Options
+
+  - `:pages` - `:all` (default), a `Range`, or a list of 1-based page numbers.
+  - `:password` - password for encrypted PDFs when passing a raw binary.
+  """
+  @spec extract_fonts(source(), keyword()) :: {:ok, [map()]} | {:error, term()}
+  def extract_fonts(source, options \\ []) when is_list(options) do
+    with {:ok, document} <- parse_source(source, options) do
+      run_safely(fn ->
+        pages = Graph.pages!(document)
+        selected = select_pages(pages, Keyword.get(options, :pages, :all))
+        do_extract_fonts(document, selected)
+      end)
+    end
+  end
+
+  @doc "Same as `extract_fonts/2`, raising on error."
+  @spec extract_fonts!(source(), keyword()) :: [map()]
+  def extract_fonts!(source, options \\ []) when is_list(options) do
+    unwrap!(extract_fonts(source, options), "Font extraction failed")
+  end
+
+  @doc """
+  Reads `/Catalog /PageLabels` and returns a list of resolved logical page label
+  strings for every page (e.g. `["i", "ii", "iii", "A-1", "A-2"]`).
+
+  When `/PageLabels` is absent, returns 1-based decimal strings (`["1", "2", ...]`).
+  """
+  @spec extract_page_labels(source(), keyword()) :: {:ok, [binary()]} | {:error, term()}
+  def extract_page_labels(source, options \\ []) when is_list(options) do
+    with {:ok, document} <- parse_source(source, options) do
+      run_safely(fn ->
+        pages = Graph.pages!(document)
+        do_extract_page_labels(document, length(pages))
+      end)
+    end
+  end
+
+  @doc "Same as `extract_page_labels/2`, raising on error."
+  @spec extract_page_labels!(source(), keyword()) :: [binary()]
+  def extract_page_labels!(source, options \\ []) when is_list(options) do
+    unwrap!(extract_page_labels(source, options), "Page label extraction failed")
+  end
+
+  @doc """
+  Extracts structured document metadata combining `/Info` and catalog XMP `/Metadata`,
+  returning `%{info: %{...}, xmp: %{...}, page_count: n, pdf_version: version}`.
+  """
+  @spec extract_metadata(source(), keyword()) :: {:ok, map()} | {:error, term()}
+  def extract_metadata(source, options \\ []) when is_list(options) do
+    with {:ok, document} <- parse_source(source, options) do
+      run_safely(fn ->
+        pages = Graph.pages!(document)
+        do_extract_metadata(document, length(pages))
+      end)
+    end
+  end
+
+  @doc "Same as `extract_metadata/2`, raising on error."
+  @spec extract_metadata!(source(), keyword()) :: map()
+  def extract_metadata!(source, options \\ []) when is_list(options) do
+    unwrap!(extract_metadata(source, options), "Metadata extraction failed")
+  end
+
+  @doc """
+  Single-pass document-intelligence extraction that parses the PDF binary once and
+  returns `%{page_count, metadata, page_labels, fonts, links, images, tables, text, pages}`.
+
+  Ideal for RAG pipelines, indexing, and comprehensive document auditing.
+  """
+  @spec extract_structured(source(), keyword()) :: {:ok, map()} | {:error, term()}
+  def extract_structured(source, options \\ []) when is_list(options) do
+    with {:ok, document} <- parse_source(source, options) do
+      run_safely(fn -> do_extract_structured(document, options) end)
+    end
+  end
+
+  @doc "Same as `extract_structured/2`, raising on error."
+  @spec extract_structured!(source(), keyword()) :: map()
+  def extract_structured!(source, options \\ []) when is_list(options) do
+    unwrap!(extract_structured(source, options), "Structured extraction failed")
   end
 
   defp do_extract_images(document, options) do
@@ -1617,5 +1732,345 @@ defmodule PaperForge.PDF.Analyzer do
 
   defp select_pages(_pages, selection) do
     raise ArgumentError, "invalid page selection: #{inspect(selection)}"
+  end
+
+  # --- New Extraction Implementations ---
+
+  defp unwrap!({:ok, value}, _label), do: value
+
+  defp unwrap!({:error, reason}, label) do
+    raise ArgumentError, "#{label}: #{inspect(reason)}"
+  end
+
+  defp do_extract_fonts(document, selected_pages) do
+    {fonts_acc, _cache} =
+      Enum.reduce(selected_pages, {%{}, %{}}, fn {page, page_num}, {f_acc, cache} ->
+        resources = resolve_dict(document, page.dictionary["Resources"])
+        accumulate_page_fonts(document, resources, page_num, f_acc, cache)
+      end)
+
+    fonts_acc
+    |> finalize_fonts()
+    |> Enum.map(fn font ->
+      %{
+        name: font.name,
+        base_font: font.base_font,
+        subtype: font.subtype,
+        embedded?: font.embedded,
+        subset?: font.subset,
+        encoding: font.encoding,
+        pages: font.pages
+      }
+    end)
+  end
+
+  defp do_extract_page_labels(_document, 0), do: []
+
+  defp do_extract_page_labels(document, page_count) do
+    cat = catalog(document)
+
+    case cat["PageLabels"] do
+      nil ->
+        Enum.map(1..page_count, &Integer.to_string/1)
+
+      tree_ref ->
+        {entries, _seen} = read_number_tree(document, tree_ref, MapSet.new(), 0)
+        sorted = Enum.sort_by(entries, &elem(&1, 0))
+        resolve_page_labels(document, sorted, page_count)
+    end
+  end
+
+  defp read_number_tree(_document, nil, seen, _depth), do: {[], seen}
+
+  defp read_number_tree(_document, _ref, _seen, depth) when depth > 100 do
+    Syntax.fail(:number_tree_too_deep)
+  end
+
+  defp read_number_tree(document, ref, seen, depth) do
+    if MapSet.member?(seen, ref), do: Syntax.fail(:cyclic_number_tree)
+    seen = MapSet.put(seen, ref)
+
+    case resolve_dict(document, ref) do
+      nil ->
+        {[], seen}
+
+      node ->
+        nums = parse_nums_array(document, node["Nums"])
+        kids = Graph.resolve!(document, node["Kids"]) || []
+        collect_number_tree_kids(document, kids, nums, seen, depth)
+    end
+  end
+
+  defp collect_number_tree_kids(document, kids, nums, seen, depth) when is_list(kids) do
+    Enum.reduce(kids, {nums, seen}, fn kid, {acc, acc_seen} ->
+      {child_nums, next_seen} = read_number_tree(document, kid, acc_seen, depth + 1)
+      {acc ++ child_nums, next_seen}
+    end)
+  end
+
+  defp collect_number_tree_kids(_document, _kids, nums, seen, _depth), do: {nums, seen}
+
+  defp parse_nums_array(_document, nil), do: []
+
+  defp parse_nums_array(document, nums_ref) do
+    case Graph.resolve!(document, nums_ref) do
+      list when is_list(list) ->
+        list
+        |> Enum.chunk_every(2)
+        |> Enum.flat_map(&parse_num_pair(document, &1))
+
+      _ ->
+        []
+    end
+  end
+
+  defp parse_num_pair(document, [idx, dict_ref]) when is_integer(idx) and idx >= 0 do
+    case resolve_dict(document, dict_ref) do
+      dict when is_map(dict) -> [{idx, dict}]
+      _ -> []
+    end
+  end
+
+  defp parse_num_pair(_document, _other), do: []
+
+  defp resolve_page_labels(document, sorted_ranges, page_count) do
+    Enum.map(0..(page_count - 1), fn page_idx ->
+      case active_label_range(sorted_ranges, page_idx, nil) do
+        nil ->
+          Integer.to_string(page_idx + 1)
+
+        {start_idx, dict} ->
+          format_page_label(document, dict, page_idx - start_idx)
+      end
+    end)
+  end
+
+  defp active_label_range([], _page_idx, current), do: current
+
+  defp active_label_range([{idx, _dict} = entry | rest], page_idx, _current)
+       when idx <= page_idx do
+    active_label_range(rest, page_idx, entry)
+  end
+
+  defp active_label_range(_rest, _page_idx, current), do: current
+
+  defp format_page_label(document, dict, offset) do
+    prefix = decode_text(Graph.resolve!(document, dict["P"])) || ""
+
+    start =
+      case Graph.resolve!(document, dict["St"]) do
+        n when is_integer(n) and n >= 1 -> n
+        _ -> 1
+      end
+
+    number = start + offset
+    suffix = format_label_number(dict["S"], number)
+    prefix <> suffix
+  end
+
+  defp format_label_number({:name, "D"}, n), do: Integer.to_string(n)
+  defp format_label_number({:name, "R"}, n), do: to_roman(n)
+  defp format_label_number({:name, "r"}, n), do: String.downcase(to_roman(n))
+  defp format_label_number({:name, "A"}, n), do: to_alpha_label(n, ?A)
+  defp format_label_number({:name, "a"}, n), do: to_alpha_label(n, ?a)
+  defp format_label_number(_none, _n), do: ""
+
+  defp to_roman(n) when is_integer(n) and n > 0 do
+    do_to_roman(n, @roman_numerals, [])
+  end
+
+  defp to_roman(n), do: Integer.to_string(n)
+
+  defp do_to_roman(0, _table, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
+
+  defp do_to_roman(n, [{val, sym} | _rest] = table, acc) when n >= val do
+    do_to_roman(n - val, table, [sym | acc])
+  end
+
+  defp do_to_roman(n, [_ | rest], acc), do: do_to_roman(n, rest, acc)
+
+  defp to_alpha_label(n, base) when is_integer(n) and n > 0 do
+    letter = base + rem(n - 1, 26)
+    repeat = div(n - 1, 26) + 1
+    String.duplicate(<<letter>>, repeat)
+  end
+
+  defp to_alpha_label(n, _base), do: Integer.to_string(n)
+
+  defp do_extract_metadata(document, page_count) do
+    %{
+      info: extract_info_metadata(document),
+      xmp: extract_xmp_metadata(document),
+      page_count: page_count,
+      pdf_version: document.pdf_version
+    }
+  end
+
+  defp extract_info_metadata(document) do
+    case resolve_dict(document, document.info_reference) do
+      nil -> %{}
+      info -> collect_info_entries(document, info)
+    end
+  end
+
+  defp collect_info_entries(document, info) do
+    Enum.reduce(@info_key_map, %{}, fn {pdf_key, atom_key}, acc ->
+      case decode_info_value(Graph.resolve!(document, info[pdf_key])) do
+        nil -> acc
+        val -> Map.put(acc, atom_key, val)
+      end
+    end)
+  end
+
+  defp decode_info_value({:name, name}) when is_binary(name), do: name
+  defp decode_info_value(other), do: decode_text(other)
+
+  defp extract_xmp_metadata(document) do
+    cat = catalog(document)
+
+    case Graph.resolve!(document, cat["Metadata"]) do
+      %Stream{} = stream ->
+        xml = decode_xmp_stream(stream)
+        parse_xmp_fields(xml)
+
+      _ ->
+        %{}
+    end
+  end
+
+  defp decode_xmp_stream(%Stream{} = stream) do
+    case Filters.decode(stream) do
+      {:ok, bytes} -> bytes
+      {:error, _} -> IO.iodata_to_binary(stream.data)
+    end
+  end
+
+  defp parse_xmp_fields(xml) when is_binary(xml) do
+    %{}
+    |> maybe_put_xmp(:title, extract_xmp_bag_or_text(xml, "dc:title"))
+    |> maybe_put_xmp(:creator, extract_xmp_list_or_text(xml, "dc:creator"))
+    |> maybe_put_xmp(:description, extract_xmp_bag_or_text(xml, "dc:description"))
+    |> maybe_put_xmp(:subject, extract_xmp_list_or_text(xml, "dc:subject"))
+    |> maybe_put_xmp(:producer, extract_xmp_tag_or_attr(xml, "pdf:Producer"))
+    |> maybe_put_xmp(:keywords, extract_xmp_tag_or_attr(xml, "pdf:Keywords"))
+    |> maybe_put_xmp(:creator_tool, extract_xmp_tag_or_attr(xml, "xmp:CreatorTool"))
+    |> maybe_put_xmp(:create_date, extract_xmp_tag_or_attr(xml, "xmp:CreateDate"))
+    |> maybe_put_xmp(:modify_date, extract_xmp_tag_or_attr(xml, "xmp:ModifyDate"))
+    |> maybe_put_xmp(:pdfa_part, extract_xmp_tag_or_attr(xml, "pdfaid:part"))
+    |> maybe_put_xmp(:pdfa_conformance, extract_xmp_tag_or_attr(xml, "pdfaid:conformance"))
+    |> maybe_put_xmp(:pdfua_part, extract_xmp_tag_or_attr(xml, "pdfuaid:part"))
+  end
+
+  defp maybe_put_xmp(map, _key, nil), do: map
+  defp maybe_put_xmp(map, _key, ""), do: map
+  defp maybe_put_xmp(map, _key, []), do: map
+  defp maybe_put_xmp(map, key, value), do: Map.put(map, key, value)
+
+  defp extract_xmp_tag_or_attr(xml, tag) do
+    escaped = Regex.escape(tag)
+
+    case Regex.run(~r/<#{escaped}[^>]*>([^<]+)<\/#{escaped}>/s, xml) do
+      [_, inner] ->
+        unescape_xml(String.trim(inner))
+
+      nil ->
+        case Regex.run(~r/#{escaped}\s*=\s*["']([^"']+)["']/, xml) do
+          [_, val] -> unescape_xml(String.trim(val))
+          nil -> nil
+        end
+    end
+  end
+
+  defp extract_xmp_bag_or_text(xml, tag) do
+    escaped = Regex.escape(tag)
+
+    case Regex.run(~r/<#{escaped}[^>]*>(.*?)<\/#{escaped}>/s, xml) do
+      [_, inner] ->
+        case Regex.run(~r/<rdf:li[^>]*>(.*?)<\/rdf:li>/s, inner) do
+          [_, item] -> unescape_xml(String.trim(item))
+          nil -> unescape_xml(String.trim(strip_xml_tags(inner)))
+        end
+
+      nil ->
+        nil
+    end
+  end
+
+  defp extract_xmp_list_or_text(xml, tag) do
+    escaped = Regex.escape(tag)
+
+    case Regex.run(~r/<#{escaped}[^>]*>(.*?)<\/#{escaped}>/s, xml) do
+      [_, inner] -> parse_xmp_list_inner(inner)
+      nil -> nil
+    end
+  end
+
+  defp parse_xmp_list_inner(inner) do
+    items =
+      ~r/<rdf:li[^>]*>(.*?)<\/rdf:li>/s
+      |> Regex.scan(inner)
+      |> Enum.map(fn [_, item] -> unescape_xml(String.trim(item)) end)
+      |> Enum.reject(&(&1 == ""))
+
+    case items do
+      [] ->
+        text = unescape_xml(String.trim(strip_xml_tags(inner)))
+        if text == "", do: nil, else: text
+
+      [single] ->
+        single
+
+      many ->
+        many
+    end
+  end
+
+  defp strip_xml_tags(str), do: Regex.replace(~r/<[^>]+>/, str, "")
+
+  defp unescape_xml(str) do
+    str
+    |> String.replace("&lt;", "<")
+    |> String.replace("&gt;", ">")
+    |> String.replace("&quot;", "\"")
+    |> String.replace("&apos;", "'")
+    |> String.replace("&amp;", "&")
+  end
+
+  defp do_extract_structured(document, options) do
+    doc_pages = Graph.pages!(document)
+    page_count = length(doc_pages)
+    selection = Keyword.get(options, :pages, :all)
+    selected = select_pages(doc_pages, selection)
+
+    metadata = do_extract_metadata(document, page_count)
+    page_labels = do_extract_page_labels(document, page_count)
+    fonts = do_extract_fonts(document, selected)
+    links = Enum.flat_map(selected, fn {p, num} -> extract_page_links(document, p, num) end)
+    images = Enum.flat_map(selected, fn {p, num} -> extract_page_images(document, p, num) end)
+    tables = TextExtractor.extract_tables(document, pages: selection)
+    extracted_pages = TextExtractor.extract(document, pages: selection, format: :pages)
+    text_by_page = Map.new(extracted_pages, fn p -> {p.page, p.text} end)
+    full_text = Enum.map_join(extracted_pages, "\n\n", & &1.text)
+
+    pages =
+      Enum.map(selected, fn {page, page_num} ->
+        page_info = analyze_page(document, page, page_num)
+
+        page_info
+        |> Map.put(:label, Enum.at(page_labels, page_num - 1))
+        |> Map.put(:text, Map.get(text_by_page, page_num, ""))
+      end)
+
+    %{
+      page_count: page_count,
+      metadata: metadata,
+      page_labels: page_labels,
+      fonts: fonts,
+      links: links,
+      images: images,
+      tables: tables,
+      text: full_text,
+      pages: pages
+    }
   end
 end

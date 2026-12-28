@@ -151,6 +151,7 @@ defmodule PaperForge.MixProject do
         "PDF Analysis & Editing": [
           PaperForge.PDF.Analyzer,
           PaperForge.PDF.Inspection,
+          PaperForge.PDF.TextExtractor,
           PaperForge.PDF.Editor,
           PaperForge.PDF.Transformation,
           PaperForge.PDF.Composer,

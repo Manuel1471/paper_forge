@@ -28,6 +28,7 @@ defmodule PaperForge.MCP.Server do
   alias PaperForge.PDF.Analyzer
   alias PaperForge.PDF.Editor
   alias PaperForge.PDF.Inspection
+  alias PaperForge.PDF.TextExtractor
   alias PaperForge.PDF.Transformation
   alias PaperForge.Signature
   alias PaperForge.Signature.Providers.OTP
@@ -36,6 +37,22 @@ defmodule PaperForge.MCP.Server do
   @protocol_version "2024-11-05"
   @server_name "paper_forge"
   @server_version "1.8.0"
+
+  @reading_order_allowlist %{
+    "auto" => :auto,
+    "columns" => :columns,
+    "layout" => :layout,
+    "stream" => :stream
+  }
+
+  @page_label_style_allowlist %{
+    "decimal" => :decimal,
+    "roman_upper" => :roman_upper,
+    "roman_lower" => :roman_lower,
+    "alpha_upper" => :alpha_upper,
+    "alpha_lower" => :alpha_lower,
+    "none" => :none
+  }
 
   @theme_allowlist %{
     "minimal" => :minimal,
@@ -631,12 +648,38 @@ defmodule PaperForge.MCP.Server do
     end
   end
 
-  defp run_extraction("text", doc, _args, concurrency_opts) do
-    {:ok, Inspection.extract_text(doc, concurrency_opts)}
+  defp run_extraction("text", doc, args, concurrency_opts) do
+    with {:ok, ro_opts} <- parse_reading_order_opt(args) do
+      {:ok, Inspection.extract_text(doc, ro_opts ++ concurrency_opts)}
+    end
   end
 
-  defp run_extraction("layout", doc, _args, concurrency_opts) do
-    {:ok, Inspection.extract_text(doc, [{:layout, true} | concurrency_opts])}
+  defp run_extraction("layout", doc, args, concurrency_opts) do
+    with {:ok, ro_opts} <- parse_reading_order_opt(args) do
+      {:ok, Inspection.extract_text(doc, [{:layout, true} | ro_opts ++ concurrency_opts])}
+    end
+  end
+
+  defp run_extraction("markdown", doc, args, concurrency_opts) do
+    with {:ok, ro_opts} <- parse_reading_order_opt(args) do
+      TextExtractor.extract_markdown(doc, ro_opts ++ concurrency_opts)
+    end
+  end
+
+  defp run_extraction("structured", doc, _args, concurrency_opts) do
+    Analyzer.extract_structured(doc, concurrency_opts)
+  end
+
+  defp run_extraction("fonts", doc, _args, _concurrency_opts) do
+    Analyzer.extract_fonts(doc)
+  end
+
+  defp run_extraction("page_labels", doc, _args, _concurrency_opts) do
+    Analyzer.extract_page_labels(doc)
+  end
+
+  defp run_extraction("metadata", doc, _args, _concurrency_opts) do
+    Analyzer.extract_metadata(doc)
   end
 
   defp run_extraction("tables", doc, _args, concurrency_opts) do
@@ -818,6 +861,57 @@ defmodule PaperForge.MCP.Server do
     end
   end
 
+  defp dispatch_edit("repair", args, ctx) do
+    with {:ok, input_path} <- resolve_required_path(args, "input_path", ctx),
+         {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
+         {:ok, repaired_bytes} <- Editor.repair(input_path, maybe_password_opt(args)),
+         :ok <- write_binary(output_path, repaired_bytes) do
+      {:ok, %{operation: "repair", path: output_path, bytes: byte_size(repaired_bytes)}}
+    end
+  end
+
+  defp dispatch_edit("add_attachment", args, ctx) do
+    with {:ok, input_path} <- resolve_required_path(args, "input_path", ctx),
+         {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
+         {:ok, attachment_path} <- resolve_required_path(args, "attachment_path", ctx),
+         {:ok, data} <- read_file(attachment_path),
+         filename = Map.get(args, "filename") || Path.basename(attachment_path),
+         opts =
+           []
+           |> maybe_put_string(:mime_type, Map.get(args, "mime_type"))
+           |> maybe_put_string(:description, Map.get(args, "description")),
+         {:ok, pdf_bytes} <- Editor.add_attachment(input_path, filename, data, opts),
+         :ok <- write_binary(output_path, pdf_bytes) do
+      {:ok,
+       %{
+         operation: "add_attachment",
+         path: output_path,
+         filename: filename,
+         bytes: byte_size(pdf_bytes)
+       }}
+    end
+  end
+
+  defp dispatch_edit("remove_attachments", args, ctx) do
+    with {:ok, input_path} <- resolve_required_path(args, "input_path", ctx),
+         {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
+         opts = maybe_put_list([], :names, Map.get(args, "names")),
+         {:ok, pdf_bytes} <- Editor.remove_attachments(input_path, opts),
+         :ok <- write_binary(output_path, pdf_bytes) do
+      {:ok, %{operation: "remove_attachments", path: output_path, bytes: byte_size(pdf_bytes)}}
+    end
+  end
+
+  defp dispatch_edit("set_page_labels", args, ctx) do
+    with {:ok, input_path} <- resolve_required_path(args, "input_path", ctx),
+         {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
+         {:ok, specs} <- parse_page_label_specs(Map.get(args, "labels")),
+         {:ok, pdf_bytes} <- Editor.set_page_labels(input_path, specs),
+         :ok <- write_binary(output_path, pdf_bytes) do
+      {:ok, %{operation: "set_page_labels", path: output_path, bytes: byte_size(pdf_bytes)}}
+    end
+  end
+
   defp dispatch_edit("diff", args, ctx) do
     with {:ok, input_path} <- resolve_required_path(args, "input_path", ctx),
          {:ok, other_path} <- resolve_required_path(args, "other_path", ctx),
@@ -829,6 +923,39 @@ defmodule PaperForge.MCP.Server do
   defp dispatch_edit(operation, _args, _ctx) do
     {:error, {:unsupported_edit_operation, operation}}
   end
+
+  defp parse_reading_order_opt(args) do
+    case optional_allowlisted(@reading_order_allowlist, args, "reading_order", :reading_order) do
+      {:ok, nil} -> {:ok, []}
+      {:ok, mode} -> {:ok, [reading_order: mode]}
+      error -> error
+    end
+  end
+
+  defp parse_page_label_specs(labels) when is_list(labels) and labels != [] do
+    Enum.reduce_while(labels, {:ok, []}, fn entry, {:ok, acc} ->
+      with true <- is_map(entry),
+           page when is_integer(page) and page >= 1 <- Map.get(entry, "page"),
+           {:ok, style} <-
+             optional_allowlisted(@page_label_style_allowlist, entry, "style", :style) do
+        opts =
+          []
+          |> maybe_put_atom(:style, style || :decimal)
+          |> maybe_put_string(:prefix, Map.get(entry, "prefix"))
+          |> maybe_put_int(:start, Map.get(entry, "start"))
+
+        {:cont, {:ok, [{page, opts} | acc]}}
+      else
+        _ -> {:halt, {:error, :invalid_page_labels}}
+      end
+    end)
+    |> case do
+      {:ok, specs} -> {:ok, Enum.reverse(specs)}
+      error -> error
+    end
+  end
+
+  defp parse_page_label_specs(_), do: {:error, :invalid_page_labels}
 
   defp write_split_documents(docs, output_dir) do
     docs
@@ -1451,12 +1578,29 @@ defmodule PaperForge.MCP.Server do
       ),
       tool_schema(
         "extract_pdf",
-        "Extracts text, positioned layout spans, tables, links, embedded attachments, or search matches from a PDF.",
+        "Extracts text, positioned layout spans, structured Markdown, single-pass structured document intelligence, tables, fonts, page labels, metadata, links, embedded attachments, or search matches from a PDF.",
         %{
           "path" => %{"type" => "string"},
           "mode" => %{
             "type" => "string",
-            "enum" => ["text", "layout", "tables", "links", "attachments", "search"]
+            "enum" => [
+              "text",
+              "layout",
+              "markdown",
+              "structured",
+              "tables",
+              "fonts",
+              "page_labels",
+              "metadata",
+              "links",
+              "attachments",
+              "search"
+            ]
+          },
+          "reading_order" => %{
+            "type" => "string",
+            "enum" => ["auto", "columns", "layout", "stream"],
+            "description" => "Multi-column XY-Cut reading order mode (default auto)"
           },
           "query" => %{"type" => "string", "description" => "Search query when mode is search"},
           "password" => %{"type" => "string"},
@@ -1468,7 +1612,7 @@ defmodule PaperForge.MCP.Server do
       ),
       tool_schema(
         "edit_pdf",
-        "Unified PDF editing tool supporting merge, split, extract_pages, overlay, stamp, watermark, page_numbers, bates_numbers, n_up, optimize, scrub_metadata, sanitize, redact, and diff.",
+        "Unified PDF editing tool supporting merge, split, extract_pages, overlay, stamp, watermark, page_numbers, bates_numbers, n_up, optimize, scrub_metadata, sanitize, redact, repair, add_attachment, remove_attachments, set_page_labels, and diff.",
         %{
           "operation" => %{
             "type" => "string",
@@ -1486,6 +1630,10 @@ defmodule PaperForge.MCP.Server do
               "scrub_metadata",
               "sanitize",
               "redact",
+              "repair",
+              "add_attachment",
+              "remove_attachments",
+              "set_page_labels",
               "diff"
             ]
           },
@@ -1495,6 +1643,12 @@ defmodule PaperForge.MCP.Server do
           "output_dir" => %{"type" => "string"},
           "overlay_path" => %{"type" => "string"},
           "other_path" => %{"type" => "string"},
+          "attachment_path" => %{"type" => "string"},
+          "filename" => %{"type" => "string"},
+          "mime_type" => %{"type" => "string"},
+          "description" => %{"type" => "string"},
+          "names" => %{"type" => "array", "items" => %{"type" => "string"}},
+          "labels" => %{"type" => "array", "items" => %{"type" => "object"}},
           "text" => %{"type" => "string"},
           "prefix" => %{"type" => "string"},
           "position" => %{"type" => "string"},
