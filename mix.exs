@@ -196,6 +196,7 @@ defmodule PaperForge.MixProject do
           PaperForge.Runtime.LiveDashboard,
           PaperForge.Integrations.Oban,
           PaperForge.Integrations.LiveView,
+          PaperForge.MCP.Server,
           PaperForge.Telemetry,
           PaperForge.RenderStats,
           PaperForge.Validation,

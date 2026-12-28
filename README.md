@@ -162,6 +162,27 @@ For declarative `.paperforge` templates, hot-reload preview (`mix paper_forge.pr
 
 ---
 
+## AI Agents, Skills & MCP Server
+
+PaperForge ships a built-in, zero-dependency pure-Elixir **Model Context Protocol (MCP)** server (`mix paper_forge.mcp`) alongside a complete AI agent skill (`skills/paper_forge/SKILL.md`) and Elixir usage guide (`usage-rules.md`).
+
+Connect PaperForge directly to **Claude Code**, **Cursor**, **Antigravity**, or **Gemini CLI**:
+
+```json
+{
+  "mcpServers": {
+    "paper_forge": {
+      "command": "mix",
+      "args": ["paper_forge.mcp", "--root", "."]
+    }
+  }
+}
+```
+
+The MCP server (`PaperForge.MCP.Server`) exposes 11 workspace-scoped tools: `list_capabilities`, `render_html`, `render_template`, `render_declarative`, `render_cfdi`, `audit_pdf`, `extract_pdf`, `edit_pdf`, `sign_pdf`, `verify_signatures`, and `prepare_compliance`. Point your agent at `skills/paper_forge/SKILL.md` and `usage-rules.md` for full `v1.8.0` API idioms and invariants.
+
+---
+
 ## Guides & Documentation Map
 
 | Guide | Topic |
