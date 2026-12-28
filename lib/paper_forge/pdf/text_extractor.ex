@@ -237,7 +237,8 @@ defmodule PaperForge.PDF.TextExtractor do
     pages = Graph.pages!(document)
     selected = select_pages(pages, Keyword.get(options, :pages, :all))
     layout? = Keyword.get(options, :layout, false)
-    reading_order = validate_reading_order!(options)
+    default_order = if layout?, do: :auto, else: :stream
+    reading_order = validate_reading_order!(options, default_order)
     concurrency = validate_concurrency!(options)
 
     unless is_boolean(layout?) do
@@ -344,8 +345,8 @@ defmodule PaperForge.PDF.TextExtractor do
     }
   end
 
-  defp validate_reading_order!(options) do
-    order = Keyword.get(options, :reading_order, :auto)
+  defp validate_reading_order!(options, default \\ :auto) do
+    order = Keyword.get(options, :reading_order, default)
 
     if order in @valid_reading_orders do
       order
@@ -392,10 +393,11 @@ defmodule PaperForge.PDF.TextExtractor do
   defp extract_page_chunk(document, chunk, initial_cache, layout?, reading_order, patterns) do
     collect_spans? = layout? or reading_order != :stream
 
-    {rev_extracted, _font_cache} =
-      Enum.reduce(chunk, {[], initial_cache}, fn {page, number}, {acc, font_cache} ->
-        {stream_text, raw_spans, next_cache} =
-          extract_page(document, page, font_cache, collect_spans?, patterns)
+    {rev_extracted, _font_cache, _res_cache} =
+      Enum.reduce(chunk, {[], initial_cache, %{}}, fn {page, number},
+                                                      {acc, font_cache, res_cache} ->
+        {stream_text, raw_spans, next_cache, next_res_cache} =
+          extract_page_cached(document, page, font_cache, res_cache, collect_spans?, patterns)
 
         {ordered_spans, reordered?} =
           if collect_spans? do
@@ -413,7 +415,7 @@ defmodule PaperForge.PDF.TextExtractor do
             %{page: number, text: text}
           end
 
-        {[entry | acc], next_cache}
+        {[entry | acc], next_cache, next_res_cache}
       end)
 
     Enum.reverse(rev_extracted)
@@ -860,6 +862,44 @@ defmodule PaperForge.PDF.TextExtractor do
 
   defp select_pages(_pages, selection) do
     raise ArgumentError, "invalid page selection: #{inspect(selection)}"
+  end
+
+  defp extract_page_cached(document, page, font_cache, res_cache, collect_spans?, patterns) do
+    content = page_content(document, page.dictionary["Contents"])
+    res_ref = page.dictionary["Resources"]
+
+    {fonts, xobjects, next_font_cache, next_res_cache} =
+      resolve_page_resources(document, res_ref, font_cache, res_cache)
+
+    {text, spans} = evaluate_content(content, fonts, document, xobjects, collect_spans?, patterns)
+    {text, spans, next_font_cache, next_res_cache}
+  end
+
+  defp resolve_page_resources(
+         document,
+         %PaperForge.Reference{object_id: id, generation: gen} = res_ref,
+         font_cache,
+         res_cache
+       ) do
+    key = {id, gen}
+
+    case Map.fetch(res_cache, key) do
+      {:ok, {fonts, xobjects}} ->
+        {fonts, xobjects, font_cache, res_cache}
+
+      :error ->
+        resources = Graph.resolve!(document, res_ref)
+        {fonts, next_font_cache} = page_fonts(document, resources, font_cache)
+        xobjects = page_xobjects_from_resources(document, resources)
+        {fonts, xobjects, next_font_cache, Map.put(res_cache, key, {fonts, xobjects})}
+    end
+  end
+
+  defp resolve_page_resources(document, res_ref, font_cache, res_cache) do
+    resources = Graph.resolve!(document, res_ref)
+    {fonts, next_font_cache} = page_fonts(document, resources, font_cache)
+    xobjects = page_xobjects_from_resources(document, resources)
+    {fonts, xobjects, next_font_cache, res_cache}
   end
 
   defp extract_page(document, page, font_cache, collect_spans?, patterns) do

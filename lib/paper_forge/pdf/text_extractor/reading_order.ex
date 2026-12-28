@@ -46,10 +46,37 @@ defmodule PaperForge.PDF.TextExtractor.ReadingOrder do
   def order(spans, :auto, opts) do
     min_gutter = Keyword.get(opts, :min_gutter, @default_min_gutter) * 1.0
 
-    case xy_cut(spans, min_gutter, :auto, 0) do
-      {ordered, true} -> {ordered, true}
-      {_ordered, false} -> {sort_layout(spans), false}
+    if single_column_fast?(spans, min_gutter) do
+      {sort_layout(spans), false}
+    else
+      case xy_cut(spans, min_gutter, :auto, 0) do
+        {ordered, true} -> {ordered, true}
+        {_ordered, false} -> {sort_layout(spans), false}
+      end
     end
+  end
+
+  # Single-pass O(N) bailout with zero allocations: if fewer than 4 spans exist or
+  # all span left edges lie within `min_gutter` of each other, no multi-column gutter
+  # can exist.
+  defp single_column_fast?(spans, min_gutter) do
+    check_single_column(spans, min_gutter, 0, nil, nil)
+  end
+
+  defp check_single_column([], _min_gutter, count, _min_x, _max_x) when count < 4, do: true
+
+  defp check_single_column([], min_gutter, _count, min_x, max_x) do
+    max_x - min_x < min_gutter * 2.0
+  end
+
+  defp check_single_column([%{x: x} | rest], min_gutter, count, nil, nil) do
+    check_single_column(rest, min_gutter, count + 1, x, x)
+  end
+
+  defp check_single_column([%{x: x} | rest], min_gutter, count, min_x, max_x) do
+    next_min = if x < min_x, do: x, else: min_x
+    next_max = if x > max_x, do: x, else: max_x
+    check_single_column(rest, min_gutter, count + 1, next_min, next_max)
   end
 
   @doc """
