@@ -207,6 +207,47 @@ pixel memory. `:max_recursion_depth` aliases `:max_depth`, and
 covers parsing, not the preceding filesystem read. No password or derived key is
 retained in the document. Choose limits and timeout for the application's workload.
 
+## Deep PDF Analysis And Advanced Editing (v1.8.0)
+
+### Deep Inspection And Verification
+
+`PaperForge.audit/2` (and `PaperForge.audit!/2`) performs a deterministic audit of any
+document, binary, or file path:
+
+- **Geometry & resources**: page dimensions, rotation, embedded/unembedded fonts, and images with effective DPI preflight checks.
+- **Security & bloat**: threat flags (JavaScript, launch actions, external URIs) and a byte-level `size_breakdown` across streams, fonts, images, and metadata.
+- **Extraction & search**: `PaperForge.PDF.Analyzer.extract_images/2`, `PaperForge.PDF.Analyzer.extract_links/2`, and `PaperForge.PDF.Analyzer.search_text/3` (literal or `Regex` with layout coordinates).
+- **X.509 signature trust**: `PaperForge.verify_signatures/2` accepts `trust_store:` (list of DER/PEM CA certificates) to validate signature chains alongside `/ByteRange` integrity.
+
+```elixir
+alias PaperForge.PDF.Analyzer
+
+{:ok, report} = PaperForge.audit("contract.pdf")
+{:ok, matches} = Analyzer.search_text("contract.pdf", ~r/CONFIDENTIAL/i)
+{:ok, sigs} = PaperForge.verify_signatures("contract.pdf", trust_store: [ca_der])
+```
+
+### Advanced PDF Editing
+
+`PaperForge.PDF.Editor` and `PaperForge.PDF.Transformation` expose composable page, form, annotation, and optimization transforms:
+
+- **Geometry & imposition**: `Editor.crop_pages/4`, `Editor.resize_pages/4`, `Editor.n_up/3`, `Editor.insert_pages/4`, and `Editor.replace_pages/4`.
+- **Stamping & watermarks**: `Editor.stamp_pages/3`, `Editor.add_page_numbers/2`, `Editor.add_bates_numbers/3`, and diagonal or tiled `Transformation.add_watermark/3`.
+- **Forms, annotations & outlines**: `Editor.fill_form/3`, `Editor.flatten_forms/2`, `Editor.add_annotation/4`, `Editor.remove_annotations/2`, and `Editor.set_outlines/3`.
+- **Privacy & optimization**: `Editor.scrub_metadata/2`, `Editor.sanitize/2`, `Editor.optimize/2`, and `Editor.optimize_with_report/2`.
+
+```elixir
+alias PaperForge.PDF.Editor
+
+{:ok, edited} =
+  "draft.pdf"
+  |> Editor.add_bates_numbers("EX-", start: 100)
+  |> elem(1)
+  |> Editor.add_page_numbers(position: :bottom_right)
+
+{:ok, optimized, stats} = Editor.optimize_with_report(edited)
+```
+
 ## Verification
 
 The regular suite covers syntax, xref revisions, hybrid and object streams,

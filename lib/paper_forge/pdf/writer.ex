@@ -22,6 +22,9 @@ defmodule PaperForge.Writer do
   alias PaperForge.Stream
   alias PaperForge.Validation
 
+  @write_buffer_bytes 65_536
+  @zero_pads {"", "0", "00", "000", "0000", "00000", "000000", "0000000", "00000000", "000000000"}
+
   @doc """
   Converts a document into a complete PDF binary.
 
@@ -54,8 +57,9 @@ defmodule PaperForge.Writer do
 
     {
       object_section,
-      offsets,
-      next_offset
+      entries,
+      next_offset,
+      maximum_object_id
     } =
       encode_objects(
         objects,
@@ -63,21 +67,23 @@ defmodule PaperForge.Writer do
         security
       )
 
-    maximum_object_id =
-      maximum_object_id(objects)
-
     cross_reference =
-      encode_cross_reference(
-        maximum_object_id,
-        offsets
-      )
+      encode_cross_reference(entries)
+
+    file_id =
+      if security do
+        security.file_id
+      else
+        deterministic_file_id([header, object_section])
+      end
 
     trailer =
       encode_trailer(
         document,
         maximum_object_id + 1,
         next_offset,
-        security
+        security,
+        file_id
       )
 
     [
@@ -133,7 +139,7 @@ defmodule PaperForge.Writer do
 
   defp do_write_to_file(document, path, temporary_path, options) do
     result =
-      case File.open(temporary_path, [:write, :binary]) do
+      case File.open(temporary_path, [:write, :binary, :raw]) do
         {:ok, io} ->
           try do
             write_document(io, document, options)
@@ -169,16 +175,27 @@ defmodule PaperForge.Writer do
     {objects, security} = prepare_objects(objects, options)
     maximum_object_id = maximum_object_id(objects)
 
-    with :ok <- IO.binwrite(io, header),
-         {:ok, offsets, next_offset} <-
-           write_objects(io, objects, byte_size(header), security) do
+    initial_hash =
+      if security, do: nil, else: :crypto.hash_update(:crypto.hash_init(:sha256), header)
+
+    with :ok <- :file.write(io, header),
+         {:ok, entries, next_offset, hash_state} <-
+           write_objects(io, objects, byte_size(header), security, initial_hash) do
+      file_id =
+        if security do
+          security.file_id
+        else
+          hash_state |> :crypto.hash_final() |> binary_part(0, 16)
+        end
+
       write_cross_reference_and_trailer(
         io,
         document,
         maximum_object_id,
-        offsets,
+        entries,
         next_offset,
-        security
+        security,
+        file_id
       )
     end
   end
@@ -187,36 +204,84 @@ defmodule PaperForge.Writer do
          io,
          document,
          maximum_object_id,
-         offsets,
+         entries,
          next_offset,
-         security
+         security,
+         file_id
        ) do
-    with :ok <- IO.binwrite(io, encode_cross_reference(maximum_object_id, offsets)) do
-      IO.binwrite(
-        io,
-        encode_trailer(document, maximum_object_id + 1, next_offset, security)
+    :file.write(io, [
+      encode_cross_reference(entries),
+      encode_trailer(document, maximum_object_id + 1, next_offset, security, file_id)
+    ])
+  end
+
+  defp write_objects(io, objects, initial_offset, security, initial_hash) do
+    result =
+      Enum.reduce_while(
+        objects,
+        {:ok, [], initial_offset, 0, true, [], 0, initial_hash},
+        fn object, {:ok, entries, current_offset, prev_id, sorted?, buf, buf_size, hash_state} ->
+          encoded_object = encode_object(object, security)
+          object_size = IO.iodata_length(encoded_object)
+          next_entries = [{object.id, current_offset, object.generation} | entries]
+          next_sorted? = sorted? and object.id > prev_id
+          next_buf = [encoded_object | buf]
+          next_buf_size = buf_size + object_size
+          next_hash = maybe_update_hash(hash_state, encoded_object)
+
+          case maybe_flush_buffer(io, next_buf, next_buf_size) do
+            {:ok, flushed_buf, flushed_size} ->
+              {:cont,
+               {:ok, next_entries, current_offset + object_size, object.id, next_sorted?,
+                flushed_buf, flushed_size, next_hash}}
+
+            {:error, reason} ->
+              {:halt, {:error, reason}}
+          end
+        end
       )
+
+    finalize_write_objects(io, result)
+  end
+
+  defp maybe_update_hash(nil, _iodata), do: nil
+  defp maybe_update_hash(hash_state, iodata), do: :crypto.hash_update(hash_state, iodata)
+
+  defp deterministic_file_id(iodata) do
+    :crypto.hash(:sha256, iodata) |> binary_part(0, 16)
+  end
+
+  defp maybe_flush_buffer(io, buf, buf_size) when buf_size >= @write_buffer_bytes do
+    case :file.write(io, Enum.reverse(buf)) do
+      :ok -> {:ok, [], 0}
+      {:error, reason} -> {:error, reason}
     end
   end
 
-  defp write_objects(io, objects, initial_offset, security) do
-    {offsets, next_offset} =
-      Enum.reduce(objects, {%{}, initial_offset}, fn object, {offsets, current_offset} ->
-        encoded_object = encode_object(object, security)
-        object_size = IO.iodata_length(encoded_object)
-        :ok = IO.binwrite(io, encoded_object)
+  defp maybe_flush_buffer(_io, buf, buf_size), do: {:ok, buf, buf_size}
 
-        {Map.put(offsets, object.id, {current_offset, object.generation}),
-         current_offset + object_size}
-      end)
+  defp finalize_write_objects(_io, {:error, reason}), do: {:error, reason}
 
-    {:ok, offsets, next_offset}
+  defp finalize_write_objects(
+         io,
+         {:ok, entries, next_offset, _prev_id, sorted?, buf, _buf_size, hash_state}
+       ) do
+    case flush_file_buffer(io, buf) do
+      :ok -> {:ok, finalize_entries(entries, sorted?), next_offset, hash_state}
+      {:error, reason} -> {:error, reason}
+    end
   end
+
+  defp flush_file_buffer(_io, []), do: :ok
+  defp flush_file_buffer(io, buf), do: :file.write(io, Enum.reverse(buf))
 
   defp cleanup_error(path, reason) do
     File.rm(path)
     {:error, reason}
   end
+
+  defp pdf_header(%Document{pdf_version: "1.4"}), do: "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"
+  defp pdf_header(%Document{pdf_version: "1.7"}), do: "%PDF-1.7\n%\xE2\xE3\xCF\xD3\n"
 
   defp pdf_header(%Document{} = document) do
     IO.iodata_to_binary([
@@ -227,118 +292,107 @@ defmodule PaperForge.Writer do
     ])
   end
 
-  defp encode_objects(
-         objects,
-         initial_offset,
-         security
-       ) do
-    Enum.reduce(
-      objects,
-      {
-        [],
-        %{},
-        initial_offset
-      },
-      fn object,
-         {
-           encoded_objects,
-           offsets,
-           current_offset
-         } ->
-        encoded_object =
-          encode_object(object, security)
+  defp encode_objects(objects, initial_offset, security) do
+    {encoded_objects, entries, next_offset, _prev_id, sorted?, max_id} =
+      Enum.reduce(
+        objects,
+        {[], [], initial_offset, 0, true, 0},
+        fn object, {encoded_objects, entries, current_offset, prev_id, sorted?, max_id} ->
+          encoded_object = encode_object(object, security)
+          updated_offset = current_offset + IO.iodata_length(encoded_object)
+          next_entries = [{object.id, current_offset, object.generation} | entries]
+          next_sorted? = sorted? and object.id > prev_id
+          next_max_id = if object.id > max_id, do: object.id, else: max_id
 
-        updated_offsets =
-          Map.put(
-            offsets,
-            object.id,
-            {current_offset, object.generation}
-          )
+          {[encoded_object | encoded_objects], next_entries, updated_offset, object.id,
+           next_sorted?, next_max_id}
+        end
+      )
 
-        updated_offset =
-          current_offset +
-            IO.iodata_length(encoded_object)
-
-        {[encoded_object | encoded_objects], updated_offsets, updated_offset}
-      end
-    )
-    |> then(fn {encoded_objects, offsets, next_offset} ->
-      {Enum.reverse(encoded_objects), offsets, next_offset}
-    end)
+    {Enum.reverse(encoded_objects), finalize_entries(entries, sorted?), next_offset, max_id}
   end
 
-  defp encode_object(%Object{} = object, security) do
-    value =
-      if security && object.id != security.object_id,
-        do: Security.encrypt_object(object.value, security),
-        else: object.value
+  defp finalize_entries(entries, true), do: Enum.reverse(entries)
+  defp finalize_entries(entries, false), do: :lists.keysort(1, entries)
+
+  defp encode_object(%Object{id: id, generation: 0} = object, security) do
+    value = maybe_encrypt_object(object, security)
 
     [
-      Integer.to_string(object.id),
+      Integer.to_string(id),
+      " 0 obj\n",
+      Serializer.encode(value),
+      "\nendobj\n"
+    ]
+  end
+
+  defp encode_object(%Object{id: id, generation: generation} = object, security) do
+    value = maybe_encrypt_object(object, security)
+
+    [
+      Integer.to_string(id),
       " ",
-      Integer.to_string(object.generation),
+      Integer.to_string(generation),
       " obj\n",
       Serializer.encode(value),
       "\nendobj\n"
     ]
   end
 
-  defp encode_cross_reference(_maximum_object_id, offsets) do
-    sections =
-      [0 | Enum.sort(Map.keys(offsets))]
-      |> Enum.with_index()
-      |> Enum.chunk_by(fn {id, index} -> id - index end)
-      |> Enum.map(fn group ->
-        [{first, _} | _] = group
+  defp maybe_encrypt_object(%Object{id: id, value: value}, security) do
+    if security && id != security.object_id do
+      Security.encrypt_object(value, security)
+    else
+      value
+    end
+  end
 
-        entries =
-          Enum.map(group, fn
-            {0, _} -> "0000000000 65535 f \n"
-            {id, _} -> encode_cross_reference_entry(id, offsets)
-          end)
-
-        [Integer.to_string(first), " ", Integer.to_string(length(group)), "\n", entries]
-      end)
-
+  defp encode_cross_reference(sorted_entries) do
+    sections = encode_xref_sections(sorted_entries, 0, 1, ["0000000000 65535 f \n"], [])
     ["xref\n", sections]
   end
 
-  defp encode_cross_reference_entry(
-         object_id,
-         offsets
-       ) do
-    case Map.fetch(
-           offsets,
-           object_id
-         ) do
-      {:ok, {offset, generation}} ->
-        [
-          pad_offset(offset),
-          " ",
-          String.pad_leading(Integer.to_string(generation), 5, "0"),
-          " n \n"
-        ]
+  defp encode_xref_sections([], first, count, rev_entries, acc) do
+    section = build_xref_section(first, count, rev_entries)
+    Enum.reverse([section | acc])
+  end
 
-      :error ->
-        [
-          "0000000000",
-          " ",
-          "00000",
-          " f \n"
-        ]
-    end
+  defp encode_xref_sections([{id, offset, generation} | rest], first, count, rev_entries, acc)
+       when id == first + count do
+    entry = encode_xref_entry(offset, generation)
+    encode_xref_sections(rest, first, count + 1, [entry | rev_entries], acc)
+  end
+
+  defp encode_xref_sections([{id, offset, generation} | rest], first, count, rev_entries, acc) do
+    section = build_xref_section(first, count, rev_entries)
+    entry = encode_xref_entry(offset, generation)
+    encode_xref_sections(rest, id, 1, [entry], [section | acc])
+  end
+
+  defp build_xref_section(first, count, rev_entries) do
+    [Integer.to_string(first), " ", Integer.to_string(count), "\n", Enum.reverse(rev_entries)]
+  end
+
+  defp encode_xref_entry(offset, 0) do
+    [pad_offset(offset), " 00000 n \n"]
+  end
+
+  defp encode_xref_entry(offset, generation) do
+    [pad_offset(offset), " ", pad_generation(generation), " n \n"]
   end
 
   defp encode_trailer(
          %Document{} = document,
          size,
          cross_reference_offset,
-         security
+         security,
+         file_id
        ) do
     trailer_dictionary =
       %{
         "Size" => size,
-        "Root" => document.root_reference
+        "Root" => document.root_reference,
+        "ID" => [{:hex_string, file_id}, {:hex_string, file_id}]
       }
       |> maybe_put_info(document.info_reference)
       |> maybe_put_security(security)
@@ -375,9 +429,7 @@ defmodule PaperForge.Writer do
   defp maybe_put_security(dictionary, nil), do: dictionary
 
   defp maybe_put_security(dictionary, security) do
-    dictionary
-    |> Map.put("Encrypt", Reference.new(security.object_id))
-    |> Map.put("ID", [{:hex_string, security.file_id}, {:hex_string, security.file_id}])
+    Map.put(dictionary, "Encrypt", Reference.new(security.object_id))
   end
 
   defp apply_compression_level(objects, 6), do: objects
@@ -436,26 +488,19 @@ defmodule PaperForge.Writer do
     end
   end
 
-  defp maximum_object_id([]) do
-    0
-  end
-
   defp maximum_object_id(objects) do
-    objects
-    |> Enum.map(fn object ->
-      object.id
-    end)
-    |> Enum.max()
+    Enum.reduce(objects, 0, fn object, acc -> max(object.id, acc) end)
   end
 
-  defp pad_offset(offset)
-       when is_integer(offset) and
-              offset >= 0 do
-    offset
-    |> Integer.to_string()
-    |> String.pad_leading(
-      10,
-      "0"
-    )
+  defp pad_offset(offset) when is_integer(offset) and offset >= 0 do
+    str = Integer.to_string(offset)
+    pad = 10 - byte_size(str)
+    if pad > 0, do: [elem(@zero_pads, pad), str], else: str
+  end
+
+  defp pad_generation(generation) when is_integer(generation) and generation >= 0 do
+    str = Integer.to_string(generation)
+    pad = 5 - byte_size(str)
+    if pad > 0, do: [elem(@zero_pads, pad), str], else: str
   end
 end

@@ -1,6 +1,8 @@
 defmodule PaperForge.Release17SigVerifyRc4Test do
   use ExUnit.Case, async: false
 
+  alias PaperForge.PDF.Inspection
+
   import Bitwise
 
   alias PaperForge.Page
@@ -141,14 +143,14 @@ defmodule PaperForge.Release17SigVerifyRc4Test do
       assert {:error, :invalid_password} = PaperForge.open(path, password: "wrong-password")
 
       assert {:ok, user_doc} = PaperForge.open(path, password: user_pw)
-      assert PaperForge.extract_text(user_doc, format: :text) =~ secret_text
-      assert PaperForge.metadata(user_doc)["Title"] == {:hex_string, title}
+      assert Inspection.extract_text(user_doc, format: :text) =~ secret_text
+      assert Inspection.metadata(user_doc)["Title"] == {:hex_string, title}
       assert user_doc.source_info.encryption.revision == 3
       assert user_doc.source_info.encryption.authentication == :user
 
       assert {:ok, owner_doc} = PaperForge.open(path, password: owner_pw)
-      assert PaperForge.extract_text(owner_doc, format: :text) =~ secret_text
-      assert PaperForge.metadata(owner_doc)["Title"] == {:hex_string, title}
+      assert Inspection.extract_text(owner_doc, format: :text) =~ secret_text
+      assert Inspection.metadata(owner_doc)["Title"] == {:hex_string, title}
       assert owner_doc.source_info.encryption.authentication == :owner
     end
 
@@ -168,14 +170,14 @@ defmodule PaperForge.Release17SigVerifyRc4Test do
       assert {:error, :invalid_password} = PaperForge.open(path, password: "bad")
 
       assert {:ok, user_doc} = PaperForge.open(path, password: user_pw)
-      assert PaperForge.extract_text(user_doc, format: :text) =~ secret_text
-      assert PaperForge.metadata(user_doc)["Title"] == {:hex_string, title}
+      assert Inspection.extract_text(user_doc, format: :text) =~ secret_text
+      assert Inspection.metadata(user_doc)["Title"] == {:hex_string, title}
       assert user_doc.source_info.encryption.revision == 2
       assert user_doc.source_info.encryption.authentication == :user
 
       assert {:ok, owner_doc} = PaperForge.open(path, password: owner_pw)
-      assert PaperForge.extract_text(owner_doc, format: :text) =~ secret_text
-      assert PaperForge.metadata(owner_doc)["Title"] == {:hex_string, title}
+      assert Inspection.extract_text(owner_doc, format: :text) =~ secret_text
+      assert Inspection.metadata(owner_doc)["Title"] == {:hex_string, title}
       assert owner_doc.source_info.encryption.authentication == :owner
     end
   end

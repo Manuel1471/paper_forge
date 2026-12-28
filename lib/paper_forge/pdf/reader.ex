@@ -5,14 +5,14 @@ defmodule PaperForge.PDF.Reader do
 
   def read(pdf, limits, options) do
     offset = startxref(pdf)
-    {entries, trailer, revisions} = chain(pdf, offset, limits, MapSet.new(), %{}, %{}, [])
+    {entries, trailer, revisions} = chain(pdf, offset, limits, %{}, %{}, %{}, [])
 
     state = %{
       pdf: pdf,
       entries: entries,
       objects: %{},
       streams: %{},
-      loading: MapSet.new(),
+      loading: %{},
       limits: limits,
       security: nil,
       encrypt_id: nil,
@@ -21,11 +21,15 @@ defmodule PaperForge.PDF.Reader do
 
     state = encryption(state, trailer, options)
 
-    state =
-      Enum.reduce(Enum.sort(Map.keys(entries)), state, fn id, state ->
-        case entries[id] do
-          {:free, _, _} -> state
-          _ -> elem(load(id, state), 1)
+    {state, compressed_objects} =
+      entries
+      |> Map.to_list()
+      |> List.keysort(0)
+      |> Enum.reduce({state, 0}, fn {id, entry}, {state, compressed} ->
+        case entry do
+          {:free, _, _} -> {state, compressed}
+          {:compressed, _, _} -> {elem(load(id, state), 1), compressed + 1}
+          _ -> {elem(load(id, state), 1), compressed}
         end
       end)
 
@@ -34,7 +38,7 @@ defmodule PaperForge.PDF.Reader do
        startxref: offset,
        revisions: Enum.reverse(revisions),
        cross_reference_type: xref_type(revisions),
-       compressed_objects: Enum.count(entries, fn {_, e} -> match?({:compressed, _, _}, e) end),
+       compressed_objects: compressed_objects,
        encryption:
          if(state.security,
            do:
@@ -50,14 +54,64 @@ defmodule PaperForge.PDF.Reader do
   end
 
   defp startxref(pdf) do
-    case Regex.scan(~r/startxref[\x00\t\n\f\r ]+(\d+)[\x00\t\n\f\r ]+%%EOF/, pdf,
-           capture: :all_but_first
-         )
-         |> List.last() do
-      [offset] -> String.to_integer(offset)
-      _ -> Syntax.fail(:missing_startxref)
+    size = byte_size(pdf)
+    window_size = min(size, 4096)
+    tail = binary_part(pdf, size - window_size, window_size)
+
+    case find_last_startxref(tail) do
+      {:ok, offset} ->
+        offset
+
+      :error when window_size < size ->
+        case find_last_startxref(pdf) do
+          {:ok, offset} -> offset
+          :error -> Syntax.fail(:missing_startxref)
+        end
+
+      :error ->
+        Syntax.fail(:missing_startxref)
     end
   end
+
+  defp find_last_startxref(binary) do
+    binary
+    |> :binary.matches("startxref")
+    |> Enum.reverse()
+    |> Enum.find_value(:error, fn {pos, 9} ->
+      rest = binary_part(binary, pos + 9, byte_size(binary) - pos - 9)
+      parse_startxref_entry(rest)
+    end)
+  end
+
+  defp parse_startxref_entry(<<c, rest::binary>>) when c in [0, 9, 10, 12, 13, 32] do
+    case skip_ws(rest) do
+      <<d, after_first::binary>> when d in ?0..?9 ->
+        {offset, after_digits} = scan_uint(after_first, d - ?0)
+        verify_eof_after_ws(after_digits, offset)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp parse_startxref_entry(_), do: nil
+
+  defp verify_eof_after_ws(<<c, rest::binary>>, offset) when c in [0, 9, 10, 12, 13, 32] do
+    case skip_ws(rest) do
+      <<"%%EOF", _::binary>> -> {:ok, offset}
+      _ -> nil
+    end
+  end
+
+  defp verify_eof_after_ws(_, _), do: nil
+
+  defp skip_ws(<<c, rest::binary>>) when c in [0, 9, 10, 12, 13, 32], do: skip_ws(rest)
+  defp skip_ws(rest), do: rest
+
+  defp scan_uint(<<d, rest::binary>>, acc) when d in ?0..?9,
+    do: scan_uint(rest, acc * 10 + (d - ?0))
+
+  defp scan_uint(rest, acc), do: {acc, rest}
 
   defp at(pdf, offset) when is_integer(offset) and offset >= 0 and offset < byte_size(pdf),
     do: binary_part(pdf, offset, byte_size(pdf) - offset)
@@ -65,9 +119,9 @@ defmodule PaperForge.PDF.Reader do
   defp at(_, _), do: Syntax.fail(:invalid_pdf_offset)
 
   defp chain(pdf, offset, limits, seen, entries, trailer, revisions) do
-    if MapSet.member?(seen, offset), do: Syntax.fail(:cyclic_xref_chain)
+    if is_map_key(seen, offset), do: Syntax.fail(:cyclic_xref_chain)
 
-    if MapSet.size(seen) >= limits.max_depth,
+    if map_size(seen) >= limits.max_depth,
       do: Syntax.fail({:max_depth_exceeded, limits.max_depth})
 
     {current, dictionary, type} = section(pdf, offset, limits)
@@ -101,7 +155,7 @@ defmodule PaperForge.PDF.Reader do
         {entries, trailer, revisions}
 
       previous ->
-        chain(pdf, previous, limits, MapSet.put(seen, offset), entries, trailer, revisions)
+        chain(pdf, previous, limits, Map.put(seen, offset, true), entries, trailer, revisions)
     end
   end
 
@@ -137,14 +191,23 @@ defmodule PaperForge.PDF.Reader do
   defp table_entries(source, id, count, entries) do
     {offset, rest} = Syntax.integer(source)
     {generation, rest} = Syntax.integer(rest)
-    {flag, rest} = Syntax.word(rest)
+    {type, rest} = xref_flag(Syntax.skip(rest))
 
-    unless offset >= 0 and generation in 0..65_535 and flag in ["n", "f"],
+    unless offset >= 0 and generation in 0..65_535,
       do: Syntax.fail(:invalid_xref_entry)
 
-    entry = {if(flag == "n", do: :direct, else: :free), offset, generation}
-    table_entries(rest, id + 1, count - 1, Map.put(entries, id, entry))
+    table_entries(rest, id + 1, count - 1, Map.put(entries, id, {type, offset, generation}))
   end
+
+  defp xref_flag(<<"n", rest::binary>>) do
+    if Syntax.delimiter_or_eof?(rest), do: {:direct, rest}, else: Syntax.fail(:invalid_xref_entry)
+  end
+
+  defp xref_flag(<<"f", rest::binary>>) do
+    if Syntax.delimiter_or_eof?(rest), do: {:free, rest}, else: Syntax.fail(:invalid_xref_entry)
+  end
+
+  defp xref_flag(_), do: Syntax.fail(:invalid_xref_entry)
 
   defp stream_section(pdf, offset, limits) do
     state = %{
@@ -152,7 +215,7 @@ defmodule PaperForge.PDF.Reader do
       entries: %{},
       objects: %{},
       streams: %{},
-      loading: MapSet.new(),
+      loading: %{},
       limits: limits,
       security: nil,
       encrypt_id: nil,
@@ -235,18 +298,18 @@ defmodule PaperForge.PDF.Reader do
   end
 
   defp load_uncached(id, state) do
-    if MapSet.member?(state.loading, id), do: Syntax.fail({:cyclic_object_reference, id})
+    if is_map_key(state.loading, id), do: Syntax.fail({:cyclic_object_reference, id})
 
-    if MapSet.size(state.loading) >= state.limits.max_depth,
+    if map_size(state.loading) >= state.limits.max_depth,
       do: Syntax.fail({:max_depth_exceeded, state.limits.max_depth})
 
-    state = %{state | loading: MapSet.put(state.loading, id)}
+    state = %{state | loading: Map.put(state.loading, id, true)}
     {object, state} = load_entry(state.entries[id], id, state)
 
     state = %{
       state
       | objects: Map.put(state.objects, id, object),
-        loading: MapSet.delete(state.loading, id)
+        loading: Map.delete(state.loading, id)
     }
 
     {object, state}
@@ -281,11 +344,11 @@ defmodule PaperForge.PDF.Reader do
   defp direct(offset, state) do
     {id, rest} = state.pdf |> at(offset) |> Syntax.integer()
     {generation, rest} = Syntax.integer(rest)
-    {marker, rest} = Syntax.word(rest)
 
-    unless id > 0 and generation in 0..65_535 and marker == "obj",
+    unless id > 0 and generation in 0..65_535,
       do: Syntax.fail(:invalid_object_header)
 
+    rest = Syntax.consume_obj(rest)
     {value, rest} = Syntax.value(rest, state.limits.max_depth)
 
     {value, state} = object_body(value, Syntax.skip(rest), state)
@@ -305,8 +368,7 @@ defmodule PaperForge.PDF.Reader do
   end
 
   defp object_body(value, rest, state) do
-    {marker, _} = Syntax.word(rest)
-    if marker != "endobj", do: Syntax.fail(:missing_endobj)
+    _ = Syntax.consume_endobj(rest, :missing_endobj)
     {value, state}
   end
 
@@ -317,12 +379,8 @@ defmodule PaperForge.PDF.Reader do
   defp stream_bytes(bytes, length) do
     case bytes do
       <<data::binary-size(^length), tail::binary>> ->
-        {endstream, tail} = Syntax.word(tail)
-        {endobj, _} = Syntax.word(tail)
-
-        unless endstream == "endstream" and endobj == "endobj",
-          do: Syntax.fail(:invalid_stream_length)
-
+        tail = Syntax.consume_endstream(tail, :invalid_stream_length)
+        _ = Syntax.consume_endobj(tail, :invalid_stream_length)
         data
 
       _ ->

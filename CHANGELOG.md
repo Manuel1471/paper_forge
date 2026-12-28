@@ -5,12 +5,53 @@ All notable changes to PaperForge will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-24
+
+### Added
+
+- **Modern HTML + CSS Paged Media Engine (~99% PDF CSS — `PaperForge.Import.HTML`, `PaperForge.Import.CSS`, `PaperForge.from_html/2`, `PaperForge.render_html/2`)**: pure-Elixir binary HTML5 parser + supervised ETS CSS cache (`PaperForge.Runtime.CSSCache`), full selector combinators (` `, `>`, `+`, `~`), attribute selectors, structural & type pseudo-classes (`:first-child`, `:nth-child`, `:first-of-type`, `:nth-of-type`, `:nth-last-child`, `:not`), `::before`/`::after` with custom CSS counters (`counter-reset`, `counter-increment`, `counter(name, style)`), `!important`, `@media print`, `@page` / `@page :first` / `:left` / `:right` margin boxes with `counter(page)`/`counter(pages)` and `content: none`, real `@font-face` TTF/OTF loading, opt-in `css_px_ratio: 0.75`, Flexbox (mixed `:intrinsic` + `flex: 1`, `flex-wrap`, `align-self`), 2D CSS Grid (`grid-template-columns`, `grid-template-rows`, `grid-column: span N`, `grid-row: span N`, `grid-template-areas`, `grid-area`), `calc()`/`min()`/`max()`/`clamp()`, `vw`/`vh`/`ch`/`mm`/`cm`/`in`/`rem`/`em`, `hsl()`/`hsla()`, per-corner `border-radius`, `box-shadow`, multi-stop/angled `linear-gradient` & `radial-gradient`, `background-image` & `<img src="data:image/...">` Data URIs (PNG/JPEG/WebP/SVG), `overflow: hidden` PDF clipping, `text-overflow: ellipsis`, `white-space: nowrap`, `text-indent`, `word-spacing`, `transform: rotate(...)`, `position: absolute`, `display: inline-block` centering + `margin: 0 auto`, auto-`breakable: true` containers, and `<col>`/`<th>` table column widths.
+- **Built-in Pure-Elixir MCP Server (`PaperForge.MCP.Server`, `mix paper_forge.mcp`) & Upgraded AI Agent Skill (`skills/paper_forge/SKILL.md`)**: stdio Model Context Protocol server exposing 11 workspace-scoped tools (`list_capabilities`, `render_html`, `render_template`, `render_declarative`, `render_cfdi`, `audit_pdf`, `extract_pdf`, `edit_pdf`, `sign_pdf`, `verify_signatures`, `prepare_compliance`) for Claude Code, Cursor, Antigravity, and Gemini CLI, paired with an updated `v1.8.0` agent skill guide.
+- **Automatic PDF/UA-1 Structure Tree from `Flow` (`auto_tag: true`)**: `PaperForge.layout(doc, fun, auto_tag: true)` and `PaperForge.Compliance.tag_from_layout/3` automatically build `/StructTreeRoot` (`Document`, `H1`..`H6`, `P`, `L`/`LI`, `Table`/`TR`/`TH`/`TD`, `Figure` with `/Alt`), `/ParentTree`, `/MarkInfo`, `/Lang`, and `pdfuaid:part` XMP.
+- **Pure-OTP PKCS#12, ECDSA P-256/P-384/P-521, Visible & Multiple Signatures, and Optional TSA/Auto-LTV**: added `PaperForge.Security.PKCS12` (100% pure Erlang/OTP PBES2/AES-CBC PKCS#12 parser & builder — zero `openssl` binary), curve-matched ECDSA (`:ES256`, `:ES384`, `:ES512`) and RSA signing/verification, random IVs by default when signing encrypted PDFs, `visible: true` vector signature appearances, `multiple: true` incremental signatures, and `tsa_url:` / `tsa_fun:` + `auto_ltv: true` in `PaperForge.Signature.Providers.OTP` (externally verified in CI with `pyHanko`).
+- **Unified Facade Contracts & External CI Validation**: added consistent `{:ok, _} | {:error, _}` + bang `!` pairs across the entire `PaperForge` facade (`fetch_text/2`, `extract_text!/2`, `fetch_inspection/2`, `redact_safe/2`, `audit/2`, `audit!/2`, `render_html/2`, `render_html!/2`, and all Editor `!` variants) with `%Document{}`-or-PDF-binary polymorphism and zero breaking changes; added 3 external CI jobs validating compliance & PAdES signatures (`qpdf`, Poppler, `pyHanko`), real-world third-party PDFs (Mozilla `pdf.js` corpus), and 150 DPI pixel-identical visual regression (`pdftoppm`).
+- **CFDI 4.0 (México SAT) Printable Representation (`PaperForge.Compliance.CFDI`, `PaperForge.cfdi_invoice/2`)**: XXE-safe `:xmerl_sax_parser` XML parser, official SAT verification QR URL, Cadena Original TFD builder, and ready-to-deliver CFDI 4.0 PDF invoice renderer.
+- **Ready-to-Use Templates, Oban/LiveView Integrations & Reproducible Benchmarks**: added `PaperForge.Templates` (`invoice/2`, `receipt/2`, `statement/2`, `report/2`), zero-dependency `PaperForge.Integrations.Oban` & `PaperForge.Integrations.LiveView`, `benchmarks/v1_8_suite.exs`, decoder fuzzing (`test/paper_forge/fuzz_decoders_test.exs`), unified `PaperForge.open/2` (path or binary), binary-or-Document `extract_text/2`/`extract_tables/2`/`extract_attachments/1`, `PaperForge.audit/2`, and `MIGRATING.md` v1.8.0 guide.
+- **Elixir `~> 1.15` Compatibility, Pure-OTP PAdES Signer & Native QR Fallback**: lowered minimum Elixir requirement from `~> 1.19` to `~> 1.15` (matching Phoenix 1.8), marked `qiroex`, `sign_core`, and `soft_signer` as `optional: true`, added built-in pure-Elixir/OTP fallbacks `PaperForge.Signature.Providers.OTP` (incremental PAdES PKCS#8 signing via `:crypto` + `:public_key`) and `PaperForge.QRCode.Native` (ISO/IEC 18004 QR encoder) so all features work out of the box on Elixir `1.15+`, and moved `PaperForge.PDF.Redactor` preset regexes out of module attributes for OTP 28 compatibility.
+- **Reusable Themes & Design Presets (`PaperForge.Theme`)**: built-in presets (`:minimal`, `:corporate`, `:editorial`, `:modern`, `:dark`) via `PaperForge.theme/1`, `PaperForge.theme!/1`, and automatic inheritance from `PaperForge.new(theme: :corporate)` / `Document.set_theme/2` into `Flow` page options, headings, paragraphs, tables, and charts.
+- **Modern Layout Ergonomics**: Flexbox `flex_wrap: true` (multi-line wrapping rows with `row_gap:`, `justify:`, `valign:`), anchored overlays (`position: :absolute` / `anchor: :top_right | :top_left | :bottom_right | :bottom_left`), breakable multi-page containers (`breakable: true` on `:box`/`:column`), conditional headers/footers (`:first`, `:even`, `:odd`, `:last`, `:default` + `current_heading` running header context), and asymmetric full-height `sidebar:` page frames.
+- **Composable Layout & Editorial Components (`PaperForge.Layout.Components` & `PaperForge.Flow`)**: first-class builders `box/3`, `row/3`, `column/3`, `callout/3`, `kpi_card/4`, `progress_bar/3`, `divider/2`, `timeline/3`, `badge/3`, and `sparkline/3`, also available as declarative `.paperforge` blocks.
+- **Box Model, Rich Inline Text & Striped Tables**:
+  - Per-side padding (`{t, r, b, l}`, `[t, r, b, l]`, `padding_x`, `padding_y`, `padding_top/right/bottom/left`), `margin_top`/`margin_bottom`, percentage (`"30%"`, `{:percent, 30}`) and `:fill` column widths, Flexbox-style `justify:` (`:start | :center | :end | :space_between | :space_around | :space_evenly`), per-side borders (`border_top/right/bottom/left`), `:solid | :dashed | :dotted` border styles, vector `shadow`, `opacity`, and `background_gradient`.
+  - Rich text runs in `Flow.rich_text/3` now support inline `background:` highlights, `underline`, `strikethrough`, `superscript`, `subscript`, and `bold`/`italic`/`href` convenience aliases.
+  - Opt-in alternating table row striping (`striped: true`, `stripe_color:`) with zero overhead on the default fast path.
+- **Charts v2 (`PaperForge.Chart`)**: `:stacked_bar`, `:stacked_horizontal_bar`, compact inline `:sparkline` charts (optional `fill:`, `endpoint_dot:`, `smooth:`), reference/threshold `annotations:`, `value_formatter:` (`:currency | :percent | :compact` or custom function), and `theme:` palette inheritance.
+- **Safe Declarative Formatters & Schema v1.8.0**: pure-Elixir pipe filters in `.paperforge` (`currency`, `number`, `percent`, `upper`, `lower`, `capitalize`, `default`) with zero dynamic atoms, top-level `"theme"` resolution, new component blocks, and updated `priv/paperforge.schema.json`.
+- **Deep PDF Analysis, Multi-Column XY-Cut Extraction, Type3 Fonts & Structured Markdown (`PaperForge.PDF.Analyzer`, `PaperForge.PDF.TextExtractor`)**:
+  - `PaperForge.PDF.Analyzer.analyze/2` / `analyze!/2` (and `PaperForge.audit/2`): comprehensive audit report covering page geometry & standard paper sizes, embedded/subsetted font inventory, image XObject inventory with **effective DPI preflight** checks, security & threat flags (encryption, JavaScript, `/OpenAction`, `/AA`, `/Launch`, external links, embedded files, signatures), structural/size bloat breakdown, orphan object count, and optimization hints.
+  - `Analyzer.extract_structured/2` (single-pass document intelligence returning pages, metadata, page labels, fonts, links, images, tables, and text), `Analyzer.extract_fonts/2`, `Analyzer.extract_page_labels/2`, `Analyzer.extract_metadata/2` (`/Info` + XMP), `Analyzer.extract_images/2`, `Analyzer.extract_links/2`, and `Analyzer.search_text/3`.
+  - `TextExtractor` upgrades: geometric **XY-Cut multi-column reading order** (`reading_order: :auto | :columns | :layout | :stream` with full-width header/footer band separation), full **Type3 font decoding** (`/Encoding` `/Differences`, Adobe Glyph List + `uniXXXX`, `/CharProcs`, `/FontMatrix`, `/Widths`), and **`TextExtractor.extract_markdown/2`** for RAG-ready GitHub-Flavored Markdown output.
+- **Structural XRef Repair & Maximum PDF Editing (`PaperForge.PDF.Parser.Repair`, `PaperForge.PDF.Editor` & upgraded Watermarks)**:
+  - `Parser.parse/2` (`repair: true | :auto`) and `Editor.repair/2` / `repair!/2`: pure-Elixir single-pass binary recovery for missing/corrupt `xref`/`startxref`, truncated trailers, garbage header prefixes, and incremental revisions.
+  - `Editor.add_attachment/4`, `Editor.remove_attachments/2`, `Editor.set_page_labels/2` (Roman/Alpha/Decimal/Prefix number trees), `Editor.set_viewer_preferences/2`, and **SHA-256 stream deduplication** (`deduplicate_streams: true`) in `optimize/2` & `optimize_with_report/2`.
+  - Full editing suite: `n_up/3`, `crop_pages/4`, `resize_pages/4`, `stamp_pages/3`, `add_page_numbers/2`, `add_bates_numbers/3`, `fill_form/3`, `flatten_forms/2`, `add_annotation/4`, `remove_annotations/2`, `scrub_metadata/2`, `sanitize/2`, `insert_pages/4`, `replace_pages/4`, `set_outlines/3`, and upgraded `Transformation.add_watermark/3`.
+- **Zero-Failure External Compliance (veraPDF 1.30.4 & Mustang CLI 2.27.0) & Reproducible Benchee Suite**:
+  - Deterministic `/ID` emission in `PaperForge.PDF.Writer`, `/TH /Scope /Column` table accessibility attributes, and clean `StructTreeRoot` achieve **0 failed rules (`isCompliant="true"`)** on both `verapdf -f 3b` (146/146) and `verapdf -f ua1` (106/106) plus `overall="valid"` on Mustang CLI 2.27.0 Factur-X validation in CI.
+  - Standalone `benchmarks/benchee_suite.exs` (`elixir benchmarks/benchee_suite.exs`) with hardware banner and 6 fixed scenarios, full binary decoder fuzzing (`test/paper_forge/fuzz/decoders_fuzz_test.exs`), modularized `CSS` & `Layout.Engine` submodules, and zero `Process.put/get/delete` in `lib/`.
+- **X.509 Trust-Store Signature Verification (`PaperForge.Signature`)**:
+  - `PaperForge.verify_signatures/2` now accepts `trust_store:` (DER/PEM certificates or `:system`) to validate signer certificate chains alongside `/ByteRange` digests and PKCS#7/CMS signatures.
+
+### Performance
+
+- **Core Rendering, Layout & Serialization**: per-page font caching and direct canonical fast-paths in `PageCompiler`, flat-tuple option parsing in `Graphics.TextBox`, 4-byte unrolled ASCII/literal scanning in `Graphics.Text` and `Serializer`, 64-bit deterministic `Block` IDs, `TextWrapper.prepare/1`, and single-pass `Visual` option maps cut **Large 179p (5,000 rows)** to **`30.83 ms`** (`83.8 PDFs/s` / ~15,005 pages/s on 10 cores), **Medium 18p** to **`1.39 ms`** (`2,031 PDFs/s` on 10 cores), and **Small 1p** to **`31,521 PDFs/s`** single-process.
+- **Streaming, Parsing, Analysis & Extraction**: 64 KB buffered raw I/O + `:zlib.deflateReset` reuse drops **Streaming 10,000p** to **`50.45 ms`** (`78.4 PDFs/s` / ~783,800 pages/s on 10 cores); binary scanning and single-pass folds cut 264-page **`Parser.parse`** to **`2.75 ms`** (96k pages/s), **`Analyzer.analyze`** to **`1.43 ms`** (184k pages/s, 86.6x faster), and **`TextExtractor.extract`** to **`6.32 ms`** with explicit `concurrency: :auto` (41.7k pages/s, keeping `concurrency: 1` safe default for Oban/Phoenix workers).
+- **HTML + CSS Engine**: O(1) indexed selector buckets, pure-Elixir binary `HTMLParser`, and supervised ETS `CSSCache` push HTML+CSS rendering to **`8,082 PDFs/s`** (`0.12 ms`, `23,687–46,455 PDFs/s` on 10 cores) for single-page invoices and **`1.68 ms`** (`2,980 PDFs/s` on 10 cores) for complex 2-page FinOps dashboards.
+
 ## [1.7.0] - 2026-12-12
 
 ### Added
 
 - **Live hot-reload preview CLI (`mix paper_forge.preview`)**: zero-dependency pure-OTP `:gen_tcp` preview server for `.paperforge` templates with automatic browser reload on save (`--port`, `--host`, `--data`, `--root`, `--theme`).
-- **Positioned text & table extraction (AI/RAG)**: `PaperForge.extract_text(pdf, layout: true)` returns positioned text spans (`%{text, x, y, font_size}`), and `PaperForge.extract_tables/2` clusters positioned spans into structured rows and aligned columns (`[%{page: n, rows: [[cell]]}]`).
+- **Positioned text & table extraction (AI/RAG)**: `PaperForge.PDF.Inspection.extract_text/2` (`layout: true`) returns positioned text spans (`%{text, x, y, font_size}`), and `PaperForge.PDF.Inspection.extract_tables/2` clusters positioned spans into structured rows and aligned columns (`[%{page: n, rows: [[cell]]}]`).
 - **PDF Composer (`PaperForge.PDF.Composer`)**: pure-Elixir `merge/2`, `split/2`, `split!/2`, `extract_pages/3`, and `overlay/3` (`overlay!/3` for foreground/background Form XObject stamping) with deterministic indirect-object remapping and bookmark preservation, exposed via `PaperForge.split/2`, `PaperForge.split!/2`, `PaperForge.overlay/3`, and `PaperForge.overlay!/3`.
 - **OpenType CFF (`.otf`), TrueType Collections (`.ttc`), `kern`/`GPOS` `TJ` kerning, & `GSUB` ligatures**: `PaperForge.Fonts.TrueType` parses OpenType CFF (`OTTO` / `CFF `) fonts (embedding as `/CIDFontType0` + `/FontFile3`), TrueType Collection containers (`"ttcf"` via `font_index:`), Format-0 `kern` + OpenType `GPOS` (LookupType 2 Format 1/2 + Extension Type 9) kerning tables, and OpenType `GSUB` ligature tables (`PaperForge.Fonts.OpenTypeTables`, LookupType 4 `liga`/`clig`). `PaperForge.Graphics.Text` emits direct `TJ` kerning adjustments (`kerning: true`) and applies `GSUB` ligature substitution (`ligatures: true`).
 - **Editorial Typography — Knuth-Plass Line Breaking & TeX/Liang Hyphenation**: opt-in global optimal paragraph breaking (`line_breaking: :knuth_plass` in `PaperForge.TextWrapper` / `PaperForge.Layout.KnuthPlass`) paired with Frank Liang's TeX hyphenation (`PaperForge.Layout.Hyphenation`, built-in `:en`, `:es`, `:fr`, `:de` [1996 reform], and `:pt` pattern sets plus `compile_patterns/1` for custom TeX dictionaries, exposed in `.paperforge` and `priv/paperforge.schema.json`).
@@ -24,7 +65,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **PAdES-LTV (`PaperForge.Security.LTV`)**: pure-Elixir DER ASN.1 RFC 3161 `TimeStampReq` builder (`build_timestamp_request/2`), `/DSS` (Document Security Store: `/Certs`, `/OCSPs`, `/CRLs`, `/VRI`) incremental appender (`add_dss/3` preserving existing PAdES signatures), and `inspect_dss/1`.
 - **Real PII Content Redaction (`PaperForge.redact/2`)**: physically removes/replaces matched emails, credit cards, SSN, CURP, RFC, phones, or custom regex/literal patterns directly inside PDF page content streams and Form XObjects (with optional `scrub_metadata: true`), ensuring zero sensitive text remains extractable.
 - **PDF Structural & Text Diff (`PaperForge.diff/3`)**: deterministic comparison of page counts, metadata, page-by-page line diffs, attachments, and signature counts between two PDFs.
-- **Constant-Memory Streaming Writer (`PaperForge.stream_to_file/3`, `PaperForge.stream_to_binary/2`)**: streams lazy `Enumerable` / `Stream` page sequences directly to disk one page at a time for 10,000+ page documents with O(1) page memory.
+- **Constant-Memory Streaming Writer (`PaperForge.PDF.StreamWriter.stream_to_file/3`, `PaperForge.PDF.StreamWriter.stream_to_binary/2`)**: streams lazy `Enumerable` / `Stream` page sequences directly to disk one page at a time for 10,000+ page documents with O(1) page memory.
 - **Phoenix LiveDashboard & Telemetry Observability (`PaperForge.Runtime.LiveDashboard`)**: zero-dependency `snapshot/0`, `metric_definitions/0` (ready for `Telemetry.Metrics` / LiveDashboard / Prometheus), and `format_report/0`.
 
 ### Performance
@@ -35,8 +76,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- **Incremental (`append-only` / `/Prev`) PDF writing**: `PaperForge.write_incremental/3`, `PaperForge.write_incremental!/3`, `PaperForge.write_incremental_file/4`, and `PaperForge.PDF.IncrementalWriter`, preserving the exact original PDF byte prefix and existing digital signatures.
-- **Text and attachment extraction**: `PaperForge.extract_text/2` (decoding `/ToUnicode` CMaps, `WinAnsi`, and standard PDF text operators) and `PaperForge.extract_attachments/1` (extracting decoded `/EmbeddedFiles` payloads with metadata and `/AFRelationship`).
+- **Incremental (`append-only` / `/Prev`) PDF writing**: `PaperForge.PDF.IncrementalWriter.write/3`, `PaperForge.PDF.IncrementalWriter.write!/3`, and `PaperForge.PDF.IncrementalWriter.write_file/4`, preserving the exact original PDF byte prefix and existing digital signatures.
+- **Text and attachment extraction**: `PaperForge.PDF.Inspection.extract_text/2` (decoding `/ToUnicode` CMaps, `WinAnsi`, and standard PDF text operators) and `PaperForge.PDF.Inspection.extract_attachments/1` (extracting decoded `/EmbeddedFiles` payloads with metadata and `/AFRelationship`).
 - **Standard AES-128 (`V=4, R=4`) decryption**: `PaperForge.open/2` now decrypts AES-128 encrypted PDFs (both user and owner passwords) alongside AES-256 (`R=5/6`).
 - **PDF/A-3b readiness**: packaged MIT-licensed sRGB ICC v2.1 profile (`priv/icc/srgb.icc`, selectable via `icc_profile: :srgb` and `PaperForge.Compliance.default_srgb_icc/0`), `:relationship` option (`/AFRelationship` + catalog `/AF`) in `PaperForge.attach/4`, and PDF/A-3b `/AFRelationship` validation.
 - **Declarative CLI & Schema**: new `mix paper_forge.render` CLI task (`--output`, `--data`, `--root`, `--theme`, `--cache`) and complete typed JSON Schema (`priv/paperforge.schema.json`) for text, chart, image, QR, barcode, visual container, and table blocks.
@@ -88,7 +129,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Deprecated
 
-- `PaperForge.add_flow/4`, `PaperForge.layout_flow/4`, and `PaperForge.add_table/4` are deprecated in favor of `PaperForge.layout/3` and `PaperForge.Flow`.
+- Legacy `add_flow/4`, `layout_flow/4`, and `add_table/4` are deprecated in favor of `PaperForge.layout/3` and `PaperForge.Flow`.
 
 ### Performance
 
@@ -1026,11 +1067,11 @@ establishes the public API and Semantic Versioning contract for 1.x.
 
 #### Advanced layout
 
-- Added `PaperForge.layout_flow/4` for flow layout with a report.
+- Added `layout_flow/4` for flow layout with a report.
 - Added flow reports with `:pages_added`, `:blocks`, and `:overflow?`.
 - Added `:keep_together` support for flowed blocks.
 - Added `:header` and `:footer` support for flowed pages.
-- Added `PaperForge.add_table/4` for paginated tables.
+- Added `add_table/4` for paginated tables.
 - Added repeating table headers across generated pages.
 - Added `row_split: :keep` validation for table row splitting policy.
 - Added `PaperForge.Page.list/3` for ordered and unordered lists.
@@ -1166,7 +1207,7 @@ establishes the public API and Semantic Versioning contract for 1.x.
 
 #### Document layout
 
-- Added `PaperForge.add_flow/4` for vertical content flow.
+- Added `add_flow/4` for vertical content flow.
 - Added automatic page breaks for flowed text blocks.
 - Added `PaperForge.Page.paragraph/3` as a paragraph-oriented text-box alias.
 - Added `PaperForge.Page.table/3` for basic table rendering.

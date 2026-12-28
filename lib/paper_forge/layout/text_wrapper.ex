@@ -52,12 +52,18 @@ defmodule PaperForge.TextWrapper do
     end
   end
 
-  defp wrap_greedy(text, options) do
-    width = Keyword.fetch!(options, :width)
-    validate_width!(width)
-
+  @doc false
+  @spec prepare(keyword()) :: {term(), number(), integer(), boolean()}
+  def prepare(options) when is_list(options) do
     {font, size, space_em} = TextMetrics.prepare_wrap(options)
+    hyphenate? = Keyword.get(options, :hyphenate, false) != false
+    {font, size, space_em, hyphenate?}
+  end
 
+  @doc false
+  @spec wrap_prepared(binary(), number(), {term(), number(), integer(), boolean()}) :: [binary()]
+  def wrap_prepared(text, width, {font, size, space_em, hyphenate?})
+      when is_binary(text) and is_number(width) and width > 0 do
     case fast_single_line_wrap(text, font, size, width) do
       {:ok, lines} ->
         lines
@@ -68,13 +74,23 @@ defmodule PaperForge.TextWrapper do
           font: font,
           size: size,
           space_em: space_em,
-          hyphenate?: Keyword.get(options, :hyphenate, false) != false
+          hyphenate?: hyphenate?
         }
 
-        text
-        |> :binary.split("\n", [:global])
-        |> Enum.flat_map(&wrap_paragraph(&1, ctx))
+        if :binary.match(text, "\n") == :nomatch do
+          wrap_paragraph(text, ctx)
+        else
+          text
+          |> :binary.split("\n", [:global])
+          |> Enum.flat_map(&wrap_paragraph_fast(&1, ctx))
+        end
     end
+  end
+
+  defp wrap_greedy(text, options) do
+    width = Keyword.fetch!(options, :width)
+    validate_width!(width)
+    wrap_prepared(text, width, prepare(options))
   end
 
   defp fast_single_line_wrap("", _font, _size, _width), do: {:ok, [""]}
@@ -100,6 +116,17 @@ defmodule PaperForge.TextWrapper do
   defp scan_clean_ascii_em(<<>>, _table, _total, true), do: :fallback
   defp scan_clean_ascii_em(<<>>, _table, total, false), do: {:ok, total}
 
+  defp scan_clean_ascii_em(<<b1, b2, b3, b4, rest::binary>>, table, total, _prev_space)
+       when b1 > 32 and b1 < 128 and b2 > 32 and b2 < 128 and b3 > 32 and b3 < 128 and b4 > 32 and
+              b4 < 128 do
+    scan_clean_ascii_em(
+      rest,
+      table,
+      total + elem(table, b1) + elem(table, b2) + elem(table, b3) + elem(table, b4),
+      false
+    )
+  end
+
   defp scan_clean_ascii_em(<<?\s, rest::binary>>, table, total, false) do
     scan_clean_ascii_em(rest, table, total + elem(table, ?\s), true)
   end
@@ -110,6 +137,13 @@ defmodule PaperForge.TextWrapper do
   end
 
   defp scan_clean_ascii_em(_rest, _table, _total, _prev_space), do: :fallback
+
+  defp wrap_paragraph_fast(paragraph, ctx) do
+    case fast_single_line_wrap(paragraph, ctx.font, ctx.size, ctx.width) do
+      {:ok, lines} -> lines
+      :fallback -> wrap_paragraph(paragraph, ctx)
+    end
+  end
 
   defp wrap_paragraph("", _ctx), do: [""]
 
@@ -128,6 +162,11 @@ defmodule PaperForge.TextWrapper do
   end
 
   defp ascii_only?(<<>>), do: true
+
+  defp ascii_only?(<<b1, b2, b3, b4, rest::binary>>)
+       when b1 < 128 and b2 < 128 and b3 < 128 and b4 < 128,
+       do: ascii_only?(rest)
+
   defp ascii_only?(<<byte, rest::binary>>) when byte < 128, do: ascii_only?(rest)
   defp ascii_only?(_binary), do: false
 

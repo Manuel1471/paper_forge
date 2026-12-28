@@ -4,6 +4,7 @@ defmodule PaperForge.Flow do
   """
 
   alias PaperForge.Layout.Block
+  alias PaperForge.Layout.Components
   alias PaperForge.Layout.Visual
 
   defstruct blocks: []
@@ -85,6 +86,13 @@ defmodule PaperForge.Flow do
   @spec chart(t(), [{binary(), number()}], keyword()) :: t()
   def chart(%__MODULE__{} = flow, series, options \\ []) when is_list(series) do
     put_block(flow, Block.new(:chart, series, options))
+  end
+
+  @doc "Adds a compact inline sparkline vector chart from `{label, value}` pairs."
+  @spec sparkline(t(), [{binary(), number()}], keyword()) :: t()
+  def sparkline(%__MODULE__{} = flow, data, options \\ [])
+      when is_list(data) and is_list(options) do
+    chart(flow, data, Keyword.put(options, :chart_type, :sparkline))
   end
 
   @doc "Adds a scan-ready QR code rendered as PDF vector modules."
@@ -173,6 +181,33 @@ defmodule PaperForge.Flow do
       when is_atom(name) and (is_map(assigns) or is_list(assigns)) do
     put_block(flow, Block.new(:component, %{name: name, assigns: Map.new(assigns)}, options))
   end
+
+  @doc "Wraps child flow blocks in a `:box` visual container."
+  defdelegate box(flow, options \\ [], fun), to: Components
+
+  @doc "Arranges child flow blocks horizontally in a `:row` visual container."
+  defdelegate row(flow, options \\ [], fun), to: Components
+
+  @doc "Arranges child flow blocks vertically in a `:column` visual container."
+  defdelegate column(flow, options \\ [], fun), to: Components
+
+  @doc "Adds a themed callout box with a tinted background, border, optional title, and body."
+  defdelegate callout(flow, text_or_fun, options \\ []), to: Components
+
+  @doc "Adds a KPI metric card with a label, prominent value, optional delta/trend, and subtitle."
+  defdelegate kpi_card(flow, label, value, options \\ []), to: Components
+
+  @doc "Adds a vector progress bar clamping `percent` to `0..100`."
+  defdelegate progress_bar(flow, percent, options \\ []), to: Components
+
+  @doc "Adds a horizontal divider line with optional centered label and line style."
+  defdelegate divider(flow, options \\ []), to: Components
+
+  @doc "Adds a vertical timeline with circular markers, a connecting rail, dates, titles, and descriptions."
+  defdelegate timeline(flow, entries, options \\ []), to: Components
+
+  @doc "Adds an inline pill badge styled by `:variant` and `:theme`."
+  defdelegate badge(flow, text, options \\ []), to: Components
 
   @doc """
   Adds a simple responsive grid. Cells accept strings or inline-run lists.

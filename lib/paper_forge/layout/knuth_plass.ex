@@ -10,6 +10,12 @@ defmodule PaperForge.Layout.KnuthPlass do
 
   Line breaks are chosen to minimize total paragraph demerits across all lines
   simultaneously, producing more evenly balanced lines than greedy wrapping.
+
+  > #### Experimental {: .warning}
+  >
+  > Knuth-Plass optimal paragraph line breaking is experimental and evolving.
+  > Demerit heuristics, tolerance fallbacks, and hyphenation interactions may be
+  > refined in future releases; standard greedy wrapping remains the default.
   """
 
   alias PaperForge.Layout.Hyphenation

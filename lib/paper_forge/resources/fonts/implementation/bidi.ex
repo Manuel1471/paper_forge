@@ -10,6 +10,12 @@ defmodule PaperForge.Fonts.Bidi do
     mandatory `Lam + Alef` ligatures (`U+FEF5..U+FEFC`).
   - Visual reordering (`reorder/2`) for `:ltr`, `:rtl`, and `:auto` base directions with
     embedded LTR/number preservation and paired bracket mirroring.
+
+  > #### Experimental {: .warning}
+  >
+  > Bidirectional (BiDi) visual reordering and Arabic contextual shaping are
+  > experimental and evolving. Complex multi-level UAX #9 edge cases and
+  > non-Arabic OpenType GSUB/GPOS shaping may change across minor releases.
   """
 
   @type direction :: :ltr | :rtl | :auto

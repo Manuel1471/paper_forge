@@ -6,6 +6,7 @@ defmodule PaperForge.QRCode do
   """
   alias PaperForge.Color
   alias PaperForge.Page
+  alias PaperForge.QRCode.Native
 
   @doc "Resolves and validates the square size, retaining legacy width/height options."
   def size!(options) do
@@ -33,7 +34,7 @@ defmodule PaperForge.QRCode do
     x = Keyword.get(options, :x, Page.content_left(page))
     y = Keyword.get(options, :y, 0)
     origin = Keyword.get(options, :origin, page.origin)
-    matrix = Qiroex.to_matrix!(data, level: level, quiet_zone: quiet)
+    matrix = encode_matrix!(data, level: level, quiet_zone: quiet)
     count = length(matrix)
     unit = size / count
 
@@ -74,6 +75,13 @@ defmodule PaperForge.QRCode do
 
   def draw(_page, _data, _options),
     do: raise(ArgumentError, "QR payload must be a nonempty string")
+
+  defp encode_matrix!(data, options) do
+    case Code.ensure_loaded(Elixir.Qiroex) do
+      {:module, mod} -> mod.to_matrix!(data, options)
+      {:error, _reason} -> Native.to_matrix!(data, options)
+    end
+  end
 
   defp row_segments(row, x, y, unit) do
     {paths, _column} =

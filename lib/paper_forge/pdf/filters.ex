@@ -14,25 +14,72 @@ defmodule PaperForge.PDF.Filters do
   end
 
   @doc false
-  def decode!(%Stream{data: data, dictionary: dictionary, filters: filters}, limit) do
-    data = IO.iodata_to_binary(data)
-    # Authoring streams have not yet been encoded by the serializer.
-    if filters != [] do
-      bounded(data, limit)
-    else
-      names = List.wrap(dictionary["Filter"])
-      parameters = dictionary["DecodeParms"]
+  def decoded_size(
+        %Stream{data: data, dictionary: dictionary, filters: []} = stream,
+        limit,
+        z
+      )
+      when is_binary(data) and z != nil do
+    case {dictionary["Filter"], dictionary["DecodeParms"]} do
+      {nil, nil} ->
+        {:ok, byte_size(bounded(data, limit))}
 
-      params =
-        if is_list(parameters), do: parameters, else: List.duplicate(parameters, length(names))
+      {{:name, name}, nil} when name in ["FlateDecode", "Fl"] ->
+        {:ok, inflate_size(z, bounded(data, limit), limit)}
 
-      if length(names) != length(params), do: Syntax.fail(:invalid_decode_parameters)
-
-      Enum.zip(names, params)
-      |> Enum.reduce(bounded(data, limit), fn {name, parameters}, bytes ->
-        decode_filter(name, bytes, parameters || %{}, limit) |> bounded(limit)
-      end)
+      _ ->
+        decoded_size_fallback(stream, limit)
     end
+  catch
+    {:pdf_error, reason} -> {:error, reason}
+  end
+
+  def decoded_size(%Stream{} = stream, limit, _z), do: decoded_size_fallback(stream, limit)
+
+  defp decoded_size_fallback(stream, limit) do
+    case decode(stream, limit) do
+      {:ok, bytes} -> {:ok, byte_size(bytes)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc false
+  def decode!(%Stream{data: data, dictionary: dictionary, filters: []}, limit) do
+    data = to_binary(data)
+
+    case {dictionary["Filter"], dictionary["DecodeParms"]} do
+      {nil, nil} ->
+        bounded(data, limit)
+
+      {{:name, name}, nil} when name in ["FlateDecode", "Fl"] ->
+        inflate(bounded(data, limit), limit)
+
+      _ ->
+        decode_pipeline(data, dictionary, limit)
+    end
+  end
+
+  def decode!(%Stream{data: data}, limit) do
+    # Authoring streams have not yet been encoded by the serializer.
+    data |> to_binary() |> bounded(limit)
+  end
+
+  defp to_binary(data) when is_binary(data), do: data
+  defp to_binary(data), do: IO.iodata_to_binary(data)
+
+  defp decode_pipeline(data, dictionary, limit) do
+    names = List.wrap(dictionary["Filter"])
+    parameters = dictionary["DecodeParms"]
+
+    params =
+      if is_list(parameters), do: parameters, else: List.duplicate(parameters, length(names))
+
+    if length(names) != length(params), do: Syntax.fail(:invalid_decode_parameters)
+
+    Enum.zip(names, params)
+    |> Enum.reduce(bounded(data, limit), fn {name, parameters}, bytes ->
+      decode_filter(name, bytes, parameters || %{}, limit) |> bounded(limit)
+    end)
   end
 
   defp bounded(bytes, limit) when byte_size(bytes) <= limit, do: bytes
@@ -93,7 +140,33 @@ defmodule PaperForge.PDF.Filters do
 
       :finished ->
         :ok = :zlib.inflateEnd(z)
-        IO.iodata_to_binary(Enum.reverse([output | acc]))
+
+        case acc do
+          [] -> IO.iodata_to_binary(output)
+          _ -> IO.iodata_to_binary(Enum.reverse([output | acc]))
+        end
+    end
+  end
+
+  defp inflate_size(z, bytes, limit) do
+    :ok = :zlib.inflateInit(z)
+    inflate_count(z, bytes, 0, limit)
+  rescue
+    _ -> Syntax.fail(:invalid_flate_stream)
+  end
+
+  defp inflate_count(z, input, size, limit) do
+    {status, output} = :zlib.safeInflate(z, input)
+    size = size + IO.iodata_length(output)
+    if size > limit, do: Syntax.fail({:max_stream_size_exceeded, limit})
+
+    case status do
+      :continue ->
+        inflate_count(z, <<>>, size, limit)
+
+      :finished ->
+        :ok = :zlib.inflateEnd(z)
+        size
     end
   end
 

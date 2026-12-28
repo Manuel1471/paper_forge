@@ -44,33 +44,17 @@ defmodule PaperForge.Coordinates do
           number(),
           origin()
         ) :: number()
-  def point_y(
-        page_height,
-        y,
-        :bottom_left
-      ) do
-    validate_page_height!(page_height)
-    validate_coordinate!(:y, y)
-
-    y
-  end
-
-  def point_y(
-        page_height,
-        y,
-        :top_left
-      ) do
-    validate_page_height!(page_height)
-    validate_coordinate!(:y, y)
-
+  def point_y(page_height, y, :top_left)
+      when is_number(page_height) and page_height > 0 and is_number(y) do
     page_height - y
   end
 
-  def point_y(
-        page_height,
-        y,
-        origin
-      ) do
+  def point_y(page_height, y, :bottom_left)
+      when is_number(page_height) and page_height > 0 and is_number(y) do
+    y
+  end
+
+  def point_y(page_height, y, origin) do
     validate_page_height!(page_height)
     validate_coordinate!(:y, y)
     validate_origin!(origin)
@@ -115,38 +99,19 @@ defmodule PaperForge.Coordinates do
           number(),
           origin()
         ) :: number()
-  def box_y(
-        page_height,
-        y,
-        height,
-        :bottom_left
-      ) do
-    validate_page_height!(page_height)
-    validate_coordinate!(:y, y)
-    validate_dimension!(:height, height)
-
-    y
-  end
-
-  def box_y(
-        page_height,
-        y,
-        height,
-        :top_left
-      ) do
-    validate_page_height!(page_height)
-    validate_coordinate!(:y, y)
-    validate_dimension!(:height, height)
-
+  def box_y(page_height, y, height, :top_left)
+      when is_number(page_height) and page_height > 0 and is_number(y) and
+             is_number(height) and height >= 0 do
     page_height - y - height
   end
 
-  def box_y(
-        page_height,
-        y,
-        height,
-        origin
-      ) do
+  def box_y(page_height, y, height, :bottom_left)
+      when is_number(page_height) and page_height > 0 and is_number(y) and
+             is_number(height) and height >= 0 do
+    y
+  end
+
+  def box_y(page_height, y, height, origin) do
     validate_page_height!(page_height)
     validate_coordinate!(:y, y)
     validate_dimension!(:height, height)
@@ -172,24 +137,18 @@ defmodule PaperForge.Coordinates do
           number(),
           origin()
         ) :: {number(), number()}
-  def line_y(
-        page_height,
-        y1,
-        y2,
-        origin
-      ) do
-    {
-      point_y(
-        page_height,
-        y1,
-        origin
-      ),
-      point_y(
-        page_height,
-        y2,
-        origin
-      )
-    }
+  def line_y(page_height, y1, y2, :top_left)
+      when is_number(page_height) and page_height > 0 and is_number(y1) and is_number(y2) do
+    {page_height - y1, page_height - y2}
+  end
+
+  def line_y(page_height, y1, y2, :bottom_left)
+      when is_number(page_height) and page_height > 0 and is_number(y1) and is_number(y2) do
+    {y1, y2}
+  end
+
+  def line_y(page_height, y1, y2, origin) do
+    {point_y(page_height, y1, origin), point_y(page_height, y2, origin)}
   end
 
   @doc """

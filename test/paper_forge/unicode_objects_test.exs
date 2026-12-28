@@ -1,7 +1,8 @@
 defmodule PaperForge.UnicodeObjectsTest do
   use ExUnit.Case, async: true
+
   alias PaperForge.{AcroForm, Document, Page, Stream, StringEncoding}
-  alias PaperForge.PDF.Graph
+  alias PaperForge.PDF.{Graph, Inspection}
   @text "Niñez — € “México” 日本語 🚚"
 
   test "styled fields fit long values and preserve alignment after editing" do
@@ -19,7 +20,7 @@ defmodule PaperForge.UnicodeObjectsTest do
         padding: 10
       )
 
-    [%{dictionary: field}] = PaperForge.forms(document)
+    [%{dictionary: field}] = Inspection.forms(document)
     assert field["Q"] == 2
     %Stream{data: commands} = Graph.resolve!(document, field["AP"]["N"])
     commands = IO.iodata_to_binary(commands)
@@ -29,7 +30,7 @@ defmodule PaperForge.UnicodeObjectsTest do
     assert field["DA"] =~ "18 Tf"
     assert field["DA"] =~ "rg"
     updated = AcroForm.import_data(document, %{"amount" => "€ 1"})
-    [%{dictionary: updated_field}] = PaperForge.forms(updated)
+    [%{dictionary: updated_field}] = Inspection.forms(updated)
     assert updated_field["Q"] == 2
     assert updated_field["DA"] == field["DA"]
     assert AcroForm.export_data(updated)["amount"] == "€ 1"
@@ -69,19 +70,23 @@ defmodule PaperForge.UnicodeObjectsTest do
     path = Path.join(dir, "unicode.pdf")
     PaperForge.write!(document, path)
     document = PaperForge.open!(path)
-    assert StringEncoding.decode(PaperForge.metadata(document)["Title"]) == @text
-    assert StringEncoding.decode(PaperForge.metadata(document)["Subject"]) == "a\u00A0b"
-    assert [%{name: name, dictionary: spec}] = PaperForge.attachments(document)
+    assert StringEncoding.decode(Inspection.metadata(document)["Title"]) == @text
+
+    assert StringEncoding.decode(Inspection.metadata(document)["Subject"]) ==
+             "a\u00A0b"
+
+    assert [%{name: name, dictionary: spec}] = Inspection.attachments(document)
     assert name == @text <> ".txt"
     assert StringEncoding.decode(spec["UF"]) == name
     stream = Document.fetch_object!(document, spec["EF"]["UF"]).value
     assert stream.dictionary["Subtype"] == {:name, "text/plain"}
     assert AcroForm.export_data(document)[@text] == "Peña € “sí”"
-    assert [%{name: @text, dictionary: field}] = PaperForge.forms(document)
+    assert [%{name: @text, dictionary: field}] = Inspection.forms(document)
     assert StringEncoding.decode(field["TU"]) == @text
     assert StringEncoding.decode(field["DV"]) == "España"
 
-    for %{dictionary: note} <- PaperForge.annotations(document), note["Contents"] do
+    for %{dictionary: note} <- Inspection.annotations(document),
+        note["Contents"] do
       assert StringEncoding.decode(note["Contents"]) == @text
     end
 
@@ -107,17 +112,19 @@ defmodule PaperForge.UnicodeObjectsTest do
       )
 
     document = AcroForm.import_data(document, %{"name" => "Peña € “sí”"})
-    field = Enum.find(PaperForge.forms(document), &(&1.name == "name")).dictionary
+    field = Enum.find(Inspection.forms(document), &(&1.name == "name")).dictionary
     %Stream{data: content} = Document.fetch_object!(document, field["AP"]["N"]).value
     assert IO.iodata_to_binary(content) =~ <<"Pe", 241, "a ", 128>>
     refute IO.iodata_to_binary(content) =~ "Old"
     flattened = AcroForm.flatten(document)
-    assert PaperForge.forms(flattened) == []
-    assert PaperForge.annotations(flattened) == []
+    assert Inspection.forms(flattened) == []
+    assert Inspection.annotations(flattened) == []
     page = hd(Graph.pages!(flattened)).dictionary
     xobjects = page["Resources"]["XObject"] |> Map.values()
     assert field["AP"]["N"] in xobjects
-    radio = Enum.filter(PaperForge.forms(document), &(&1.dictionary["Parent"] != nil))
+
+    radio =
+      Enum.filter(Inspection.forms(document), &(&1.dictionary["Parent"] != nil))
 
     for widget <- radio do
       {:name, state} = widget.dictionary["AS"]
@@ -191,6 +198,6 @@ defmodule PaperForge.UnicodeObjectsTest do
       |> AcroForm.import_data(%{"name" => nil})
 
     assert AcroForm.export_data(document)["name"] == nil
-    assert PaperForge.annotations(AcroForm.flatten(document)) == []
+    assert Inspection.annotations(AcroForm.flatten(document)) == []
   end
 end

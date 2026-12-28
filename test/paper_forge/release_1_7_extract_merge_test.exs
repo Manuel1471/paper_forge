@@ -28,7 +28,7 @@ defmodule PaperForge.Release17ExtractMergeTest do
 
       # layout: true includes positioned spans sorted descending y, ascending x
       assert [%{page: 1, text: layout_text, spans: spans}] =
-               PaperForge.extract_text(parsed, layout: true)
+               Inspection.extract_text(parsed, layout: true)
 
       assert layout_text == plain_text
       assert length(spans) == 4
@@ -321,7 +321,7 @@ defmodule PaperForge.Release17ExtractMergeTest do
       assert {:ok, fg_parsed} = Interoperability.parse_pdf(fg_bin)
       assert Inspection.page_count(fg_parsed) == 3
 
-      fg_pages = PaperForge.extract_text(fg_parsed)
+      fg_pages = Inspection.extract_text(fg_parsed)
 
       for {page_text, label} <-
             Enum.zip(fg_pages, [
@@ -343,7 +343,7 @@ defmodule PaperForge.Release17ExtractMergeTest do
 
       bg_bin = PaperForge.to_binary(bg_doc)
       assert {:ok, bg_parsed} = Interoperability.parse_pdf(bg_bin)
-      [p1, p2, p3] = PaperForge.extract_text(bg_parsed)
+      [p1, p2, p3] = Inspection.extract_text(bg_parsed)
 
       assert p1.text =~ "ACME CORP LETTERHEAD"
       assert p1.text =~ "Base Page One Body"

@@ -165,7 +165,7 @@ File.write!("invoice_2026_0042_signed.pdf", signed_pdf)
 
 When an ERP or approval workflow needs to append an object or update metadata on
 an already-signed PDF without invalidating its signature `/ByteRange`, use
-`PaperForge.write_incremental/3`. It preserves the exact byte prefix of
+`PaperForge.PDF.IncrementalWriter.write/3`. It preserves the exact byte prefix of
 `base_pdf` and appends only the modified or newly added indirect objects with a
 chained `/Prev` cross-reference trailer:
 
@@ -174,12 +174,12 @@ chained `/Prev` cross-reference trailer:
 signed_bytes = File.read!("invoice_2026_0042_signed.pdf")
 
 updated_doc =
-  PaperForge.update_metadata(base_doc,
+  PaperForge.PDF.Transformation.update_metadata(base_doc,
     subject: "Approved by Accounts Payable"
   )
 
 {:ok, incremental_pdf} =
-  PaperForge.write_incremental(signed_bytes, updated_doc, base_document: base_doc)
+  PaperForge.PDF.IncrementalWriter.write(signed_bytes, updated_doc, base_document: base_doc)
 
 # Exact byte prefix of signed_bytes is preserved
 true = :binary.part(incremental_pdf, 0, byte_size(signed_bytes)) == signed_bytes
@@ -188,7 +188,7 @@ File.write!("invoice_2026_0042_approved.pdf", incremental_pdf)
 ```
 
 For atomic on-disk writes, you can also call
-`PaperForge.write_incremental_file/4`.
+`PaperForge.PDF.IncrementalWriter.write_file/4`.
 
 ## 4. Verification & Round-Trip Testing
 
@@ -221,7 +221,7 @@ integrity in your test suite and ingestion pipelines.
 ### Embedded XML Round-Trip Extraction
 
 Reopen the generated PDF with `PaperForge.open!/1` and extract all embedded
-attachments using `PaperForge.extract_attachments/1`:
+attachments using `PaperForge.PDF.Inspection.extract_attachments/1`:
 
 ```elixir
 reopened = PaperForge.open!("invoice_2026_0042.pdf")
@@ -234,13 +234,13 @@ reopened = PaperForge.open!("invoice_2026_0042.pdf")
     size: xml_size,
     data: extracted_xml
   }
-] = PaperForge.extract_attachments(reopened)
+] = PaperForge.PDF.Inspection.extract_attachments(reopened)
 
 true = extracted_xml == factur_x_xml
 true = xml_size == byte_size(factur_x_xml)
 ```
 
-Each attachment map returned by `PaperForge.extract_attachments/1` contains:
+Each attachment map returned by `PaperForge.PDF.Inspection.extract_attachments/1` contains:
 
 - `:name` — name-tree key from `/EmbeddedFiles`
 - `:filename` — decoded filename from `/UF` or `/F`

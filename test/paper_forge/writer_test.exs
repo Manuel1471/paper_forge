@@ -254,4 +254,21 @@ defmodule PaperForge.WriterTest do
     assert :ok = PaperForge.write(document, path)
     assert File.read!(path) == PaperForge.to_binary(document)
   end
+
+  test "emits a deterministic /ID array in the trailer for unencrypted PDFs" do
+    build = fn ->
+      PaperForge.new()
+      |> PaperForge.add_page(fn page ->
+        Page.text(page, "PDF/A trailer ID", x: 72, y: 750, size: 12)
+      end)
+      |> PaperForge.to_binary()
+    end
+
+    pdf1 = build.()
+    pdf2 = build.()
+
+    assert pdf1 == pdf2
+    assert [_, id1, id2] = Regex.run(~r|/ID \[<([0-9A-F]{32})> <([0-9A-F]{32})>\]|, pdf1)
+    assert id1 == id2
+  end
 end

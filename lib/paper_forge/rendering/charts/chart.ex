@@ -9,32 +9,63 @@ defmodule PaperForge.Chart do
   linear scale including zero. Labels are shortened or sampled to fit; data points
   are never silently dropped.
   """
-  alias PaperForge.{Color, Page, TextMetrics, TextWrapper}
+  alias PaperForge.{Color, Page, TextMetrics, TextWrapper, Theme}
 
-  @types [:bar, :horizontal_bar, :line, :area, :scatter, :pie, :donut]
+  @types [
+    :bar,
+    :horizontal_bar,
+    :stacked_bar,
+    :stacked_horizontal_bar,
+    :line,
+    :area,
+    :scatter,
+    :pie,
+    :donut,
+    :sparkline
+  ]
+  @annotation_types [
+    :bar,
+    :horizontal_bar,
+    :stacked_bar,
+    :stacked_horizontal_bar,
+    :line,
+    :area,
+    :scatter
+  ]
+  @annotation_styles [:dashed, :solid]
+  @value_formatters [:currency, :percent, :compact]
   @palette [0x00887A, 0x176B87, 0xE8AD35, 0xE76554, 0x6653A5, 0x4A9BC3]
   @kappa 0.5522847498
 
   def render(page, series, options) do
+    type = Keyword.get(options, :chart_type, :bar)
+    options = apply_theme(options, type)
     validate!(page, series, options)
-    box = box(options)
+    box = box(options, type)
     page = background(page, box, options)
     {page, box} = titles(page, box, options)
-    type = Keyword.get(options, :chart_type, :bar)
 
     dispatch(page, series, box, type, options)
   end
 
   defp dispatch(page, [], box, _type, options), do: empty(page, box, "No data", options)
 
+  defp dispatch(page, series, box, :sparkline, options),
+    do: sparkline(page, series, box, options)
+
   defp dispatch(page, series, box, type, options) when type in [:pie, :donut],
     do: radial(page, series, box, type, options)
 
   defp dispatch(page, series, box, type, options) do
     cond do
-      multi_series?(series) -> render_multi(page, normalize_multi(series), box, type, options)
-      type == :horizontal_bar -> horizontal_bar(page, series, box, options)
-      true -> cartesian(page, series, box, type, options)
+      multi_series?(series) ->
+        render_multi(page, normalize_multi(series), box, type, options)
+
+      type in [:horizontal_bar, :stacked_horizontal_bar] ->
+        horizontal_bar(page, series, box, options)
+
+      true ->
+        cartesian(page, series, box, type, options)
     end
   end
 
@@ -48,12 +79,56 @@ defmodule PaperForge.Chart do
     integer_range!(Keyword.get(options, :tick_count, 5), 2..10, :tick_count)
     integer_range!(Keyword.get(options, :value_decimals, 1), 0..6, :value_decimals)
     validate_ratio!(Keyword.get(options, :inner_radius, 0.55))
+    validate_value_formatter!(Keyword.get(options, :value_formatter))
+    validate_annotations!(Keyword.get(options, :annotations, []), type)
 
     unless is_boolean(Keyword.get(options, :smooth, false)),
       do: raise(ArgumentError, "chart smooth option must be a boolean")
   end
 
+  defp validate_value_formatter!(nil), do: :ok
+  defp validate_value_formatter!(fun) when is_function(fun, 1), do: :ok
+  defp validate_value_formatter!(preset) when preset in @value_formatters, do: :ok
+
+  defp validate_value_formatter!(other),
+    do: raise(ArgumentError, "unsupported value_formatter: #{inspect(other)}")
+
+  defp validate_annotations!(nil, _type), do: :ok
+  defp validate_annotations!([], _type), do: :ok
+
+  defp validate_annotations!(annotations, type) when is_list(annotations) do
+    unless type in @annotation_types do
+      raise ArgumentError, "annotations are not supported for #{type} charts"
+    end
+
+    Enum.each(annotations, &validate_annotation!/1)
+  end
+
+  defp validate_annotations!(_, _type),
+    do: raise(ArgumentError, "annotations must be a list of maps")
+
+  defp validate_annotation!(ann) when is_map(ann) do
+    value = Map.get(ann, :value, Map.get(ann, "value"))
+    style = Map.get(ann, :style, Map.get(ann, "style", :dashed))
+
+    unless is_number(value), do: raise(ArgumentError, "annotation :value must be a number")
+
+    unless style in @annotation_styles,
+      do: raise(ArgumentError, "annotation :style must be :dashed or :solid")
+  end
+
+  defp validate_annotation!(_), do: raise(ArgumentError, "each annotation must be a map")
+
   defp validate_series!([], _type), do: :ok
+
+  defp validate_series!(series, :sparkline) when is_list(series) do
+    if Enum.all?(series, &is_number/1) or Enum.all?(series, &valid_pair?/1) do
+      :ok
+    else
+      raise ArgumentError,
+            "sparkline data must be a list of numbers or {label, numeric_value} pairs"
+    end
+  end
 
   defp validate_series!(series, type) when is_list(series) do
     cond do
@@ -79,6 +154,9 @@ defmodule PaperForge.Chart do
   defp multi_series?([_ | _] = series), do: Enum.all?(series, &valid_series_map?/1)
   defp multi_series?(_), do: false
 
+  defp valid_series_map?({name, data}),
+    do: valid_label?(name) and is_list(data) and Enum.all?(data, &valid_pair?/1)
+
   defp valid_series_map?(%{name: name, data: data}),
     do: valid_label?(name) and is_list(data) and Enum.all?(data, &valid_pair?/1)
 
@@ -94,6 +172,9 @@ defmodule PaperForge.Chart do
 
   defp normalize_multi(series) do
     Enum.map(series, fn
+      {name, data} ->
+        %{name: to_string(name), data: data, color: nil}
+
       %{name: name, data: data} = entry ->
         %{name: to_string(name), data: data, color: Map.get(entry, :color)}
 
@@ -142,8 +223,9 @@ defmodule PaperForge.Chart do
   defp validate_ratio!(ratio) when is_number(ratio) and ratio > 0 and ratio < 1, do: :ok
   defp validate_ratio!(_), do: raise(ArgumentError, "inner_radius must be between 0 and 1")
 
-  defp box(options) do
-    padding = Keyword.get(options, :chart_padding, 12)
+  defp box(options, type) do
+    default_padding = if type == :sparkline, do: 2, else: 12
+    padding = Keyword.get(options, :chart_padding, default_padding)
 
     box = %{
       x: Keyword.get(options, :x, 0) + padding,
@@ -152,9 +234,16 @@ defmodule PaperForge.Chart do
       h: Keyword.fetch!(options, :height) - 2 * padding
     }
 
-    ensure_space!(box)
+    ensure_space!(box, type)
     box
   end
+
+  defp ensure_space!(box, :sparkline) do
+    if box.w < 4 or box.h < 4,
+      do: raise(ArgumentError, "sparkline is too small for its padding")
+  end
+
+  defp ensure_space!(box, _type), do: ensure_space!(box)
 
   defp ensure_space!(%{w: w, h: h}) do
     if w < 16 or h < 16,
@@ -249,7 +338,7 @@ defmodule PaperForge.Chart do
   # Single-series vertical Cartesian charts (:bar, :line, :area, :scatter)
 
   defp cartesian(page, series, box, type, options) do
-    values = Enum.map(series, &elem(&1, 1))
+    values = Enum.map(series, &elem(&1, 1)) ++ annotation_scale_values(options)
     {low, high, ticks, options} = prepare_scale(values, options)
     plot = vertical_plot(box, ticks, low, options)
     project = fn value -> plot.y + plot.h * (high - value) / (high - low) end
@@ -272,7 +361,11 @@ defmodule PaperForge.Chart do
         }
       end)
 
-    page = draw_data(page, points, type, project.(0), bar_width, colors, options)
+    page =
+      page
+      |> draw_data(points, type, project.(0), bar_width, colors, options)
+      |> draw_annotations(plot, project, :vertical, options)
+
     labels(page, points, plot, slot, options)
   end
 
@@ -304,7 +397,10 @@ defmodule PaperForge.Chart do
 
   defp horizontal_bar(page, series, box, options) do
     values = Enum.map(series, &elem(&1, 1))
-    {low, high, ticks, options} = prepare_scale(values, options)
+
+    {low, high, ticks, options} =
+      prepare_scale(values ++ annotation_scale_values(options), options)
+
     categories = Enum.map(series, fn {label, _} -> to_string(label) end)
     {plot, cat_width} = horizontal_plot(box, categories, values, low, options)
     project_x = fn value -> plot.x + plot.w * (value - low) / (high - low) end
@@ -317,18 +413,21 @@ defmodule PaperForge.Chart do
     palette = colors(options)
     bar_radius = Keyword.get(options, :bar_radius, 3)
 
-    series
-    |> Enum.with_index()
-    |> Enum.reduce(page, fn {{label, value}, i}, current ->
-      cy = plot.y + slot * (i + 0.5)
-      color = Enum.at(palette, rem(i, length(palette)))
-      bar_x = project_x.(value)
+    page =
+      series
+      |> Enum.with_index()
+      |> Enum.reduce(page, fn {{label, value}, i}, current ->
+        cy = plot.y + slot * (i + 0.5)
+        color = Enum.at(palette, rem(i, length(palette)))
+        bar_x = project_x.(value)
 
-      current
-      |> draw_horizontal_bar(zero_x, bar_x, cy - bar_h / 2, bar_h, value, color, bar_radius)
-      |> horizontal_category_label(to_string(label), box.x, cat_width, cy, options)
-      |> horizontal_value_label(value, bar_x, cy, options)
-    end)
+        current
+        |> draw_horizontal_bar(zero_x, bar_x, cy - bar_h / 2, bar_h, value, color, bar_radius)
+        |> horizontal_category_label(to_string(label), box.x, cat_width, cy, options)
+        |> horizontal_value_label(value, bar_x, cy, options)
+      end)
+
+    draw_annotations(page, plot, project_x, :horizontal, options)
   end
 
   defp horizontal_plot(box, categories, values, low, options) do
@@ -468,10 +567,11 @@ defmodule PaperForge.Chart do
       series_list = assign_series_colors(series_list, palette)
       {page, box} = maybe_series_legend(page, series_list, box, options)
 
-      if type == :horizontal_bar do
-        multi_horizontal_bar(page, series_list, box, options)
-      else
-        multi_cartesian(page, series_list, box, type, options)
+      case type do
+        :horizontal_bar -> multi_horizontal_bar(page, series_list, box, options)
+        :stacked_horizontal_bar -> stacked_horizontal_bar(page, series_list, box, options)
+        :stacked_bar -> stacked_bar(page, series_list, box, options)
+        _ -> multi_cartesian(page, series_list, box, type, options)
       end
     end
   end
@@ -577,7 +677,7 @@ defmodule PaperForge.Chart do
 
   defp multi_cartesian(page, series_list, box, type, options) do
     categories = ordered_categories(series_list)
-    values = for s <- series_list, {_, v} <- s.data, do: v
+    values = for(s <- series_list, {_, v} <- s.data, do: v) ++ annotation_scale_values(options)
     {low, high, ticks, options} = prepare_scale(values, options)
 
     show_vals_default = type == :bar
@@ -596,7 +696,9 @@ defmodule PaperForge.Chart do
         draw_multi_lines(page, series_list, categories, ctx, opts)
       end
 
-    draw_category_labels(page, categories, plot, slot, opts)
+    page
+    |> draw_annotations(plot, project, :vertical, opts)
+    |> draw_category_labels(categories, plot, slot, opts)
   end
 
   defp draw_grouped_bars(page, series_list, categories, plot, slot, zero, project, options) do
@@ -757,7 +859,10 @@ defmodule PaperForge.Chart do
   defp multi_horizontal_bar(page, series_list, box, options) do
     categories = ordered_categories(series_list)
     values = for s <- series_list, {_, v} <- s.data, do: v
-    {low, high, ticks, options} = prepare_scale(values, options)
+
+    {low, high, ticks, options} =
+      prepare_scale(values ++ annotation_scale_values(options), options)
+
     {plot, cat_width} = horizontal_plot(box, categories, values, low, options)
     project_x = fn value -> plot.x + plot.w * (value - low) / (high - low) end
     zero_x = project_x.(0)
@@ -776,28 +881,31 @@ defmodule PaperForge.Chart do
         Map.new(s.data, fn {k, v} -> {to_string(k), v} end)
       end)
 
-    categories
-    |> Enum.with_index()
-    |> Enum.reduce(page, fn {cat, c_idx}, current ->
-      group_top = plot.y + slot * c_idx + group_gap / 2
-      cy = plot.y + slot * (c_idx + 0.5)
-      current = horizontal_category_label(current, cat, box.x, cat_width, cy, options)
-
-      series_list
-      |> Enum.zip(series_maps)
+    page =
+      categories
       |> Enum.with_index()
-      |> Enum.reduce(current, fn {{s, data_map}, s_idx}, acc ->
-        geom = %{
-          zero_x: zero_x,
-          project_x: project_x,
-          by: group_top + s_idx * (bar_h + intra_gap),
-          bar_h: bar_h,
-          radius: bar_radius
-        }
+      |> Enum.reduce(page, fn {cat, c_idx}, current ->
+        group_top = plot.y + slot * c_idx + group_gap / 2
+        cy = plot.y + slot * (c_idx + 0.5)
+        current = horizontal_category_label(current, cat, box.x, cat_width, cy, options)
 
-        draw_multi_horizontal_item(acc, Map.get(data_map, cat), geom, s.color, options)
+        series_list
+        |> Enum.zip(series_maps)
+        |> Enum.with_index()
+        |> Enum.reduce(current, fn {{s, data_map}, s_idx}, acc ->
+          geom = %{
+            zero_x: zero_x,
+            project_x: project_x,
+            by: group_top + s_idx * (bar_h + intra_gap),
+            bar_h: bar_h,
+            radius: bar_radius
+          }
+
+          draw_multi_horizontal_item(acc, Map.get(data_map, cat), geom, s.color, options)
+        end)
       end)
-    end)
+
+    draw_annotations(page, plot, project_x, :horizontal, options)
   end
 
   defp draw_multi_horizontal_item(page, nil, _geom, _color, _options), do: page
@@ -814,6 +922,373 @@ defmodule PaperForge.Chart do
     series_list
     |> Enum.flat_map(fn s -> Enum.map(s.data, fn {label, _} -> to_string(label) end) end)
     |> Enum.uniq()
+  end
+
+  # Stacked Bar Charts (:stacked_bar, :stacked_horizontal_bar)
+
+  defp stacked_bar(page, series_list, box, options) do
+    categories = ordered_categories(series_list)
+    series_maps = series_value_maps(series_list)
+    bounds = category_stack_bounds(categories, series_maps)
+    stack_vals = Enum.flat_map(bounds, fn {pos, neg} -> [pos, neg] end)
+
+    {low, high, ticks, opts} =
+      prepare_scale(stack_vals ++ annotation_scale_values(options), options)
+
+    opts = Keyword.put_new(opts, :show_values, true)
+    plot = vertical_plot(box, ticks, low, opts)
+    project = fn value -> plot.y + plot.h * (high - value) / (high - low) end
+    page = axes(page, plot, ticks, project, opts)
+
+    slot = plot.w / length(categories)
+    gap = min(Keyword.get(opts, :gap, 12), slot * 0.4)
+    bar_w = slot - gap
+    bar_radius = Keyword.get(opts, :bar_radius, 3)
+
+    page =
+      categories
+      |> Enum.zip(bounds)
+      |> Enum.with_index()
+      |> Enum.reduce(page, fn {{cat, {pos_total, neg_total}}, c_idx}, current ->
+        bx = plot.x + slot * c_idx + gap / 2
+        segments = stack_segments(series_list, series_maps, cat, :vertical)
+
+        current
+        |> draw_vertical_stack(segments, bx, bar_w, project, bar_radius)
+        |> maybe_stack_vertical_totals(pos_total, neg_total, bx, bar_w, project, opts)
+      end)
+
+    page
+    |> draw_annotations(plot, project, :vertical, opts)
+    |> draw_category_labels(categories, plot, slot, opts)
+  end
+
+  defp stacked_horizontal_bar(page, series_list, box, options) do
+    categories = ordered_categories(series_list)
+    series_maps = series_value_maps(series_list)
+    bounds = category_stack_bounds(categories, series_maps)
+    stack_vals = Enum.flat_map(bounds, fn {pos, neg} -> [pos, neg] end)
+
+    {low, high, ticks, opts} =
+      prepare_scale(stack_vals ++ annotation_scale_values(options), options)
+
+    {plot, cat_width} = horizontal_plot(box, categories, stack_vals, low, opts)
+    project_x = fn value -> plot.x + plot.w * (value - low) / (high - low) end
+    zero_x = project_x.(0)
+    page = horizontal_axes(page, plot, ticks, project_x, zero_x, opts)
+
+    slot = plot.h / length(categories)
+    gap = min(Keyword.get(opts, :gap, 12), slot * 0.4)
+    bar_h = slot - gap
+    bar_radius = Keyword.get(opts, :bar_radius, 3)
+
+    page =
+      categories
+      |> Enum.zip(bounds)
+      |> Enum.with_index()
+      |> Enum.reduce(page, fn {{cat, {pos_total, neg_total}}, c_idx}, current ->
+        cy = plot.y + slot * (c_idx + 0.5)
+        by = cy - bar_h / 2
+        segments = stack_segments(series_list, series_maps, cat, :horizontal)
+
+        current
+        |> horizontal_category_label(cat, box.x, cat_width, cy, opts)
+        |> draw_horizontal_stack(segments, by, bar_h, project_x, bar_radius)
+        |> maybe_stack_horizontal_totals(pos_total, neg_total, cy, project_x, opts)
+      end)
+
+    draw_annotations(page, plot, project_x, :horizontal, opts)
+  end
+
+  defp series_value_maps(series_list) do
+    Enum.map(series_list, fn s ->
+      Map.new(s.data, fn {k, v} -> {to_string(k), v} end)
+    end)
+  end
+
+  defp category_stack_bounds(categories, series_maps) do
+    Enum.map(categories, fn cat ->
+      Enum.reduce(series_maps, {0, 0}, &accumulate_bound(Map.get(&1, cat, 0), &2))
+    end)
+  end
+
+  defp accumulate_bound(val, {pos, neg}) when val >= 0, do: {pos + val, neg}
+  defp accumulate_bound(val, {pos, neg}), do: {pos, neg + val}
+
+  defp stack_segments(series_list, series_maps, cat, orientation) do
+    {pos_side, neg_side} = if orientation == :vertical, do: {:top, :bottom}, else: {:right, :left}
+
+    {pos_segs, neg_segs, _pos_acc, _neg_acc} =
+      series_list
+      |> Enum.zip(series_maps)
+      |> Enum.reduce({[], [], 0, 0}, fn {s, data_map}, {pos, neg, p_acc, n_acc} ->
+        accumulate_segment(Map.get(data_map, cat, 0), s.color, pos, neg, p_acc, n_acc)
+      end)
+
+    tag_outermost(pos_segs, pos_side) ++ tag_outermost(neg_segs, neg_side)
+  end
+
+  defp accumulate_segment(val, color, pos, neg, p_acc, n_acc) when val > 0 do
+    seg = %{from: p_acc, to: p_acc + val, color: color}
+    {[seg | pos], neg, p_acc + val, n_acc}
+  end
+
+  defp accumulate_segment(val, color, pos, neg, p_acc, n_acc) when val < 0 do
+    seg = %{from: n_acc, to: n_acc + val, color: color}
+    {pos, [seg | neg], p_acc, n_acc + val}
+  end
+
+  defp accumulate_segment(_val, _color, pos, neg, p_acc, n_acc), do: {pos, neg, p_acc, n_acc}
+
+  defp tag_outermost([], _side), do: []
+
+  defp tag_outermost([outer | rest], side) do
+    [Map.put(outer, :side, side) | Enum.map(rest, &Map.put(&1, :side, :none))]
+    |> Enum.reverse()
+  end
+
+  defp draw_vertical_stack(page, segments, bx, bar_w, project, bar_radius) do
+    Enum.reduce(segments, page, fn seg, acc ->
+      y1 = project.(seg.from)
+      y2 = project.(seg.to)
+      draw_bar_shape(acc, bx, min(y1, y2), bar_w, abs(y2 - y1), seg.color, seg.side, bar_radius)
+    end)
+  end
+
+  defp draw_horizontal_stack(page, segments, by, bar_h, project_x, bar_radius) do
+    Enum.reduce(segments, page, fn seg, acc ->
+      x1 = project_x.(seg.from)
+      x2 = project_x.(seg.to)
+      draw_bar_shape(acc, min(x1, x2), by, abs(x2 - x1), bar_h, seg.color, seg.side, bar_radius)
+    end)
+  end
+
+  defp maybe_stack_vertical_totals(page, pos_total, neg_total, bx, bar_w, project, opts) do
+    if Keyword.get(opts, :show_values, true) do
+      page
+      |> maybe_stack_v_label(pos_total, neg_total == 0, bx, bar_w, project, opts)
+      |> maybe_stack_v_label(neg_total, false, bx, bar_w, project, opts)
+    else
+      page
+    end
+  end
+
+  defp maybe_stack_v_label(page, 0, false, _bx, _bar_w, _project, _opts), do: page
+
+  defp maybe_stack_v_label(page, value, _force?, bx, bar_w, project, opts) do
+    draw_grouped_value(page, value, bx, bar_w, project.(value), opts)
+  end
+
+  defp maybe_stack_horizontal_totals(page, pos_total, neg_total, cy, project_x, opts) do
+    if Keyword.get(opts, :show_values, true) do
+      page
+      |> maybe_stack_h_label(pos_total, neg_total == 0, cy, project_x, opts)
+      |> maybe_stack_h_label(neg_total, false, cy, project_x, opts)
+    else
+      page
+    end
+  end
+
+  defp maybe_stack_h_label(page, 0, false, _cy, _project_x, _opts), do: page
+
+  defp maybe_stack_h_label(page, value, _force?, cy, project_x, opts) do
+    horizontal_value_label(page, value, project_x.(value), cy, opts)
+  end
+
+  # Sparkline (:sparkline)
+
+  defp sparkline(page, series, box, options) do
+    values =
+      Enum.map(series, fn
+        {_label, v} -> v
+        v -> v
+      end)
+
+    color = hd(colors(options))
+    smooth? = Keyword.get(options, :smooth, false)
+    fill? = Keyword.get(options, :fill, false)
+    endpoint? = Keyword.get(options, :endpoint_dot, false)
+    dot_r = Keyword.get(options, :point_radius, min(max(box.h * 0.12, 1.5), 3.0))
+    pad_x = if endpoint?, do: dot_r, else: 0
+    pad_y = min(max(dot_r, 1.0), box.h * 0.15)
+    points = sparkline_points(values, box, pad_x, pad_y)
+    spark_opts = Keyword.put_new(options, :line_width, 1.25)
+
+    page =
+      if fill? and length(points) > 1 do
+        draw_area_fill(page, points, box.y + box.h, smooth?, series_area_fill(color, options))
+      else
+        page
+      end
+
+    page = draw_line_stroke(page, points, smooth?, color, spark_opts)
+
+    if endpoint? and points != [] do
+      last = List.last(points)
+
+      Page.circle(page,
+        x: last.x,
+        y: last.y,
+        radius: dot_r,
+        fill: true,
+        stroke: false,
+        fill_color: color
+      )
+    else
+      page
+    end
+  end
+
+  defp sparkline_points([_val], box, _pad_x, _pad_y) do
+    [%{x: box.x + box.w / 2, y: box.y + box.h / 2}]
+  end
+
+  defp sparkline_points(values, box, pad_x, pad_y) do
+    min_v = Enum.min(values)
+    max_v = Enum.max(values)
+    span = max_v - min_v
+    inner_w = max(box.w - 2 * pad_x, 1)
+    inner_h = max(box.h - 2 * pad_y, 1)
+    count = length(values)
+
+    values
+    |> Enum.with_index()
+    |> Enum.map(fn {v, idx} ->
+      x = box.x + pad_x + inner_w * idx / (count - 1)
+      y = if span == 0, do: box.y + box.h / 2, else: box.y + pad_y + inner_h * (max_v - v) / span
+      %{x: x, y: y}
+    end)
+  end
+
+  # Annotations (Reference / Threshold Lines)
+
+  defp annotation_scale_values(options) do
+    if Keyword.has_key?(options, :y_min) or Keyword.has_key?(options, :y_max) do
+      []
+    else
+      options |> normalize_annotations() |> Enum.map(& &1.value)
+    end
+  end
+
+  defp normalize_annotations(options) do
+    options
+    |> Keyword.get(:annotations, [])
+    |> List.wrap()
+    |> Enum.map(fn ann ->
+      %{
+        value: Map.get(ann, :value, Map.get(ann, "value")),
+        label: Map.get(ann, :label, Map.get(ann, "label")),
+        color: Map.get(ann, :color, Map.get(ann, "color")) || Color.gray(0.35),
+        style: Map.get(ann, :style, Map.get(ann, "style", :dashed))
+      }
+    end)
+  end
+
+  defp draw_annotations(page, plot, project, orientation, options) do
+    options
+    |> normalize_annotations()
+    |> Enum.reduce(page, fn ann, current ->
+      draw_annotation(current, ann, plot, project, orientation, options)
+    end)
+  end
+
+  defp draw_annotation(page, ann, plot, project, :vertical, options) do
+    y = project.(ann.value)
+
+    if y >= plot.y - 0.5 and y <= plot.y + plot.h + 0.5 do
+      page
+      |> draw_ref_line(plot.x, y, plot.x + plot.w, y, ann.color, ann.style)
+      |> draw_h_annotation_label(ann.label, ann.color, plot, y, options)
+    else
+      page
+    end
+  end
+
+  defp draw_annotation(page, ann, plot, project_x, :horizontal, options) do
+    x = project_x.(ann.value)
+
+    if x >= plot.x - 0.5 and x <= plot.x + plot.w + 0.5 do
+      page
+      |> draw_ref_line(x, plot.y, x, plot.y + plot.h, ann.color, ann.style)
+      |> draw_v_annotation_label(ann.label, ann.color, plot, x, options)
+    else
+      page
+    end
+  end
+
+  defp draw_ref_line(page, x1, y1, x2, y2, color, :solid) do
+    Page.line(page, x1: x1, y1: y1, x2: x2, y2: y2, color: color, width: 1.0)
+  end
+
+  defp draw_ref_line(page, x1, y1, x2, y2, color, :dashed) do
+    dx = x2 - x1
+    dy = y2 - y1
+    len = :math.sqrt(dx * dx + dy * dy)
+
+    if len <= 0 do
+      page
+    else
+      draw_dash_segments(page, {x1, y1, dx / len, dy / len, len}, 0.0, color)
+    end
+  end
+
+  defp draw_dash_segments(page, {_x1, _y1, _ux, _uy, len}, pos, _color) when pos >= len, do: page
+
+  defp draw_dash_segments(page, {x1, y1, ux, uy, len} = geom, pos, color) do
+    seg_end = min(pos + 4.0, len)
+
+    page =
+      Page.line(page,
+        x1: x1 + ux * pos,
+        y1: y1 + uy * pos,
+        x2: x1 + ux * seg_end,
+        y2: y1 + uy * seg_end,
+        color: color,
+        width: 1.0
+      )
+
+    draw_dash_segments(page, geom, pos + 7.0, color)
+  end
+
+  defp draw_h_annotation_label(page, nil, _color, _plot, _y, _options), do: page
+  defp draw_h_annotation_label(page, "", _color, _plot, _y, _options), do: page
+
+  defp draw_h_annotation_label(page, label, color, plot, y, options) do
+    text = to_string(label)
+    size = max(Keyword.get(options, :label_size, 8) - 1, 6.5)
+    tw = text_width(text, size)
+    lx = max(plot.x + 2, plot.x + plot.w - tw - 4)
+    ly = if y - size - 2 >= plot.y, do: y - 3, else: y + size + 2
+
+    Page.text(page, text,
+      x: lx,
+      y: ly,
+      width: tw + 2,
+      align: :right,
+      size: size,
+      font: :helvetica,
+      color: color
+    )
+  end
+
+  defp draw_v_annotation_label(page, nil, _color, _plot, _x, _options), do: page
+  defp draw_v_annotation_label(page, "", _color, _plot, _x, _options), do: page
+
+  defp draw_v_annotation_label(page, label, color, plot, x, options) do
+    text = to_string(label)
+    size = max(Keyword.get(options, :label_size, 8) - 1, 6.5)
+    tw = text_width(text, size)
+    lx = if x + 3 + tw <= plot.x + plot.w, do: x + 3, else: max(plot.x, x - tw - 3)
+
+    Page.text(page, text,
+      x: lx,
+      y: plot.y + size + 2,
+      width: tw + 2,
+      align: :left,
+      size: size,
+      font: :helvetica,
+      color: color
+    )
   end
 
   # Scale & Axes
@@ -1561,6 +2036,16 @@ defmodule PaperForge.Chart do
   defp text_width(text, size), do: TextMetrics.line_width(text, font: :helvetica, size: size)
 
   defp number(value, options) do
+    case Keyword.get(options, :value_formatter) do
+      nil -> format_default_number(value, options)
+      fun when is_function(fun, 1) -> to_string(fun.(value))
+      :currency -> format_currency(value)
+      :percent -> format_percent(value, options)
+      :compact -> format_compact(value)
+    end
+  end
+
+  defp format_default_number(value, options) do
     decimals = Keyword.get(options, :value_decimals, 1)
     rounded = Float.round(value * 1.0, decimals)
 
@@ -1570,6 +2055,99 @@ defmodule PaperForge.Chart do
         else: Float.to_string(rounded)
 
     "#{Keyword.get(options, :value_prefix, "")}#{text}#{Keyword.get(options, :value_suffix, "")}"
+  end
+
+  defp format_currency(value) do
+    sign = if value < 0, do: "-", else: ""
+    rounded = Float.round(abs(value) * 1.0, 2)
+    whole = trunc(rounded)
+
+    if rounded == whole do
+      "#{sign}$#{format_thousands(whole)}"
+    else
+      cents = round((rounded - whole) * 100)
+      cents_str = cents |> Integer.to_string() |> String.pad_leading(2, "0")
+      "#{sign}$#{format_thousands(whole)}.#{cents_str}"
+    end
+  end
+
+  defp format_thousands(int) do
+    int
+    |> Integer.to_string()
+    |> String.reverse()
+    |> String.replace(~r/(\d{3})(?=\d)/, "\\1,")
+    |> String.reverse()
+  end
+
+  defp format_percent(value, options) do
+    decimals = Keyword.get(options, :value_decimals, 1)
+    rounded = Float.round(value * 1.0, decimals)
+
+    text =
+      if rounded == trunc(rounded),
+        do: Integer.to_string(trunc(rounded)),
+        else: Float.to_string(rounded)
+
+    "#{text}%"
+  end
+
+  defp format_compact(value) do
+    abs_val = abs(value)
+
+    cond do
+      abs_val >= 1_000_000_000 -> format_compact_unit(value / 1_000_000_000, "B")
+      abs_val >= 1_000_000 -> format_compact_unit(value / 1_000_000, "M")
+      abs_val >= 1_000 -> format_compact_unit(value / 1_000, "K")
+      true -> format_compact_unit(value, "")
+    end
+  end
+
+  defp format_compact_unit(scaled, suffix) do
+    rounded = Float.round(scaled * 1.0, 1)
+
+    text =
+      if rounded == trunc(rounded),
+        do: Integer.to_string(trunc(rounded)),
+        else: Float.to_string(rounded)
+
+    "#{text}#{suffix}"
+  end
+
+  defp apply_theme(options, type) do
+    case Keyword.get(options, :theme) do
+      nil ->
+        options
+
+      theme ->
+        resolved = resolve_theme!(theme)
+        theme_opts = theme_chart_options(resolved, type, options)
+        Keyword.merge(theme_opts, options)
+    end
+  end
+
+  defp resolve_theme!(%Theme{} = theme), do: theme
+
+  defp resolve_theme!(name) when is_atom(name) or is_binary(name), do: Theme.get!(name)
+
+  defp resolve_theme!(other),
+    do: raise(ArgumentError, "unsupported chart theme: #{inspect(other)}")
+
+  defp theme_chart_options(theme, :sparkline, options) do
+    if Keyword.has_key?(options, :color) or Keyword.has_key?(options, :colors) do
+      []
+    else
+      [colors: theme.chart_palette]
+    end
+  end
+
+  defp theme_chart_options(theme, _type, options) do
+    opts = Theme.chart_options(theme)
+
+    if Keyword.has_key?(options, :color) and not Keyword.has_key?(options, :colors) do
+      Keyword.delete(opts, :colors)
+    else
+      opts
+    end
   end
 
   defp label_color(options), do: Keyword.get(options, :label_color, Color.gray(0.3))

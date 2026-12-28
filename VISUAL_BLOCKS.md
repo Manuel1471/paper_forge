@@ -107,3 +107,32 @@ En Elixir se puede componer con
 `Flow.visual(flow, :box, children_flow, padding: 18)`, y los demás tipos
 listados arriba. En declarativo, `container`
 corresponde al tipo nativo `:box`.
+
+## Modelo de caja, temas y componentes editoriales (v1.8.0)
+
+El motor visual amplía las opciones de caja, disposición Flexbox y acabado gráfico:
+
+- **Espaciado y dimensiones**: `padding: {t, r, b, l}`, `padding_x` / `padding_y`, `padding_top`/`right`/`bottom`/`left`, `margin_top` / `margin_bottom`, anchos en porcentaje (`"50%"`) y `:fill` para repartir espacio disponible.
+- **Flexbox y posicionamiento**: `justify:` (`:start`, `:center`, `:end`, `:space_between`, `:space_around`, `:space_evenly`), `flex_wrap: true`, `position: :absolute` / `anchor:` para superposiciones y `breakable: true` para contenedores multipágina.
+- **Bordes y efectos**: bordes por lado (`border_top`, `border_right`, `border_bottom`, `border_left`), `border_style: :solid | :dashed | :dotted`, `shadow`, `opacity` y `background_gradient`.
+
+### Constructores en `PaperForge.Flow` y temas
+
+`PaperForge.Flow` ofrece constructores ergonómicos listos para informes ejecutivos, combinables con `PaperForge.Theme` (`:minimal`, `:corporate`, `:editorial`, `:modern`, `:dark`):
+
+- **Contenedores y separadores**: `box/3`, `row/3`, `column/3`, `divider/2`, `badge/3`.
+- **Bloques editoriales y métricas**: `callout/3`, `kpi_card/4`, `progress_bar/3`, `timeline/3`, `sparkline/3`.
+- **Marcos de página**: `sidebar:` en plantillas de página junto con encabezados y pies condicionales (por ejemplo, primera página, páginas pares/impares).
+
+```elixir
+theme = PaperForge.theme!(:corporate)
+
+flow =
+  PaperForge.Flow.new()
+  |> PaperForge.Flow.row([gap: 12], fn r ->
+    r
+    |> PaperForge.Flow.kpi_card("MRR", "$142k", delta: "+14%", trend: :up, theme: theme)
+    |> PaperForge.Flow.kpi_card("Retención", "98.4%", trend: :flat, theme: theme)
+  end)
+  |> PaperForge.Flow.callout("Objetivo Q4 superado.", variant: :success, theme: theme)
+```

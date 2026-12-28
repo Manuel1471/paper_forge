@@ -1,7 +1,8 @@
 defmodule PaperForge.PDF.TransformationTest do
   use ExUnit.Case, async: true
+
   alias PaperForge.{Document, Interoperability, Page}
-  alias PaperForge.PDF.Graph
+  alias PaperForge.PDF.{Graph, Inspection, Transformation}
 
   defp document do
     Enum.reduce(1..4, PaperForge.new(compress: false), fn n, document ->
@@ -19,20 +20,20 @@ defmodule PaperForge.PDF.TransformationTest do
 
     edited =
       original
-      |> PaperForge.delete_pages(2..3)
-      |> PaperForge.rotate_pages([2], 90)
-      |> PaperForge.add_watermark("CONFIDENTIAL")
-      |> PaperForge.update_metadata(title: "Reviewed")
+      |> Transformation.delete_pages(2..3)
+      |> Transformation.rotate_pages([2], 90)
+      |> Transformation.add_watermark("CONFIDENTIAL")
+      |> Transformation.update_metadata(title: "Reviewed")
 
     assert :ok = PaperForge.write!(edited, output)
     reopened = PaperForge.open!(output)
-    assert PaperForge.page_count(reopened) == 2
-    assert PaperForge.metadata(reopened)["Title"] == "Reviewed"
-    assert PaperForge.metadata(reopened)["Author"] == "Author"
+    assert Inspection.page_count(reopened) == 2
+    assert Inspection.metadata(reopened)["Title"] == "Reviewed"
+    assert Inspection.metadata(reopened)["Author"] == "Author"
     assert {:ok, [_, last]} = Graph.pages(reopened)
     assert last.dictionary["Rotate"] == 90
-    assert PaperForge.page_count(original) == 4
-    assert {:ok, report} = PaperForge.analyze(reopened)
+    assert Inspection.page_count(original) == 4
+    assert {:ok, report} = Inspection.analyze(reopened)
     assert report.broken_references == []
   end
 
@@ -52,7 +53,7 @@ defmodule PaperForge.PDF.TransformationTest do
     original =
       Document.update_object(original, first.reference, &Map.put(&1, "Resources", resources_ref))
 
-    edited = PaperForge.add_watermark(original, "Reviewed")
+    edited = Transformation.add_watermark(original, "Reviewed")
     assert {:ok, [page | _]} = Graph.pages(edited)
     assert page.dictionary["Resources"]["Font"]["PFWatermark"] == resources["Font"]["PFWatermark"]
     assert page.dictionary["Resources"]["Font"]["PFWatermark_"]
@@ -63,20 +64,34 @@ defmodule PaperForge.PDF.TransformationTest do
   test "extraction, reordering, merge and normalization preserve valid graphs" do
     document = document()
     {:ok, pages} = Graph.pages(document)
-    reordered = PaperForge.reorder_pages(document, [4, 3, 2, 1])
+    reordered = Transformation.reorder_pages(document, [4, 3, 2, 1])
     {:ok, reversed} = Graph.pages(reordered)
     assert Enum.map(reversed, & &1.reference) == Enum.reverse(Enum.map(pages, & &1.reference))
-    assert {:ok, extracted} = PaperForge.extract_pages(document, [2, 4])
-    assert PaperForge.page_count(extracted) == 2
+    assert {:ok, extracted} = PaperForge.Interoperability.import_pages(document, [2, 4])
+    assert Inspection.page_count(extracted) == 2
     assert {:ok, merged} = PaperForge.merge([extracted, extracted])
-    assert PaperForge.page_count(merged) == 4
-    normalized = document |> PaperForge.delete_pages([1, 2]) |> PaperForge.normalize()
-    assert {:ok, report} = PaperForge.analyze(normalized)
+    assert Inspection.page_count(merged) == 4
+
+    normalized =
+      document
+      |> Transformation.delete_pages([1, 2])
+      |> Transformation.normalize()
+
+    assert {:ok, report} = Inspection.analyze(normalized)
     assert report.orphaned_objects == []
     assert report.broken_references == []
     assert {:ok, _} = normalized |> PaperForge.to_binary() |> Interoperability.parse_pdf()
-    assert_raise ArgumentError, fn -> PaperForge.rotate_pages(document, [0], 90) end
-    assert_raise ArgumentError, fn -> PaperForge.rotate_pages(document, [1], 45) end
-    assert_raise ArgumentError, fn -> PaperForge.reorder_pages(document, [1, 2]) end
+
+    assert_raise ArgumentError, fn ->
+      Transformation.rotate_pages(document, [0], 90)
+    end
+
+    assert_raise ArgumentError, fn ->
+      Transformation.rotate_pages(document, [1], 45)
+    end
+
+    assert_raise ArgumentError, fn ->
+      Transformation.reorder_pages(document, [1, 2])
+    end
   end
 end

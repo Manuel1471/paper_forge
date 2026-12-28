@@ -1,6 +1,8 @@
 defmodule PaperForge.DocumentLayoutTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.Document
   alias PaperForge.FontRegistry
   alias PaperForge.Object
@@ -153,11 +155,11 @@ defmodule PaperForge.DocumentLayoutTest do
       assert {:hex_string, <<254, 255, _::binary>>} = encoded
     end
 
-    assert Enum.map(PaperForge.outlines(document), & &1.title) == titles
+    assert Enum.map(Inspection.outlines(document), & &1.title) == titles
     path = Path.join(dir, "unicode-bookmarks.pdf")
     PaperForge.write!(document, path)
     reopened = PaperForge.open!(path)
-    assert Enum.map(PaperForge.outlines(reopened), & &1.title) == titles
+    assert Enum.map(Inspection.outlines(reopened), & &1.title) == titles
   end
 
   test "table expands into drawable operations" do
@@ -241,21 +243,26 @@ defmodule PaperForge.DocumentLayoutTest do
     assert content =~ <<"(", 149, ") Tj">>
   end
 
-  test "add_flow creates automatic page breaks" do
+  test "layout creates automatic page breaks" do
     blocks =
       for index <- 1..80 do
         "Parrafo #{index}: Informacion con texto suficiente para ocupar espacio."
       end
 
-    document =
+    {document, _report} =
       PaperForge.new()
-      |> PaperForge.add_flow(
-        blocks,
-        [size: {240, 260}, margins: 24],
-        font: :helvetica,
-        size: 10,
-        line_height: 12,
-        gap: 4
+      |> PaperForge.layout(
+        fn flow ->
+          Enum.reduce(blocks, flow, fn text, acc ->
+            PaperForge.Flow.paragraph(acc, text,
+              font: :helvetica,
+              size: 10,
+              line_height: 12,
+              space_after: 4
+            )
+          end)
+        end,
+        page_options: [size: {240, 260}, margins: 24]
       )
 
     pages =
@@ -266,24 +273,28 @@ defmodule PaperForge.DocumentLayoutTest do
     assert pages["Count"] > 1
   end
 
-  test "layout_flow returns overflow reports and repeats headers and footers" do
+  test "layout returns report and repeats headers and footers" do
     blocks =
       for index <- 1..20 do
         "Block #{index}: enough content to force multiple pages."
       end
 
     {document, report} =
-      PaperForge.layout_flow(
+      PaperForge.layout(
         PaperForge.new(),
-        blocks,
-        [size: {240, 260}, margins: 24],
-        font: :helvetica,
-        size: 10,
-        line_height: 12,
-        gap: 4,
+        fn flow ->
+          Enum.reduce(blocks, flow, fn text, acc ->
+            PaperForge.Flow.paragraph(acc, text,
+              font: :helvetica,
+              size: 10,
+              line_height: 12,
+              space_after: 4
+            )
+          end)
+        end,
+        page_options: [size: {240, 260}, margins: 24],
         header: "Header",
-        footer: "Footer",
-        keep_together: true
+        footer: "Footer"
       )
 
     pages =
@@ -291,28 +302,32 @@ defmodule PaperForge.DocumentLayoutTest do
       |> Document.fetch_object!(document.pages_reference)
       |> Map.fetch!(:value)
 
-    assert report.pages_added == pages["Count"]
-    assert report.blocks == 20
-    assert report.overflow?
+    assert report.pages == pages["Count"]
+    assert report.pages > 1
     assert PaperForge.to_binary(document) =~ "/FlateDecode"
   end
 
-  test "add_table repeats table headers across pages" do
+  test "Flow.table repeats table headers across pages" do
     rows =
-      [["Name", "Score"]] ++
-        for index <- 1..20 do
-          ["User #{index}", index]
-        end
+      for index <- 1..20 do
+        ["User #{index}", index]
+      end
 
-    document =
+    {document, _report} =
       PaperForge.new()
-      |> PaperForge.add_table(
-        rows,
-        [size: {260, 240}, margins: 24],
-        repeat_header: true,
-        row_height: 24,
-        font: :helvetica,
-        size: 9
+      |> PaperForge.layout(
+        fn flow ->
+          PaperForge.Flow.table(
+            flow,
+            ["Name", "Score"],
+            rows,
+            repeat_header: true,
+            row_height: 24,
+            font: :helvetica,
+            size: 9
+          )
+        end,
+        page_options: [size: {260, 240}, margins: 24]
       )
 
     pages =
@@ -324,24 +339,30 @@ defmodule PaperForge.DocumentLayoutTest do
   end
 
   test "multilingual PDFs keep basic structural compatibility markers" do
-    pdf =
+    {document, _report} =
       PaperForge.new()
       |> PaperForge.register_font(
         :sfmono,
         path: @font_path
       )
       |> PaperForge.default_font(:sfmono)
-      |> PaperForge.add_flow(
-        [
-          "Español con acentos: á é í ó ú ñ ü ¿ ¡",
-          "Symbols: € © ™ — …",
-          "Greek and Cyrillic: Ω Ж Привет"
-        ],
-        [size: :a4, margins: 72],
-        size: 12,
-        line_height: 16
+      |> PaperForge.layout(
+        fn flow ->
+          flow
+          |> PaperForge.Flow.paragraph("Español con acentos: á é í ó ú ñ ü ¿ ¡",
+            size: 12,
+            line_height: 16
+          )
+          |> PaperForge.Flow.paragraph("Symbols: € © ™ — …", size: 12, line_height: 16)
+          |> PaperForge.Flow.paragraph("Greek and Cyrillic: Ω Ж Привет",
+            size: 12,
+            line_height: 16
+          )
+        end,
+        page_options: [size: :a4, margins: 72]
       )
-      |> PaperForge.to_binary()
+
+    pdf = PaperForge.to_binary(document)
 
     assert pdf =~ "%PDF-1.7"
     assert pdf =~ "xref"

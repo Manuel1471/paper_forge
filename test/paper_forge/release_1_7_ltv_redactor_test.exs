@@ -1,6 +1,8 @@
 defmodule PaperForge.Release17LtvRedactorTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.Document
   alias PaperForge.Interoperability
   alias PaperForge.Page
@@ -196,7 +198,7 @@ defmodule PaperForge.Release17LtvRedactorTest do
 
       redacted_pdf = PaperForge.to_binary(redacted_doc)
       assert {:ok, reopened} = Interoperability.parse_pdf(redacted_pdf)
-      extracted = PaperForge.extract_text(reopened, format: :text)
+      extracted = Inspection.extract_text(reopened, format: :text)
 
       assert extracted =~ "Public invoice summary"
       assert extracted =~ "[REDACTED]"
@@ -219,7 +221,7 @@ defmodule PaperForge.Release17LtvRedactorTest do
                "expected #{inspect(sensitive)} to be physically removed from raw PDF binary"
       end
 
-      meta = PaperForge.metadata(reopened)
+      meta = Inspection.metadata(reopened)
       assert meta["Author"] == nil
       assert meta["Title"] == nil
       assert meta["Subject"] == nil
@@ -302,7 +304,7 @@ defmodule PaperForge.Release17LtvRedactorTest do
       File.write!(path, pdf)
 
       assert {:ok, redacted_doc} = Redactor.redact(path, patterns: [:emails])
-      extracted = PaperForge.extract_text(redacted_doc, format: :text)
+      extracted = Inspection.extract_text(redacted_doc, format: :text)
       refute extracted =~ "dev@paperforge.dev"
       assert extracted =~ "[REDACTED]"
 

@@ -1,311 +1,213 @@
 defmodule PaperForge.Import.CSS do
   @moduledoc """
-  Validated CSS subset used by the HTML importer.
+  Validated CSS engine used by the HTML importer.
 
-  Supported selectors are element names, `.class`, and `#id`. Supported
-  declarations include typography, colors, dimensions, vertical spacing,
-  page breaks, and practical table properties such as padding, line height,
-  borders, border collapse, and vertical alignment.
+  Supports full CSS selectors (element, `.class`, `#id`, compound, attribute
+  selectors, combinators ` `, `>`, `+`, `~`, pseudo-classes `:first-child`,
+  `:last-child`, `:only-child`, `:nth-child()`, `:empty`, `:not()`,
+  pseudo-elements `::before` / `::after`, `:root`, comma-separated lists),
+  `!important` cascade layers, CSS specificity ordering, `@media` print/all
+  unwrapping, `@page` rules with margin boxes (`@top-left`, etc.), `@font-face`,
+  CSS custom properties (`--var`) with `var(--name, fallback)` resolution,
+  `calc()`, modern Flexbox and Grid declarations, gradients, shadows, per-side
+  padding and borders, colors (`#RGB`, `#RRGGBB`, `rgb()`, `rgba()`, `hsl()`,
+  `hsla()`, and named colors), and page-break controls without dynamic atom
+  creation.
   """
 
-  import Bitwise
+  alias PaperForge.Color
+  alias PaperForge.Import.CSS.Cascade
+  alias PaperForge.Import.CSS.Colors
+  alias PaperForge.Import.CSS.Layout
+  alias PaperForge.Import.CSS.PageRules
+  alias PaperForge.Import.CSS.Properties
+  alias PaperForge.Import.CSS.Values
 
-  @properties ~w(color background-color font-family font-size font-weight font-style text-align text-transform vertical-align line-height padding border-color border-width border-style border-collapse margin-top margin-bottom width max-width height display visibility list-style-type object-fit object-position hyphens widows orphans break-before break-after break-inside page-break-before page-break-after page-break-inside)
+  @css_cache_table :paper_forge_css_cache
+  @css_cache_max_entries 256
 
+  @doc false
+  @spec non_visual_web_properties() :: [binary()]
+  defdelegate non_visual_web_properties(), to: Properties
+
+  @doc "Parses a CSS stylesheet binary into structured rule entries."
   @spec parse(binary(), keyword()) :: {:ok, list()} | {:error, term()}
-  def parse(source, options \\ []) when is_binary(source) do
+  defdelegate parse(source, options \\ []), to: Cascade
+
+  @doc false
+  @spec parse_and_index_cached(binary(), keyword()) ::
+          {:ok, map(), keyword()} | {:error, term()}
+  def parse_and_index_cached(css, options \\ []) when is_binary(css) do
     strict? = Keyword.get(options, :strict, true)
+    px_ratio = Values.extract_px_ratio(options)
+    table = ensure_css_cache_table()
+    key = {:erlang.phash2({css, strict?, px_ratio}), byte_size(css)}
+    css_hash = :crypto.hash(:sha256, css)
 
-    source
-    |> String.replace(~r{/\*.*?\*/}s, "")
-    |> then(&Regex.scan(~r/([^{}]+)\{([^{}]*)\}/, &1, capture: :all_but_first))
-    |> Enum.reduce_while({:ok, []}, &parse_rule(&1, &2, strict?))
-  end
+    case lookup_css_cache(table, key, css_hash, strict?, px_ratio) do
+      {:hit, indexed, page_opts} ->
+        {:ok, indexed, page_opts}
 
-  defp parse_rule([selectors, body], {:ok, rules}, strict?) do
-    case declarations(body, strict?) do
-      {:ok, declarations} ->
-        {:cont, {:ok, rules ++ selectors_with_declarations(selectors, declarations)}}
-
-      error ->
-        {:halt, error}
+      :miss ->
+        parse_and_cache(table, key, css_hash, css, strict?, px_ratio, options)
     end
   end
 
-  defp selectors_with_declarations(selectors, declarations) do
-    selectors
-    |> String.split(",", trim: true)
-    |> Enum.map(&{String.trim(&1), declarations})
+  defp lookup_css_cache(table, key, css_hash, strict?, px_ratio) do
+    case :ets.lookup(table, key) do
+      [{^key, ^css_hash, ^strict?, ^px_ratio, indexed, page_opts}] -> {:hit, indexed, page_opts}
+      _ -> :miss
+    end
+  rescue
+    ArgumentError -> :miss
   end
 
+  defp parse_and_cache(table, key, css_hash, css, strict?, px_ratio, options) do
+    case parse(css, options) do
+      {:ok, rules} ->
+        indexed = index_rules(rules)
+        page_opts = page_options(rules, css_px_ratio: px_ratio)
+        maybe_insert_css_cache(table, {key, css_hash, strict?, px_ratio, indexed, page_opts})
+        {:ok, indexed, page_opts}
+
+      error ->
+        error
+    end
+  end
+
+  defp maybe_insert_css_cache(table, entry) do
+    if :ets.info(table, :size) >= @css_cache_max_entries do
+      :ets.delete_all_objects(table)
+    end
+
+    :ets.insert(table, entry)
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp ensure_css_cache_table do
+    case :ets.whereis(@css_cache_table) do
+      :undefined -> create_css_cache_table()
+      _ref -> @css_cache_table
+    end
+  end
+
+  defp create_css_cache_table do
+    :ets.new(@css_cache_table, [
+      :named_table,
+      :public,
+      :set,
+      {:read_concurrency, true}
+    ])
+  rescue
+    ArgumentError -> @css_cache_table
+  end
+
+  @doc "Parses an inline CSS declaration list into a normalized property map."
   @spec declarations(binary(), boolean()) :: {:ok, map()} | {:error, term()}
-  def declarations(source, strict? \\ true) do
-    source
-    |> String.split(";")
-    |> Enum.map(&String.trim/1)
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.reduce_while({:ok, %{}}, &apply_declaration(&1, &2, strict?))
-  end
+  defdelegate declarations(source, strict? \\ true), to: Cascade
 
-  defp apply_declaration(declaration, {:ok, styles}, strict?) do
-    case parse_declaration(declaration) do
-      {:ok, name, value} when name in @properties ->
-        {:cont, {:ok, Map.put(styles, name, value)}}
+  @doc "Extracts custom properties (`--*`) defined on `:root` rules."
+  @spec root_variables(list()) :: map()
+  defdelegate root_variables(rules), to: Cascade
 
-      {:ok, name, _value} when strict? ->
-        {:halt, {:error, {:unsupported_css_property, name}}}
-
-      {:ok, _name, _value} ->
-        {:cont, {:ok, styles}}
-
-      error ->
-        {:halt, error}
-    end
-  end
-
-  defp parse_declaration(declaration) do
-    case String.split(declaration, ":", parts: 2) do
-      [name, value] -> {:ok, name |> String.trim() |> String.downcase(), String.trim(value)}
-      _ -> {:error, {:invalid_css_declaration, String.trim(declaration)}}
-    end
-  end
-
-  @spec styles_for(map(), list(), map()) :: map()
-  def styles_for(node, rules, inherited \\ %{}) do
-    matched =
-      Enum.reduce(rules, %{}, fn {selector, declarations}, styles ->
-        if matches?(node, selector), do: Map.merge(styles, declarations), else: styles
-      end)
-
-    inline = Map.get(node.attrs, "style", "")
-
-    inline_styles =
-      case declarations(inline, false) do
-        {:ok, styles} -> styles
-        _ -> %{}
-      end
-
-    inherited
-    |> Map.take(~w(color font-size font-weight font-style text-align))
-    |> Map.merge(matched)
-    |> Map.merge(inline_styles)
-  end
-
-  @spec to_options(map()) :: keyword()
-  def to_options(styles) do
-    []
-    |> put_color(:color, styles["color"])
-    |> put_color(:fill_color, styles["background-color"])
-    |> put_length(:size, styles["font-size"])
-    |> put_length(:space_before, styles["margin-top"])
-    |> put_length(:space_after, styles["margin-bottom"])
-    |> put_width(styles["width"])
-    |> put_max_width(styles["width"], styles["max-width"])
-    |> put_length(:height, styles["height"])
-    |> put_length(:padding, styles["padding"])
-    |> put_length(:line_height, styles["line-height"])
-    |> put_color(:stroke_color, styles["border-color"])
-    |> put_length(:line_width, styles["border-width"])
-    |> put_border_style(styles["border-style"])
-    |> put_font(styles["font-family"])
-    |> put_fit(styles["object-fit"])
-    |> put_object_position(styles["object-position"])
-    |> put_boolean(:hyphenate, styles["hyphens"], "auto")
-    |> put_boolean(:keep_together, styles["break-inside"] || styles["page-break-inside"], "avoid")
-    |> put_integer(:min_lines_at_top, styles["widows"])
-    |> put_integer(:min_lines_at_bottom, styles["orphans"])
-    |> put_enum(:weight, styles["font-weight"], %{"bold" => :bold, "700" => :bold})
-    |> put_enum(:style, styles["font-style"], %{"italic" => :italic})
-    |> put_enum(:align, styles["text-align"], %{
-      "left" => :left,
-      "center" => :center,
-      "right" => :right,
-      "justify" => :justify
-    })
-    |> put_enum(:valign, styles["vertical-align"], %{
-      "top" => :top,
-      "middle" => :middle,
-      "bottom" => :bottom
-    })
-  end
+  @doc """
+  Extracts `PaperForge` page options (`:size`, `:orientation`, `:margins`,
+  optional `:page_margins_boxes`, optional `:page_variants`, and optional
+  `:font_faces`) from `@page` and `@font-face` rules.
+  """
+  @spec page_options(list(), keyword()) :: keyword()
+  defdelegate page_options(rules, options \\ []), to: PageRules
 
   @doc false
-  @spec selector_styles(list(), [binary()]) :: map()
-  def selector_styles(rules, selectors) do
-    Enum.reduce(rules, %{}, fn {selector, declarations}, styles ->
-      if String.trim(selector) in selectors,
-        do: Map.merge(styles, declarations),
-        else: styles
-    end)
-  end
+  @spec index_rules(list()) :: map()
+  defdelegate index_rules(rules), to: Cascade
+
+  @doc "Computes cascaded styles for an HTML node from parsed or indexed rules."
+  @spec styles_for(map(), list() | map(), map()) :: map()
+  defdelegate styles_for(node, rules_or_index, inherited \\ %{}), to: Cascade
+
+  @doc """
+  Resolves styles for a `::before` or `::after` pseudo-element on `node`.
+
+  Returns the resolved styles map (with quotes stripped from `"content"`)
+  when at least one matching pseudo-element rule exists, or `nil` otherwise.
+  """
+  @spec pseudo_styles_for(map(), :before | :after, list() | map(), map()) :: map() | nil
+  defdelegate pseudo_styles_for(node, pseudo, rules_or_index, inherited \\ %{}), to: Cascade
 
   @doc false
-  @spec table_options(map(), map(), map(), map()) :: keyword()
-  def table_options(table, header, cell, stripe) do
-    to_options(table)
-    |> rename_option(:fill_color, :body_fill_color)
-    |> put_color(:stroke_color, table["border-color"])
-    |> put_length(:line_width, table["border-width"])
-    |> put_border_style(table["border-style"])
-    |> put_color(:header_fill_color, header["background-color"])
-    |> put_color(:header_color, header["color"])
-    |> put_color(:body_fill_color, cell["background-color"])
-    |> put_color(:stripe_fill_color, stripe["background-color"])
-    |> put_length(:padding, cell["padding"] || header["padding"] || table["padding"])
-    |> put_length(
-      :cell_line_height,
-      cell["line-height"] || header["line-height"] || table["line-height"]
-    )
-    |> put_enum(:cell_align, cell["text-align"] || header["text-align"], %{
-      "left" => :left,
-      "center" => :center,
-      "right" => :right,
-      "justify" => :justify
-    })
-    |> put_enum(:cell_valign, cell["vertical-align"] || header["vertical-align"], %{
-      "top" => :top,
-      "middle" => :middle,
-      "bottom" => :bottom
-    })
-  end
+  @spec parse_counter_ops(binary() | nil, integer()) :: [{binary(), integer()}]
+  defdelegate parse_counter_ops(value, default_num), to: Values
 
-  defp matches?(node, "." <> class) do
-    class in String.split(Map.get(node.attrs, "class", ""), ~r/\s+/, trim: true)
-  end
+  @doc false
+  @spec contains_counter_expr?(binary()) :: boolean()
+  defdelegate contains_counter_expr?(value), to: Values
 
-  defp matches?(node, "#" <> id), do: Map.get(node.attrs, "id") == id
-  defp matches?(_node, "*"), do: true
+  @doc false
+  @spec resolve_content(binary() | nil, map()) :: binary()
+  defdelegate resolve_content(value, counters \\ %{}), to: Values
 
-  defp matches?(node, selector) do
-    {tag_and_classes, id} =
-      case String.split(selector, "#", parts: 2) do
-        [left, right] -> {left, right}
-        [left] -> {left, nil}
-      end
+  @doc "Converts resolved CSS styles into `PaperForge` flow element options."
+  @spec to_options(map(), keyword()) :: keyword()
+  defdelegate to_options(styles, options \\ []), to: Properties
 
-    [tag | classes] = String.split(tag_and_classes, ".", trim: false)
-    node_classes = String.split(Map.get(node.attrs, "class", ""), ~r/\s+/, trim: true)
+  @doc false
+  @spec inline_options(map(), keyword()) :: keyword()
+  defdelegate inline_options(styles, options \\ []), to: Properties
 
-    tag_matches? = tag == "" or node.tag == String.downcase(tag)
-    classes_match? = Enum.all?(classes, &(&1 in node_classes))
-    id_matches? = is_nil(id) or Map.get(node.attrs, "id") == id
+  @doc false
+  @spec vertical_margins(map(), keyword()) :: {float() | nil, float() | nil}
+  defdelegate vertical_margins(styles, options \\ []), to: Properties
 
-    tag_matches? and classes_match? and id_matches?
-  end
+  @doc "Converts resolved CSS styles into `PaperForge.Flow.box/2` container options."
+  @spec to_box_options(map(), keyword()) :: keyword()
+  defdelegate to_box_options(styles, options \\ []), to: Properties
 
-  defp put_color(options, _key, nil), do: options
+  @doc "Parses `grid-template-columns` into `{column_count, column_widths | nil}`."
+  @spec parse_grid_columns(binary() | nil, keyword()) :: {pos_integer(), list() | nil}
+  defdelegate parse_grid_columns(value, options \\ []), to: Layout
 
-  defp put_color(options, key, "#" <> hex) when byte_size(hex) == 6 do
-    {value, ""} = Integer.parse(hex, 16)
+  @doc "Parses a child's width or flex specification for parent row `column_widths`."
+  @spec child_column_width(map(), keyword()) :: term()
+  defdelegate child_column_width(styles, options \\ []), to: Layout
 
-    Keyword.put(
-      options,
-      key,
-      PaperForge.Color.rgb255(value >>> 16, value >>> 8 &&& 255, value &&& 255)
-    )
-  end
+  @doc false
+  @spec parse_table_col_width(binary() | nil, keyword()) :: {:percent, float()} | float() | nil
+  defdelegate parse_table_col_width(value, options \\ []), to: Layout
 
-  defp put_color(options, _key, _value), do: options
+  @doc "Returns `true` when styles contain visual box properties."
+  @spec has_box_styling?(map()) :: boolean()
+  defdelegate has_box_styling?(styles), to: Properties
 
-  defp put_length(options, _key, nil), do: options
+  @doc """
+  Parses a CSS color string (`#RGB`, `#RRGGBB`, `rgb()`, `rgba()`, `hsl()`,
+  `hsla()`, or named color).
+  """
+  @spec parse_color(binary() | nil) :: Color.t() | nil
+  defdelegate parse_color(value), to: Colors
 
-  defp put_length(options, key, value) do
-    case Float.parse(String.replace(value, ~r/(px|pt|em|rem|%)$/, "")) do
-      {number, ""} -> Keyword.put(options, key, number)
-      _ -> options
-    end
-  end
+  @doc """
+  Parses a CSS length string (`px`, `pt`, `in`, `cm`, `mm`, `em`, `rem`,
+  `calc(...)`, or `0`).
 
-  defp put_width(options, nil), do: options
+  The optional second argument may be a numeric `base_font_size` (default `10.0`)
+  or a keyword list with `:base_font_size` and `:css_px_ratio` (default `0.75`
+  for exact W3C 96 DPI `px -> pt` conversion; pass `1.0` for 1:1 scaling).
+  """
+  @spec parse_length(binary() | nil, number() | keyword()) :: float() | nil
+  defdelegate parse_length(value, opts_or_base \\ 10.0), to: Values
 
-  defp put_width(options, value) when value in ["100%", "100.0%"],
-    do: Keyword.put(options, :width, :content)
+  @doc "Parses a CSS border shorthand such as `1px solid #e2e8f0`."
+  @spec parse_border_shorthand(binary() | nil, keyword()) :: map()
+  defdelegate parse_border_shorthand(value, options \\ []), to: Properties
 
-  defp put_width(options, "%" <> _value), do: options
+  @doc false
+  @spec selector_styles(list() | map(), [binary()]) :: map()
+  defdelegate selector_styles(rules_or_index, selectors), to: Cascade
 
-  defp put_width(options, value) do
-    if String.ends_with?(value, "%"),
-      do: options,
-      else: put_length(options, :width, value)
-  end
-
-  defp put_max_width(options, width, value) when not is_nil(width) or is_nil(value), do: options
-  defp put_max_width(options, _width, value), do: put_width(options, value)
-
-  defp put_enum(options, _key, nil, _values), do: options
-  defp put_enum(options, key, value, values), do: maybe_put(options, key, values[value])
-  defp maybe_put(options, _key, nil), do: options
-  defp maybe_put(options, key, value), do: Keyword.put(options, key, value)
-
-  defp rename_option(options, old, new) do
-    case Keyword.pop(options, old) do
-      {nil, remaining} -> remaining
-      {value, remaining} -> Keyword.put(remaining, new, value)
-    end
-  end
-
-  defp put_border_style(options, "none"), do: Keyword.put(options, :line_width, 0)
-  defp put_border_style(options, _style), do: options
-
-  defp put_font(options, nil), do: options
-
-  defp put_font(options, value) do
-    family = value |> String.trim(~s("')) |> String.downcase()
-
-    font =
-      cond do
-        String.contains?(family, "times") or String.contains?(family, "serif") ->
-          :times_roman
-
-        String.contains?(family, "courier") or String.contains?(family, "monospace") ->
-          :courier
-
-        String.contains?(family, "helvetica") or String.contains?(family, "sans-serif") ->
-          :helvetica
-
-        true ->
-          nil
-      end
-
-    maybe_put(options, :font, font)
-  end
-
-  defp put_fit(options, "contain"), do: Keyword.put(options, :fit, :contain)
-  defp put_fit(options, "cover"), do: Keyword.put(options, :fit, :cover)
-  defp put_fit(options, "fill"), do: Keyword.put(options, :fit, :fill)
-  defp put_fit(options, _value), do: options
-
-  defp put_object_position(options, nil), do: options
-
-  defp put_object_position(options, value) do
-    words = String.split(String.downcase(value), ~r/\s+/, trim: true)
-
-    options
-    |> maybe_put(
-      :align,
-      Enum.find_value(
-        words,
-        &Map.get(%{"left" => :left, "center" => :center, "right" => :right}, &1)
-      )
-    )
-    |> maybe_put(
-      :valign,
-      Enum.find_value(
-        words,
-        &Map.get(%{"top" => :top, "center" => :middle, "bottom" => :bottom}, &1)
-      )
-    )
-  end
-
-  defp put_boolean(options, _key, nil, _truthy), do: options
-  defp put_boolean(options, key, value, truthy), do: Keyword.put(options, key, value == truthy)
-
-  defp put_integer(options, _key, nil), do: options
-
-  defp put_integer(options, key, value) do
-    case Integer.parse(value) do
-      {number, ""} when number > 0 -> Keyword.put(options, key, number)
-      _ -> options
-    end
-  end
+  @doc false
+  @spec table_options(map(), map(), map(), map(), keyword()) :: keyword()
+  defdelegate table_options(table, header, cell, stripe, options \\ []), to: Properties
 end

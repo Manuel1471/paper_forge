@@ -1,6 +1,7 @@
 defmodule PaperForge.PDF.ExternalTest do
   use ExUnit.Case, async: true
-  alias PaperForge.PDF.{Filters, Graph}
+
+  alias PaperForge.PDF.{Filters, Graph, Inspection, Transformation}
 
   @fixtures Path.expand("../fixtures/interoperability", __DIR__)
 
@@ -14,8 +15,8 @@ defmodule PaperForge.PDF.ExternalTest do
     @tag :tmp_dir
     test "opens and rewrites independent #{filename}", %{tmp_dir: dir} do
       document = PaperForge.open!(Path.join(@fixtures, unquote(filename)), password: "reader")
-      assert PaperForge.page_count(document) == 2
-      assert {:ok, report} = PaperForge.analyze(document)
+      assert Inspection.page_count(document) == 2
+      assert {:ok, report} = Inspection.analyze(document)
       assert report.cross_reference_type == unquote(type)
       assert report.incremental_revisions == unquote(revisions)
       assert report.broken_references == []
@@ -26,11 +27,11 @@ defmodule PaperForge.PDF.ExternalTest do
       output = Path.join(dir, "output.pdf")
 
       document
-      |> PaperForge.rotate_pages([1], 90)
-      |> PaperForge.add_watermark("REVIEWED")
+      |> Transformation.rotate_pages([1], 90)
+      |> Transformation.add_watermark("REVIEWED")
       |> PaperForge.write!(output)
 
-      assert PaperForge.page_count(PaperForge.open!(output)) == 2
+      assert Inspection.page_count(PaperForge.open!(output)) == 2
     end
   end
 
@@ -39,12 +40,12 @@ defmodule PaperForge.PDF.ExternalTest do
 
     for password <- ["reader", "owner"] do
       assert {:ok, doc} = PaperForge.open(path, password: password)
-      assert PaperForge.page_count(doc) == 2
+      assert Inspection.page_count(doc) == 2
 
       assert [
                %{page: 1, text: page1},
                %{page: 2, text: page2}
-             ] = PaperForge.extract_text(doc)
+             ] = Inspection.extract_text(doc)
 
       assert page1 =~ "Independent page 1"
       assert page2 =~ "Independent page 2"

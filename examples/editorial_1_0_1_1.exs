@@ -4,5 +4,5 @@ path = Path.expand("../output/pdf/editorial-1-0-1-1.pdf", __DIR__)
 File.mkdir_p!(Path.dirname(path))
 PaperForge.write!(document, path)
 3 = report.pages
-3 = PaperForge.page_count(PaperForge.open!(path))
+3 = PaperForge.PDF.Inspection.page_count(PaperForge.open!(path))
 IO.puts(path)

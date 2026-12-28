@@ -1,18 +1,20 @@
 defmodule PaperForge.DeterministicOutputTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.Flow
   alias PaperForge.Interoperability
   alias PaperForge.Page
 
-  @standard_size 1_590
-  @standard_sha256 "5e8e7e093c69a2fec83ecbff209335f8c442db4fb8a1418c0aa4fc4865d4b6ca"
+  @standard_size 1_666
+  @standard_sha256 "da7dd619834ff2fe596a71abfe58c29f80ced410de3d6ea72fb0678a4e4d9851"
 
-  @truetype_size 11_915
-  @truetype_sha256 "4475d6c7ad077a650edb3db4181d12c0d6a069d71643f15bf82e4599e65e8a20"
+  @truetype_size 11_991
+  @truetype_sha256 "402e620dc2cf6a628b4c07e7fad3b1aa6a83bbf7fcfbc20b81a3299223762bf1"
 
-  @multipage_size 1_771
-  @multipage_sha256 "639ce4a0a82a141712052e405fe3c2acce95d71deab1a37d4174c9530ce85ad3"
+  @multipage_size 1_847
+  @multipage_sha256 "8120b3dc190ad3cf37bafd62aa74578854b989e0e28556b54e3e938b7686e0d6"
 
   test "standard-font wrapped prose and 1.5.1 styled table PDF is byte-for-byte deterministic" do
     assert_deterministic_pdf(&build_standard_flow_pdf/0, @standard_size, @standard_sha256, 1)
@@ -43,7 +45,7 @@ defmodule PaperForge.DeterministicOutputTest do
     assert digest == expected_sha256
 
     assert {:ok, parsed} = Interoperability.parse_pdf(pdf_a)
-    assert PaperForge.page_count(parsed) == expected_pages
+    assert Inspection.page_count(parsed) == expected_pages
   end
 
   defp build_standard_flow_pdf do

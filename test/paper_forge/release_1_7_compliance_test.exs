@@ -1,6 +1,8 @@
 defmodule PaperForge.Release17ComplianceTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.Compliance
   alias PaperForge.Document
   alias PaperForge.Interoperability
@@ -51,7 +53,7 @@ defmodule PaperForge.Release17ComplianceTest do
                  size: size,
                  data: @sample_factur_x_xml
                }
-             ] = PaperForge.extract_attachments(parsed)
+             ] = Inspection.extract_attachments(parsed)
 
       assert size == byte_size(@sample_factur_x_xml)
     end
@@ -145,7 +147,7 @@ defmodule PaperForge.Release17ComplianceTest do
 
       assert {:ok, report} = Compliance.validate(document, profile: :pdf_ua_1)
       assert report.language == "en"
-      assert PaperForge.metadata(document)["Title"] == "Invoice 2026-001"
+      assert Inspection.metadata(document)["Title"] == "Invoice 2026-001"
     end
 
     test "validate(doc, profile: :pdf_ua_1) flags missing /Lang, missing /Title, and missing DisplayDocTitle" do

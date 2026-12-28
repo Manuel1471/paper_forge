@@ -2,9 +2,14 @@ defmodule PaperForge.Signature do
   @moduledoc """
   Adds and verifies cryptographic digital signatures on PDF documents.
 
-  The default provider signs incrementally with PAdES and PKCS#8 PEM material
-  using Elixir/OTP only. Select another provider per call with `:provider` or
-  configure one globally with `config :paper_forge, :signature_provider`.
+  `PaperForge.Signature.Providers.OTP` is built in and works out of the box on
+  Elixir `1.18+` with zero external dependencies for PKCS#8 PEM keys (using
+  only `:crypto` and `:public_key`). When optional `{:sign_core, "~> 0.1.4"}`
+  and `{:soft_signer, "~> 0.1.0"}` are installed, `SignCore` is selected
+  automatically to also support PKCS#12/PFX and SignCore workflows.
+
+  Select another provider per call with `:provider` or configure one globally
+  with `config :paper_forge, :signature_provider`.
 
       {:ok, signed_pdf} =
         PaperForge.Signature.sign(pdf,
@@ -24,9 +29,11 @@ defmodule PaperForge.Signature do
 
   alias PaperForge.Document
   alias PaperForge.Interoperability
-  alias PaperForge.Signature.Providers.SignCore
+  alias PaperForge.Signature.Providers.{OTP, SignCore}
 
   @type result :: {:ok, binary()} | {:error, term()}
+
+  @type trust_status :: :not_checked | :trusted | :untrusted | :expired
 
   @type verification_result :: %{
           valid?: boolean(),
@@ -36,7 +43,9 @@ defmodule PaperForge.Signature do
           byte_range: [non_neg_integer()],
           reason: String.t() | nil,
           signer_subject: String.t() | nil,
-          hash_algorithm: :sha | :sha256 | :sha384 | :sha512
+          hash_algorithm: :sha | :sha256 | :sha384 | :sha512,
+          trust_status: trust_status(),
+          trust_error: term() | nil
         }
 
   @oid_signed_data {1, 2, 840, 113_549, 1, 7, 2}
@@ -71,7 +80,7 @@ defmodule PaperForge.Signature do
     {1, 2, 840, 113_549, 1, 9, 1} => "emailAddress"
   }
 
-  @allowed_verify_options [:provider, :password]
+  @allowed_verify_options [:provider, :password, :trust_store, :ca_certs]
 
   @doc "Returns the capabilities advertised by the selected provider."
   @spec capabilities(keyword()) :: [PaperForge.Signature.Provider.capability()]
@@ -127,10 +136,10 @@ defmodule PaperForge.Signature do
       when is_binary(pdf_binary_or_path) and is_list(options) do
     provider = provider(options)
 
-    if provider != SignCore do
-      delegate_verify(provider, pdf_binary_or_path, options)
-    else
+    if provider in [SignCore, OTP] do
       verify_cryptographic(pdf_binary_or_path, options)
+    else
+      delegate_verify(provider, pdf_binary_or_path, options)
     end
   end
 
@@ -163,18 +172,33 @@ defmodule PaperForge.Signature do
     with :ok <- validate_verify_options(options),
          {:ok, pdf} <- load_pdf_binary(pdf_or_path),
          {:ok, %Document{objects: objects}} <- parse_pdf(pdf, options) do
+      trust_anchors = decode_trust_store(options)
       sig_dicts = extract_signature_dicts(objects)
-      verify_all_signatures(pdf, sig_dicts, [])
+      verify_all_signatures(pdf, sig_dicts, trust_anchors, [])
     end
   end
 
   defp validate_verify_options(options) do
     Enum.reduce_while(options, :ok, fn
-      {key, _value}, :ok when key in @allowed_verify_options -> {:cont, :ok}
-      {key, _value}, :ok -> {:halt, {:error, {:unknown_option, key}}}
-      other, :ok -> {:halt, {:error, {:invalid_option, other}}}
+      {key, value}, :ok when key in [:trust_store, :ca_certs] ->
+        if valid_trust_store_opt?(value),
+          do: {:cont, :ok},
+          else: {:halt, {:error, {:invalid_option, {key, value}}}}
+
+      {key, _value}, :ok when key in @allowed_verify_options ->
+        {:cont, :ok}
+
+      {key, _value}, :ok ->
+        {:halt, {:error, {:unknown_option, key}}}
+
+      other, :ok ->
+        {:halt, {:error, {:invalid_option, other}}}
     end)
   end
+
+  defp valid_trust_store_opt?(nil), do: true
+  defp valid_trust_store_opt?(list) when is_list(list), do: Enum.all?(list, &is_binary/1)
+  defp valid_trust_store_opt?(_), do: false
 
   defp load_pdf_binary(<<"%PDF-", _::binary>> = pdf), do: {:ok, pdf}
 
@@ -226,20 +250,20 @@ defmodule PaperForge.Signature do
 
   defp collect_sig_dicts(_), do: []
 
-  defp verify_all_signatures(_pdf, [], acc), do: {:ok, Enum.reverse(acc)}
+  defp verify_all_signatures(_pdf, [], _trust_anchors, acc), do: {:ok, Enum.reverse(acc)}
 
-  defp verify_all_signatures(pdf, [dict | rest], acc) do
-    case verify_single_signature(pdf, dict) do
-      {:ok, result} -> verify_all_signatures(pdf, rest, [result | acc])
+  defp verify_all_signatures(pdf, [dict | rest], trust_anchors, acc) do
+    case verify_single_signature(pdf, dict, trust_anchors) do
+      {:ok, result} -> verify_all_signatures(pdf, rest, trust_anchors, [result | acc])
       {:error, _} = error -> error
     end
   end
 
-  defp verify_single_signature(pdf, dict) do
+  defp verify_single_signature(pdf, dict, trust_anchors) do
     with {:ok, [o1, l1, o2, l2] = byte_range} <- validate_byte_range(dict["ByteRange"], pdf),
          {:ok, cms_der} <- extract_contents_der(dict["Contents"]),
          {:ok, cms} <- parse_cms_signed_data(cms_der),
-         {:ok, signer_cert} <- select_signer_cert(cms.certificates, cms.signer_serial) do
+         {:ok, signer_cert, cms_certs} <- select_signer_cert(cms.certificates, cms.signer_serial) do
       signed_bytes = binary_part(pdf, o1, l1) <> binary_part(pdf, o2, l2)
       digest_valid? = verify_message_digest(signed_bytes, cms.digest_alg, cms.message_digest)
       tbs_data = build_tbs_data(signed_bytes, cms.signed_attrs_raw)
@@ -254,6 +278,8 @@ defmodule PaperForge.Signature do
           signer_cert.public_key
         )
 
+      {trust_status, trust_error} = validate_trust_chain(signer_cert, cms_certs, trust_anchors)
+
       {:ok,
        %{
          valid?: digest_valid? and signature_valid?,
@@ -263,7 +289,9 @@ defmodule PaperForge.Signature do
          byte_range: byte_range,
          reason: extract_pdf_string(dict["Reason"]),
          signer_subject: signer_cert.subject,
-         hash_algorithm: cms.digest_alg
+         hash_algorithm: cms.digest_alg,
+         trust_status: trust_status,
+         trust_error: trust_error
        }}
     end
   end
@@ -476,7 +504,7 @@ defmodule PaperForge.Signature do
             signer_serial != nil and cert.serial == signer_serial
           end) || hd(certs)
 
-        {:ok, matched}
+        {:ok, matched, certs}
     end
   end
 
@@ -484,12 +512,149 @@ defmodule PaperForge.Signature do
     cert = :public_key.pkix_decode_cert(cert_der, :otp)
     tbs = elem(cert, 1)
     serial = elem(tbs, 2)
-    subject = format_rdn_sequence(elem(tbs, 6))
+    issuer_raw = elem(tbs, 4)
+    subject_raw = elem(tbs, 6)
+    subject = format_rdn_sequence(subject_raw)
     public_key = extract_public_key(elem(tbs, 7))
-    {:ok, %{serial: serial, subject: subject, public_key: public_key}}
+
+    {:ok,
+     %{
+       der: cert_der,
+       otp_cert: cert,
+       serial: serial,
+       issuer_raw: issuer_raw,
+       subject_raw: subject_raw,
+       subject: subject,
+       public_key: public_key
+     }}
   rescue
     _ -> :error
   end
+
+  # --- Trust Store Chain Validation ---
+
+  defp decode_trust_store(options) do
+    raw_entries = Keyword.get(options, :trust_store) || Keyword.get(options, :ca_certs) || []
+
+    case raw_entries do
+      [] ->
+        []
+
+      entries ->
+        decoded = Enum.flat_map(entries, &decode_trust_entry/1)
+        if decoded == [], do: [{:invalid, :invalid_trust_anchor}], else: decoded
+    end
+  end
+
+  defp decode_trust_entry(entry) when is_binary(entry) do
+    ders =
+      if String.contains?(entry, "-----BEGIN ") do
+        entry
+        |> :public_key.pem_decode()
+        |> Enum.flat_map(fn
+          {:Certificate, der, :not_encrypted} when is_binary(der) -> [der]
+          _ -> []
+        end)
+      else
+        [entry]
+      end
+
+    Enum.flat_map(ders, fn der ->
+      case decode_x509_cert(der) do
+        {:ok, cert} -> [cert]
+        :error -> []
+      end
+    end)
+  end
+
+  defp validate_trust_chain(_signer_cert, _cms_certs, []), do: {:not_checked, nil}
+
+  defp validate_trust_chain(signer_cert, cms_certs, trust_anchors) do
+    results =
+      Enum.map(trust_anchors, fn anchor ->
+        validate_against_anchor(signer_cert, cms_certs, anchor)
+      end)
+
+    pick_trust_result(results)
+  end
+
+  defp validate_against_anchor(_signer_cert, _cms_certs, {:invalid, reason}) do
+    {:error, reason}
+  end
+
+  defp validate_against_anchor(signer_cert, cms_certs, anchor) do
+    chain = build_cert_chain(signer_cert, cms_certs, anchor)
+
+    case :public_key.pkix_path_validation(anchor.otp_cert, chain, []) do
+      {:ok, _} -> {:ok, nil}
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    _ -> {:error, :path_validation_failed}
+  end
+
+  defp build_cert_chain(signer_cert, cms_certs, anchor) do
+    if signer_cert.der == anchor.der or signer_cert.issuer_raw == anchor.subject_raw do
+      [signer_cert.der]
+    else
+      walk_cert_parents(
+        signer_cert,
+        cms_certs,
+        anchor,
+        [signer_cert.der],
+        MapSet.new([signer_cert.der])
+      )
+    end
+  end
+
+  defp walk_cert_parents(current, cms_certs, anchor, chain, seen) do
+    if current.issuer_raw == anchor.subject_raw do
+      chain
+    else
+      case find_parent_cert(current, cms_certs, seen) do
+        nil ->
+          chain
+
+        parent ->
+          walk_cert_parents(
+            parent,
+            cms_certs,
+            anchor,
+            [parent.der | chain],
+            MapSet.put(seen, parent.der)
+          )
+      end
+    end
+  end
+
+  defp find_parent_cert(cert, cms_certs, seen) do
+    Enum.find(cms_certs, fn candidate ->
+      candidate.subject_raw == cert.issuer_raw and not MapSet.member?(seen, candidate.der)
+    end)
+  end
+
+  defp pick_trust_result(results) do
+    if Enum.any?(results, &match?({:ok, nil}, &1)) do
+      {:trusted, nil}
+    else
+      pick_untrusted_result(results)
+    end
+  end
+
+  defp pick_untrusted_result(results) do
+    case Enum.find(results, fn {:error, reason} -> cert_expired_reason?(reason) end) do
+      {:error, reason} ->
+        {:expired, reason}
+
+      nil ->
+        {:error, reason} = hd(results)
+        {:untrusted, reason}
+    end
+  end
+
+  defp cert_expired_reason?({:bad_cert, :cert_expired}), do: true
+  defp cert_expired_reason?(:cert_expired), do: true
+  defp cert_expired_reason?(_), do: false
 
   defp extract_public_key(
          {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, @oid_ec_public_key, params}, pub_key}
@@ -683,10 +848,13 @@ defmodule PaperForge.Signature do
   end
 
   defp provider(options) do
+    default_provider =
+      if Code.ensure_loaded?(Elixir.SignCore.PDF), do: SignCore, else: OTP
+
     Keyword.get(
       options,
       :provider,
-      Application.get_env(:paper_forge, :signature_provider, SignCore)
+      Application.get_env(:paper_forge, :signature_provider, default_provider)
     )
   end
 end
