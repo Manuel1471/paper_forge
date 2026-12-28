@@ -45,12 +45,7 @@ defmodule PaperForge.Layout.Visual do
     children = inherit(kind, block.children, opts_map)
     {flow_children, anchored_children} = split_anchored_children(kind, children)
     {items, natural} = contents(kind, flow_children, inner, gap, opts, opts_map, document)
-    min_height = Map.get(opts_map, :min_height, 0)
-    height = Map.get(opts_map, :height, max(min_height, natural + pad_y))
-    positive!(height, :height)
-
-    if height + 0.001 < natural + pad_y,
-      do: raise(ArgumentError, "visual height is smaller than its content")
+    height = resolve_visual_height!(opts_map, natural, pad_y)
 
     items =
       case anchored_children do
@@ -72,6 +67,27 @@ defmodule PaperForge.Layout.Visual do
       opts_map: opts_map,
       extended_decoration: extended_decoration_map?(opts_map)
     }
+  end
+
+  defp resolve_visual_height!(opts_map, natural, pad_y) do
+    min_height = Map.get(opts_map, :min_height, 0)
+    max_height = Map.get(opts_map, :max_height)
+    overflow = Map.get(opts_map, :overflow, :visible)
+    height = Map.get(opts_map, :height, max(min_height, natural + pad_y))
+    height = apply_max_height!(height, max_height, overflow)
+    positive!(height, :height)
+
+    if overflow != :hidden and height + 0.001 < natural + pad_y,
+      do: raise(ArgumentError, "visual height is smaller than its content")
+
+    height
+  end
+
+  defp apply_max_height!(height, nil, _overflow), do: height
+
+  defp apply_max_height!(height, max_height, overflow) do
+    positive!(max_height, :max_height)
+    if overflow == :hidden, do: min(height, max_height), else: height
   end
 
   defp opts_to_map(opts), do: opts_to_map(opts, %{})
@@ -112,9 +128,46 @@ defmodule PaperForge.Layout.Visual do
           resolve_width_option(other, available)
       end
 
-    if width > available + 0.001, do: raise(ArgumentError, "visual width exceeds available width")
-    width
+    apply_width_bounds!(width, opts_map, available)
   end
+
+  defp apply_width_bounds!(width, opts_map, available) do
+    min_w = Map.get(opts_map, :min_width)
+    max_w = Map.get(opts_map, :max_width)
+
+    if is_nil(min_w) and is_nil(max_w) do
+      if width > available + 0.001,
+        do: raise(ArgumentError, "visual width exceeds available width")
+
+      width
+    else
+      width =
+        if is_nil(min_w),
+          do: width,
+          else: max(width, resolve_bound_width!(min_w, available, :min_width))
+
+      width =
+        if is_nil(max_w),
+          do: width,
+          else: min(width, resolve_bound_width!(max_w, available, :max_width))
+
+      width |> min(available) |> max(1.0)
+    end
+  end
+
+  defp resolve_bound_width!({:percent, pct}, available, _key)
+       when is_number(pct) and pct > 0,
+       do: available * pct / 100.0
+
+  defp resolve_bound_width!({:calc, pct, offset}, available, _key)
+       when is_number(pct) and is_number(offset),
+       do: max(1.0, available * pct / 100.0 + offset)
+
+  defp resolve_bound_width!(value, _available, :min_width),
+    do: nonnegative!(value, :min_width)
+
+  defp resolve_bound_width!(value, _available, :max_width),
+    do: positive!(value, :max_width)
 
   defp default_visual_width(:icon, _opts, opts_map, _pad_x, _children, _available, _document),
     do: Map.get(opts_map, :size, 24)
@@ -177,6 +230,7 @@ defmodule PaperForge.Layout.Visual do
   end
 
   defp resolve_width_option(:content, available), do: available
+  defp resolve_width_option(:fill, available), do: available
 
   defp resolve_width_option({:percent, pct}, available) when is_number(pct) and pct > 0,
     do: min(available, available * pct / 100.0)
@@ -250,7 +304,7 @@ defmodule PaperForge.Layout.Visual do
     unless is_integer(count) and count > 0 and count <= 64,
       do: raise(ArgumentError, "columns must be an integer from 1 to 64")
 
-    widths = resolve_column_widths!(opts_map, width, gap, count)
+    widths = resolve_column_widths!(opts_map, width, gap, count, children, doc)
     justify = if kind == :row, do: Map.get(opts_map, :justify, :start), else: :start
     {start_x, step_gap} = row_x_and_gap(justify, width, widths, gap, count)
     alignment = Map.get(opts_map, :valign, :top)
@@ -267,7 +321,15 @@ defmodule PaperForge.Layout.Visual do
         cells =
           Enum.map(row, fn {child, x, w} ->
             {placements, h} = Engine.measure_fragment([child], w, doc)
-            %{x: x, y: y, width: w, height: h, placements: placements}
+
+            %{
+              x: x,
+              y: y,
+              width: w,
+              height: h,
+              placements: placements,
+              align_self: Keyword.get(child.options, :align_self)
+            }
           end)
 
         row_height = cells |> Enum.map(& &1.height) |> Enum.max(fn -> 0 end)
@@ -422,7 +484,24 @@ defmodule PaperForge.Layout.Visual do
     end
   end
 
-  defp align_cell(cell, :stretch, y, row_height) do
+  defp align_cell(cell, parent_alignment, y, row_height) do
+    alignment = resolve_cell_alignment(cell, parent_alignment)
+    do_align_cell(cell, alignment, y, row_height)
+  end
+
+  defp resolve_cell_alignment(%{align_self: nil}, parent_alignment), do: parent_alignment
+  defp resolve_cell_alignment(%{align_self: :center}, _parent_alignment), do: :middle
+
+  defp resolve_cell_alignment(%{align_self: self_align}, _parent_alignment)
+       when self_align in [:top, :middle, :bottom, :stretch],
+       do: self_align
+
+  defp resolve_cell_alignment(%{align_self: invalid}, _parent_alignment),
+    do: raise(ArgumentError, "invalid visual align_self: #{inspect(invalid)}")
+
+  defp resolve_cell_alignment(_cell, parent_alignment), do: parent_alignment
+
+  defp do_align_cell(cell, :stretch, y, row_height) do
     placements =
       case cell.placements do
         [%{block: %Block{type: :visual}, plan: %{height: h} = plan} = placement]
@@ -436,7 +515,7 @@ defmodule PaperForge.Layout.Visual do
     %{cell | y: y, height: row_height, placements: placements}
   end
 
-  defp align_cell(cell, alignment, y, row_height) do
+  defp do_align_cell(cell, alignment, y, row_height) do
     %{cell | y: y + valign(alignment, row_height - cell.height)}
   end
 
@@ -475,19 +554,36 @@ defmodule PaperForge.Layout.Visual do
   defp render_plan_body(page, %{kind: :framed_image} = plan, x, y, opts_map, _document),
     do: framed_image(page, plan, x, y, opts_map)
 
-  defp render_plan_body(page, plan, x, y, _opts_map, document) do
-    {pad_top, _pad_right, _pad_bottom, pad_left} =
+  defp render_plan_body(page, plan, x, y, opts_map, document) do
+    {pad_top, pad_right, pad_bottom, pad_left} =
       case plan do
         %{padding_sides: sides} -> sides
         _ -> {plan.padding, plan.padding, plan.padding, plan.padding}
       end
 
-    Enum.reduce(plan.items, page, fn item, current ->
+    if Map.get(opts_map, :overflow) == :hidden do
+      clip_x = x + pad_left
+      clip_y = y + pad_top
+      clip_w = max(plan.width - pad_left - pad_right, 0)
+      clip_h = max(plan.height - pad_top - pad_bottom, 0)
+      radius = max(Map.get(opts_map, :border_radius, 0) - min(pad_left, pad_top), 0)
+      clip_path = rounded_path(clip_x, clip_y, clip_w, clip_h, radius)
+
+      Page.clip(page, clip_path, fn clipped ->
+        render_plan_items(clipped, plan.items, clip_x, clip_y, document)
+      end)
+    else
+      render_plan_items(page, plan.items, x + pad_left, y + pad_top, document)
+    end
+  end
+
+  defp render_plan_items(page, items, base_x, base_y, document) do
+    Enum.reduce(items, page, fn item, current ->
       Engine.render_fragment(
         current,
         item.placements,
-        x + pad_left + item.x,
-        y + pad_top + item.y,
+        base_x + item.x,
+        base_y + item.y,
         item.width,
         document
       )
@@ -746,6 +842,20 @@ defmodule PaperForge.Layout.Visual do
   defp validate_style_entry!({:breakable, _}),
     do: raise(ArgumentError, "breakable must be a boolean")
 
+  defp validate_style_entry!({:overflow, value})
+       when value in [nil, :visible, :hidden, :auto, :clip],
+       do: :ok
+
+  defp validate_style_entry!({:overflow, _}),
+    do: raise(ArgumentError, "invalid visual overflow")
+
+  defp validate_style_entry!({:align_self, value})
+       when value in [nil, :top, :center, :middle, :bottom, :stretch],
+       do: :ok
+
+  defp validate_style_entry!({:align_self, _}),
+    do: raise(ArgumentError, "invalid visual align_self")
+
   defp validate_style_entry!(_other), do: :ok
 
   defp resolve_padding!(opts_map) do
@@ -815,7 +925,7 @@ defmodule PaperForge.Layout.Visual do
     {t, r, b, l}
   end
 
-  defp resolve_column_widths!(opts_map, width, gap, count) do
+  defp resolve_column_widths!(opts_map, width, gap, count, children, doc) do
     case Map.fetch(opts_map, :column_widths) do
       :error ->
         List.duplicate((width - gap * (count - 1)) / count, count)
@@ -825,8 +935,12 @@ defmodule PaperForge.Layout.Visual do
           do: raise(ArgumentError, "column_widths must match the column count")
 
         avail = width - gap * (count - 1)
-        parsed = Enum.map(specs, &parse_column_width!(&1, avail))
-        widths = fill_column_widths!(parsed, avail)
+
+        widths =
+          specs
+          |> Enum.map(&parse_column_width!(&1, avail))
+          |> resolve_intrinsic_columns(children, count, avail, doc)
+          |> fill_column_widths!(avail)
 
         if Enum.sum(widths) + gap * (count - 1) > width + 0.001,
           do: raise(ArgumentError, "columns and gaps exceed available width")
@@ -835,7 +949,36 @@ defmodule PaperForge.Layout.Visual do
     end
   end
 
+  defp resolve_intrinsic_columns(parsed, children, count, avail, doc) do
+    if Enum.any?(parsed, &(&1 == :intrinsic)) do
+      parsed
+      |> Enum.with_index()
+      |> Enum.map(fn
+        {:intrinsic, col_idx} ->
+          col_children = children |> Enum.drop(col_idx) |> Enum.take_every(count)
+          {:fixed, measure_intrinsic_column_width(col_children, avail, doc)}
+
+        {other, _col_idx} ->
+          other
+      end)
+    else
+      parsed
+    end
+  end
+
+  defp measure_intrinsic_column_width([], avail, _doc), do: max(avail, 1.0)
+
+  defp measure_intrinsic_column_width(col_children, avail, doc) do
+    col_children
+    |> Enum.map(fn child ->
+      {w, _h, _placements} = measure_natural_child(child, avail, doc)
+      w
+    end)
+    |> Enum.max(fn -> 1.0 end)
+  end
+
   defp parse_column_width!(:fill, _avail), do: :fill
+  defp parse_column_width!(:intrinsic, _avail), do: :intrinsic
 
   defp parse_column_width!(n, _avail) when is_number(n),
     do: {:fixed, positive!(n, :column_width)}
@@ -1234,7 +1377,13 @@ defmodule PaperForge.Layout.Visual do
     measured =
       Enum.map(children, fn child ->
         {w, h, placements} = measure_natural_child(child, width, doc)
-        %{width: w, height: h, placements: placements}
+
+        %{
+          width: w,
+          height: h,
+          placements: placements,
+          align_self: Keyword.get(child.options, :align_self)
+        }
       end)
 
     lines = pack_flex_lines(measured, width, gap)
@@ -1278,8 +1427,14 @@ defmodule PaperForge.Layout.Visual do
 
     {cells, _x} =
       Enum.map_reduce(line, start_x, fn item, x ->
-        {%{x: x, y: y, width: item.width, height: item.height, placements: item.placements},
-         x + item.width + step_gap}
+        {%{
+           x: x,
+           y: y,
+           width: item.width,
+           height: item.height,
+           placements: item.placements,
+           align_self: item.align_self
+         }, x + item.width + step_gap}
       end)
 
     line_height = cells |> Enum.map(& &1.height) |> Enum.max(fn -> 0 end)

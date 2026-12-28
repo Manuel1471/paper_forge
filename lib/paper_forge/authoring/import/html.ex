@@ -439,13 +439,23 @@ defmodule PaperForge.Import.HTML do
       rules: indexed,
       css_opts: css_opts,
       counters: %{},
-      has_counters?: Map.get(indexed, :has_counters?, false)
+      has_counters?: Map.get(indexed, :has_counters?, false),
+      content_width: resolve_page_content_width(page_options)
     }
 
     {flow, _ctx} = render_nodes(Flow.new(), nodes, ctx, %{})
     {:ok, flow, page_options}
   rescue
     exception in [ArgumentError] -> {:error, Exception.message(exception)}
+  end
+
+  defp resolve_page_content_width(page_options) do
+    page_options
+    |> Keyword.take([:size, :orientation, :margins])
+    |> Page.new()
+    |> Page.content_width()
+  rescue
+    ArgumentError -> Page.new() |> Page.content_width()
   end
 
   defp render_nodes(flow, nodes, ctx, inherited) do
@@ -629,7 +639,7 @@ defmodule PaperForge.Import.HTML do
 
   defp render_visible_node(flow, %{tag: "img", attrs: %{"src" => src}}, ctx, styles, _item?)
        when is_binary(src) and src != "" do
-    {Flow.image(flow, src, CSS.to_options(styles, ctx.css_opts)), ctx}
+    {render_image_node(flow, src, CSS.to_options(styles, ctx.css_opts)), ctx}
   end
 
   defp render_visible_node(flow, %{tag: "img"}, ctx, _styles, _item_mode?), do: {flow, ctx}
@@ -827,11 +837,13 @@ defmodule PaperForge.Import.HTML do
           styles
           |> CSS.to_box_options(ctx.css_opts)
           |> maybe_put_absolute_intrinsic(styles)
+          |> maybe_put_inline_block_align(styles)
           |> maybe_strip_width(strip_width?)
           |> Keyword.put_new(:padding, 0)
           |> Keyword.put_new(:gap, 0)
 
         {children_flow, next_ctx} = render_container_children(Flow.new(), node, ctx, styles)
+        box_opts = maybe_put_auto_breakable(box_opts, item_mode?, styles, children_flow)
         {Flow.visual(flow, :box, children_flow, box_opts), next_ctx}
 
       item_mode? ->
@@ -861,6 +873,123 @@ defmodule PaperForge.Import.HTML do
     do: String.downcase(String.trim(display)) == "inline-block"
 
   defp inline_block?(_), do: false
+
+  defp maybe_put_inline_block_align(box_opts, styles) do
+    if inline_block?(styles) and is_nil(box_opts[:align]) do
+      case normalized_text_align(styles["text-align"]) do
+        :center -> Keyword.put(box_opts, :align, :center)
+        :right -> Keyword.put(box_opts, :align, :right)
+        _ -> box_opts
+      end
+    else
+      box_opts
+    end
+  end
+
+  defp normalized_text_align(value) when is_binary(value) do
+    case String.downcase(String.trim(value)) do
+      "center" -> :center
+      "right" -> :right
+      _ -> nil
+    end
+  end
+
+  defp normalized_text_align(_), do: nil
+
+  defp maybe_put_auto_breakable(box_opts, false, styles, %Flow{blocks: [_, _ | _]}) do
+    if auto_breakable?(box_opts, styles) do
+      Keyword.put_new(box_opts, :breakable, true)
+    else
+      box_opts
+    end
+  end
+
+  defp maybe_put_auto_breakable(box_opts, _item_mode?, _styles, _children_flow), do: box_opts
+
+  defp auto_breakable?(box_opts, styles) do
+    not Keyword.get(box_opts, :keep_together, false) and
+      is_nil(box_opts[:height]) and
+      is_nil(box_opts[:max_height]) and
+      box_opts[:overflow] != :hidden and
+      not position_absolute?(styles) and
+      not inline_block?(styles)
+  end
+
+  # -- Data URI image helpers --
+
+  defp render_image_node(flow, src, opts) do
+    case decode_data_uri(String.trim(src)) do
+      :not_data_uri -> Flow.image(flow, src, opts)
+      {:image, bytes} -> Flow.image(flow, bytes, opts)
+      {:svg, svg_source} -> Flow.svg(flow, svg_source, opts)
+      :invalid -> flow
+    end
+  end
+
+  defp decode_data_uri(src) when byte_size(src) >= 5 do
+    if String.downcase(binary_part(src, 0, 5)) == "data:" do
+      parse_data_uri_body(binary_part(src, 5, byte_size(src) - 5))
+    else
+      :not_data_uri
+    end
+  end
+
+  defp decode_data_uri(_src), do: :not_data_uri
+
+  defp parse_data_uri_body(body) do
+    case String.split(body, ",", parts: 2) do
+      [meta, payload] ->
+        [mime | params] =
+          meta
+          |> String.downcase()
+          |> String.split(";")
+          |> Enum.map(&String.trim/1)
+
+        decode_data_uri_payload(mime, "base64" in params, payload)
+
+      _ ->
+        :invalid
+    end
+  end
+
+  defp decode_data_uri_payload(mime, true, payload)
+       when mime in ["image/png", "image/jpeg", "image/jpg", "image/webp"] do
+    case Base.decode64(payload, ignore: :whitespace) do
+      {:ok, bytes} when byte_size(bytes) > 0 -> {:image, bytes}
+      _ -> :invalid
+    end
+  end
+
+  defp decode_data_uri_payload("image/svg+xml", true, payload) do
+    case Base.decode64(payload, ignore: :whitespace) do
+      {:ok, svg} when svg != "" -> {:svg, svg}
+      _ -> :invalid
+    end
+  end
+
+  defp decode_data_uri_payload("image/svg+xml", false, payload) do
+    svg = decode_svg_data_payload(payload)
+    if svg == "", do: :invalid, else: {:svg, svg}
+  end
+
+  defp decode_data_uri_payload(_mime, _base64?, _payload), do: :invalid
+
+  defp decode_svg_data_payload(payload) do
+    trimmed = String.trim(payload)
+
+    if String.contains?(trimmed, "<") and not String.contains?(trimmed, "%3C") and
+         not String.contains?(trimmed, "%3c") do
+      trimmed
+    else
+      safe_uri_decode(trimmed)
+    end
+  end
+
+  defp safe_uri_decode(value) do
+    URI.decode(value)
+  rescue
+    ArgumentError -> value
+  end
 
   defp maybe_spacer(flow, margin) when is_number(margin) and margin > 0,
     do: Flow.spacer(flow, margin)
@@ -1011,15 +1140,23 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp normalize_flex_specs(specs) do
-    if Enum.all?(specs, &match?({:fr, _}, &1)) do
-      total = specs |> Enum.map(fn {:fr, n} -> n end) |> Enum.sum()
-      Enum.map(specs, fn {:fr, n} -> {:percent, n / total * 100.0} end)
-    else
-      Enum.map(specs, fn
-        nil -> :fill
-        {:fr, _} -> :fill
-        other -> other
-      end)
+    cond do
+      Enum.all?(specs, &match?({:fr, _}, &1)) ->
+        total = specs |> Enum.map(fn {:fr, n} -> n end) |> Enum.sum()
+        Enum.map(specs, fn {:fr, n} -> {:percent, n / total * 100.0} end)
+
+      Enum.any?(specs, &match?({:fr, _}, &1)) ->
+        Enum.map(specs, fn
+          nil -> :intrinsic
+          {:fr, _} -> :fill
+          other -> other
+        end)
+
+      true ->
+        Enum.map(specs, fn
+          nil -> :fill
+          other -> other
+        end)
     end
   end
 
@@ -1224,8 +1361,149 @@ defmodule PaperForge.Import.HTML do
       CSS.table_options(inherited, header_styles, cell_styles, stripe_styles, ctx.css_opts)
 
     case parsed do
-      [columns | data] -> {columns, data, css_options}
-      [] -> {[], [], css_options}
+      [columns | data] ->
+        col_widths = extract_table_column_widths(node, rows, columns, ctx, inherited)
+        {columns, data, maybe_put(css_options, :column_widths, col_widths)}
+
+      [] ->
+        {[], [], css_options}
+    end
+  end
+
+  defp extract_table_column_widths(table_node, rows, columns, ctx, inherited) do
+    col_count = Enum.reduce(columns, 0, fn cell, acc -> acc + Map.get(cell, :colspan, 1) end)
+
+    if col_count <= 0 do
+      nil
+    else
+      specs =
+        table_col_width_specs(table_node, ctx, inherited)
+        |> fallback_first_row_width_specs(rows, ctx, inherited)
+
+      if Enum.any?(specs, &(not is_nil(&1))) do
+        table_width = resolve_table_total_width(table_node, inherited, ctx)
+        resolve_table_column_widths(specs, col_count, table_width)
+      else
+        nil
+      end
+    end
+  end
+
+  defp table_col_width_specs(table_node, ctx, inherited) do
+    table_node
+    |> table_col_nodes()
+    |> Enum.flat_map(fn col ->
+      col_styles = CSS.styles_for(col, ctx.rules, inherited)
+      raw_width = col_styles["width"] || col.attrs["width"]
+      spec = CSS.parse_table_col_width(raw_width, ctx.css_opts)
+      List.duplicate(spec, parse_span(col.attrs["span"]))
+    end)
+  end
+
+  defp table_col_nodes(table_node) do
+    Enum.flat_map(table_node.children, fn
+      %{tag: "col"} = col -> [col]
+      %{tag: "colgroup", children: children} -> Enum.filter(children, &(&1.tag == "col"))
+      _ -> []
+    end)
+  end
+
+  defp fallback_first_row_width_specs(specs, rows, ctx, inherited) do
+    if Enum.any?(specs, &(not is_nil(&1))) do
+      specs
+    else
+      first_row_width_specs(rows, ctx, inherited)
+    end
+  end
+
+  defp first_row_width_specs([], _ctx, _inherited), do: []
+
+  defp first_row_width_specs([{first_row, _footer?} | _], ctx, inherited) do
+    row_styles = CSS.styles_for(first_row, ctx.rules, inherited)
+
+    first_row.children
+    |> Enum.filter(&(&1.tag in ["th", "td"]))
+    |> Enum.flat_map(fn cell ->
+      span = parse_span(cell.attrs["colspan"])
+      cell_styles = CSS.styles_for(cell, ctx.rules, row_styles)
+      raw_width = cell_styles["width"] || cell.attrs["width"]
+      spec = if span == 1, do: CSS.parse_table_col_width(raw_width, ctx.css_opts), else: nil
+      List.duplicate(spec, span)
+    end)
+  end
+
+  defp resolve_table_total_width(table_node, inherited, ctx) do
+    raw = inherited["width"] || table_node.attrs["width"]
+
+    case CSS.parse_table_col_width(raw, ctx.css_opts) do
+      {:percent, pct} -> ctx.content_width * pct / 100.0
+      w when is_number(w) and w > 0 -> min(w * 1.0, ctx.content_width)
+      _ -> ctx.content_width
+    end
+  end
+
+  defp resolve_table_column_widths(specs, col_count, table_width) do
+    padded = pad_or_trim_specs(specs, col_count)
+
+    resolved =
+      Enum.map(padded, fn
+        {:percent, pct} -> table_width * pct / 100.0
+        w when is_number(w) and w > 0 -> w * 1.0
+        _ -> :auto
+      end)
+
+    finalize_table_column_widths(resolved, col_count, table_width)
+  end
+
+  defp pad_or_trim_specs(specs, col_count) do
+    len = length(specs)
+
+    cond do
+      len == col_count -> specs
+      len > col_count -> Enum.take(specs, col_count)
+      true -> specs ++ List.duplicate(nil, col_count - len)
+    end
+  end
+
+  defp finalize_table_column_widths(resolved, col_count, table_width) do
+    {fixed_sum, auto_count} =
+      Enum.reduce(resolved, {0.0, 0}, fn
+        :auto, {sum, autos} -> {sum, autos + 1}
+        w, {sum, autos} -> {sum + w, autos}
+      end)
+
+    cond do
+      auto_count > 0 and table_width - fixed_sum > 0.0 ->
+        replace_auto_widths(resolved, (table_width - fixed_sum) / auto_count)
+
+      auto_count > 0 ->
+        resolved
+        |> replace_auto_widths(table_width / col_count)
+        |> scale_widths_to_fit(table_width)
+
+      fixed_sum > table_width + 0.001 ->
+        scale_widths_to_fit(resolved, table_width)
+
+      true ->
+        resolved
+    end
+  end
+
+  defp replace_auto_widths(resolved, replacement) do
+    Enum.map(resolved, fn
+      :auto -> replacement
+      width -> width
+    end)
+  end
+
+  defp scale_widths_to_fit(widths, max_width) do
+    total = Enum.sum(widths)
+
+    if total > 0.0 do
+      factor = max_width / total
+      Enum.map(widths, &(&1 * factor))
+    else
+      widths
     end
   end
 

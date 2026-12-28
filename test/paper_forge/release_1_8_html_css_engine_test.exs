@@ -830,4 +830,318 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert normalized =~ "2.1 Non-disclosure covenant. [Ref B-i]"
     end
   end
+
+  describe "v1.8 HTML/CSS Engine Upgrades: data URI images, table widths, auto-breakable boxes, centering, mixed flex, and modern CSS layout" do
+    @tiny_png_b64 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+    test "embeds PNG and SVG data URI images cleanly and skips invalid data URIs gracefully" do
+      svg_utf8 =
+        ~s(<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20"><rect x="0" y="0" width="40" height="20" fill="#0ea5e9"/></svg>)
+
+      svg_b64 = Base.encode64(svg_utf8)
+
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <body>
+        <p>Inline Assets</p>
+        <img src="data:image/png;base64,#{@tiny_png_b64}" style="width: 24px; height: 24px;" />
+        <img src='data:image/svg+xml;utf8,#{svg_utf8}' style="width: 40px; height: 20px;" />
+        <img src="data:image/svg+xml;base64,#{svg_b64}" style="width: 40px; height: 20px;" />
+        <img src="data:image/png;base64,!!!not-valid-base64!!!" />
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      blocks = Enum.reverse(flow.blocks)
+
+      image_blocks = Enum.filter(blocks, &(&1.type == :image))
+      svg_blocks = Enum.filter(blocks, &(&1.type == :svg))
+
+      assert length(image_blocks) == 1
+      assert <<137, 80, 78, 71, _::binary>> = hd(image_blocks).content
+      assert length(svg_blocks) == 2
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      assert String.starts_with?(pdf, "%PDF-")
+      assert pdf =~ "/Subtype /Image"
+
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Inline Assets"
+    end
+
+    test "applies table column widths from <colgroup>/<col> and <th> styles" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          @page { size: a4; margin: 36pt; }
+        </style>
+      </head>
+      <body>
+        <table>
+          <colgroup>
+            <col style="width: 20%;" />
+            <col style="width: 80%;" />
+          </colgroup>
+          <thead>
+            <tr><th>Code</th><th>Description</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>A-1</td><td>Primary colgroup row</td></tr>
+          </tbody>
+        </table>
+
+        <table>
+          <thead>
+            <tr>
+              <th style="width: 30%;">Metric</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>Latency</td><td>Sub-millisecond layout</td></tr>
+          </tbody>
+        </table>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [colgroup_table, th_table] = Enum.reverse(flow.blocks)
+
+      assert [cg_w1, cg_w2] = colgroup_table.options[:column_widths]
+      assert_in_delta cg_w1 / (cg_w1 + cg_w2), 0.20, 0.001
+      assert_in_delta cg_w2 / (cg_w1 + cg_w2), 0.80, 0.001
+
+      assert [th_w1, th_w2] = th_table.options[:column_widths]
+      assert_in_delta th_w1 / (th_w1 + th_w2), 0.30, 0.001
+      assert_in_delta th_w2 / (th_w1 + th_w2), 0.70, 0.001
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Primary colgroup row"
+      assert extracted =~ "Sub-millisecond layout"
+    end
+
+    test "auto-enables breakable: true on long top-level bordered sections so they split across pages" do
+      paragraphs =
+        Enum.map_join(1..45, "\n", fn idx ->
+          "<p>Section paragraph #{idx} with enough text to occupy vertical space on the page.</p>"
+        end)
+
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          @page { size: a4; margin: 40pt; }
+          .section {
+            border: 1px solid #cbd5e1;
+            padding: 12px;
+            background-color: #f8fafc;
+          }
+          .section p {
+            margin-bottom: 10px;
+            font-size: 11pt;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="section">
+          #{paragraphs}
+        </div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [section_block] = Enum.reverse(flow.blocks)
+      assert section_block.options[:breakable] == true
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      pages = PaperForge.extract_text(pdf)
+
+      assert length(pages) >= 2
+      assert hd(pages).text =~ "Section paragraph 1"
+      assert List.last(pages).text =~ "Section paragraph 45"
+    end
+
+    test "centers inline-block via parent text-align: center and fixed-width blocks via margin: 0 auto" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <body>
+        <div style="text-align: center;">
+          <div style="display: inline-block; padding: 4px 10px; background-color: #e0f2fe;">CENTERED BADGE</div>
+        </div>
+        <div style="width: 200px; margin: 0 auto; padding: 8px; border: 1px solid #94a3b8;">
+          <p>CENTERED BOX</p>
+        </div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [badge_block, auto_box] = Enum.reverse(flow.blocks)
+
+      assert badge_block.options[:width] == :intrinsic
+      assert badge_block.options[:align] == :center
+      assert auto_box.options[:width] == 200.0
+      assert auto_box.options[:align] == :center
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "CENTERED BADGE"
+      assert extracted =~ "CENTERED BOX"
+    end
+
+    test "sizes mixed flex rows with intrinsic badge and flex: 1 fill sibling" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          .endpoint-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+          }
+          .badge {
+            display: inline-block;
+            padding: 3px 8px;
+            background-color: #0ea5e9;
+            color: #ffffff;
+            font-weight: bold;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="endpoint-row">
+          <div class="badge">POST</div>
+          <p style="flex: 1;">/v2/documents</p>
+        </div>
+        <div class="endpoint-row">
+          <div style="padding: 3px 8px; border: 1px solid #cbd5e1;">GET</div>
+          <p style="flex: 1;">/v2/status</p>
+        </div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [row_inline_block, row_implicit_badge] = Enum.reverse(flow.blocks)
+
+      assert row_inline_block.options[:column_widths] == [:intrinsic, :fill]
+      assert row_implicit_badge.options[:column_widths] == [:intrinsic, :fill]
+
+      doc = PaperForge.new()
+      plan = Visual.measure(row_inline_block, 400.0, doc)
+      [badge_item, path_item] = plan.items
+
+      assert badge_item.width < 80.0
+      assert path_item.width > 300.0
+      assert_in_delta badge_item.width + 10.0 + path_item.width, 400.0, 0.5
+
+      assert {:ok, rendered_doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(rendered_doc)
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "POST"
+      assert extracted =~ "/v2/documents"
+      assert extracted =~ "GET"
+      assert extracted =~ "/v2/status"
+    end
+
+    test "supports max-width, overflow: hidden + max-height, white-space: nowrap, text-indent, align-self, and per-corner border-radius" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          .clamped {
+            max-width: 180px;
+            max-height: 36px;
+            overflow: hidden;
+            border: 1px solid #cbd5e1;
+            border-top-left-radius: 12px;
+            border-bottom-right-radius: 8px;
+            padding: 6px;
+          }
+          .indented {
+            text-indent: 18px;
+          }
+          .nowrap-line {
+            white-space: nowrap;
+          }
+          .flex-align {
+            display: flex;
+            align-items: flex-start;
+            gap: 10px;
+          }
+          .tall-col {
+            min-height: 60px;
+            border: 1px solid #e2e8f0;
+            padding: 4px;
+          }
+          .self-end {
+            align-self: flex-end;
+            border: 1px solid #0284c7;
+            padding: 4px;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="clamped">
+          <p>Clamped box header</p>
+          <p>Overflowing secondary line that gets clipped</p>
+        </div>
+        <p class="indented">Indented paragraph content.</p>
+        <p class="nowrap-line">SingleLineNoWrapToken</p>
+        <div class="flex-align">
+          <div class="tall-col"><p>Tall</p></div>
+          <div class="self-end"><p>Bottom Aligned</p></div>
+        </div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [clamped_box, indented_p, nowrap_p, flex_row] = Enum.reverse(flow.blocks)
+
+      assert clamped_box.options[:max_width] == 180.0
+      assert clamped_box.options[:max_height] == 36.0
+      assert clamped_box.options[:overflow] == :hidden
+      assert clamped_box.options[:border_radius] == 12.0
+      assert is_nil(clamped_box.options[:breakable])
+
+      assert indented_p.options[:text_indent] == 18.0
+      assert nowrap_p.options[:white_space] == :nowrap
+
+      [_tall_child, self_end_child] = flex_row.children
+      assert self_end_child.options[:align_self] == :bottom
+
+      doc = PaperForge.new()
+      clamped_plan = Visual.measure(clamped_box, 400.0, doc)
+      assert clamped_plan.width <= 180.01
+      assert clamped_plan.height <= 36.01
+
+      flex_plan = Visual.measure(flex_row, 300.0, doc)
+      [tall_item, self_end_item] = flex_plan.items
+      assert self_end_item.y > tall_item.y
+
+      assert {:ok, rendered_doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(rendered_doc)
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Clamped box header"
+      assert extracted =~ "Indented paragraph content."
+      assert extracted =~ "SingleLineNoWrapToken"
+      assert extracted =~ "Bottom Aligned"
+    end
+  end
 end

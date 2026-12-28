@@ -73,6 +73,8 @@ defmodule PaperForge.Graphics.TextBox do
   - `:prewrapped_lines`
   - `:kerning`, defaults to `false`
   - `:ligatures`, defaults to `false`
+  - `:white_space`, `:normal` (default) or `:nowrap`
+  - `:text_indent`, nonnegative number, defaults to `0`
 
   ## Example
 
@@ -93,8 +95,8 @@ defmodule PaperForge.Graphics.TextBox do
   def commands(text, options)
       when is_binary(text) and is_list(options) do
     {{_x, _y, _width, height, line_height} = geom, font_spec,
-     {_size, _align, _color, _direction, overflow, prewrapped_lines, _kerning, _ligatures} =
-       style} = parse_and_validate_options!(options)
+     {_size, _align, _color, _direction, overflow, prewrapped_lines, _kerning, _ligatures,
+      _white_space, _text_indent} = style} = parse_and_validate_options!(options)
 
     case prewrapped_lines do
       [single] when is_nil(height) or height >= line_height ->
@@ -131,7 +133,12 @@ defmodule PaperForge.Graphics.TextBox do
 
   defp single_line_command(line, {x, y, width, _height, _line_height}, font_spec, style) do
     align = resolve_line_align(elem(style, 1), true)
-    emit_line_command(line, x, y, width, align, font_spec, style)
+    indent = elem(style, 9)
+
+    {line_x, line_w} =
+      if indent > 0, do: {x + indent, max(width - indent, 1)}, else: {x, width}
+
+    emit_line_command(line, line_x, y, line_w, align, font_spec, style)
   end
 
   defp resolve_lines(
@@ -139,15 +146,29 @@ defmodule PaperForge.Graphics.TextBox do
          nil,
          {_x, _y, width, _height, _line_height},
          {font, font_instance, _resource_name},
-         {size, _align, _color, _direction, _overflow, _prewrapped, _kerning, _ligatures}
+         {size, _align, _color, _direction, _overflow, _prewrapped, _kerning, _ligatures,
+          white_space, text_indent}
        ) do
-    TextWrapper.wrap(
-      text,
-      width: width,
-      font: font,
-      font_instance: font_instance,
-      size: size
-    )
+    cond do
+      white_space == :nowrap ->
+        :binary.split(text, "\n", [:global])
+
+      text_indent > 0 ->
+        wrap_indented_lines(text, width, text_indent,
+          font: font,
+          font_instance: font_instance,
+          size: size
+        )
+
+      true ->
+        TextWrapper.wrap(
+          text,
+          width: width,
+          font: font,
+          font_instance: font_instance,
+          size: size
+        )
+    end
   end
 
   defp resolve_lines(_text, prewrapped, _geom, _font_spec, _style) when is_list(prewrapped) do
@@ -157,6 +178,34 @@ defmodule PaperForge.Graphics.TextBox do
   defp resolve_lines(_text, invalid, _geom, _font_spec, _style) do
     raise ArgumentError,
           "prewrapped_lines must be a list of binaries, received: #{inspect(invalid)}"
+  end
+
+  defp wrap_indented_lines(text, width, indent, wrap_opts) do
+    case :binary.split(text, "\n") do
+      [first_para] ->
+        wrap_indented_para(first_para, width, indent, wrap_opts)
+
+      [first_para, tail] ->
+        wrap_indented_para(first_para, width, indent, wrap_opts) ++
+          TextWrapper.wrap(tail, Keyword.put(wrap_opts, :width, width))
+    end
+  end
+
+  defp wrap_indented_para("", _width, _indent, _wrap_opts), do: [""]
+
+  defp wrap_indented_para(paragraph, width, indent, wrap_opts) do
+    first_width = max(width - indent, 1)
+
+    case TextWrapper.wrap(paragraph, Keyword.put(wrap_opts, :width, first_width)) do
+      [single] ->
+        [single]
+
+      [first_line | rest] ->
+        [
+          first_line
+          | TextWrapper.wrap(Enum.join(rest, " "), Keyword.put(wrap_opts, :width, width))
+        ]
+    end
   end
 
   defp build_commands(lines, geom, font_spec, style) do
@@ -179,7 +228,14 @@ defmodule PaperForge.Graphics.TextBox do
        ) do
     line_y = y - index * line_height
     align = resolve_line_align(elem(style, 1), index == last_index)
-    command = emit_line_command(line, x, line_y, width, align, font_spec, style)
+    indent = elem(style, 9)
+
+    {line_x, line_w} =
+      if index == 0 and indent > 0,
+        do: {x + indent, max(width - indent, 1)},
+        else: {x, width}
+
+    command = emit_line_command(line, line_x, line_y, line_w, align, font_spec, style)
     build_line_commands(rest, index + 1, last_index, geom, font_spec, style, [command | acc])
   end
 
@@ -190,7 +246,7 @@ defmodule PaperForge.Graphics.TextBox do
          width,
          align,
          font_spec,
-         {size, _align, color, direction, _overflow, _prewrapped, false, false}
+         {size, _align, color, direction, _overflow, _prewrapped, false, false, _ws, _ti}
        ) do
     Text.command_direct(
       line,
@@ -210,7 +266,7 @@ defmodule PaperForge.Graphics.TextBox do
          width,
          align,
          {font, font_instance, resource_name},
-         {size, _align, color, direction, _overflow, _prewrapped, kerning, ligatures}
+         {size, _align, color, direction, _overflow, _prewrapped, kerning, ligatures, _ws, _ti}
        ) do
     Text.command(
       line,
@@ -297,9 +353,10 @@ defmodule PaperForge.Graphics.TextBox do
   end
 
   defp parse_and_validate_options!(options) do
-    {x, y, width, font, resource_name, raw_size, raw_line_height, raw_height, raw_font_instance,
-     raw_overflow, raw_align, raw_color, raw_direction, raw_multiline, raw_prewrapped,
-     raw_kerning, raw_ligatures} = parse_options(options, @empty_opts)
+    {{x, y, width, font, resource_name, raw_size, raw_line_height, raw_height, raw_font_instance,
+      raw_overflow, raw_align, raw_color, raw_direction, raw_multiline, raw_prewrapped,
+      raw_kerning, raw_ligatures}, {raw_white_space, raw_text_indent}} =
+      parse_options(options, @empty_opts, {:missing, :missing})
 
     validate_required_value!(x, :x)
     validate_required_value!(y, :y)
@@ -320,6 +377,8 @@ defmodule PaperForge.Graphics.TextBox do
     validate_single_line!(raw_multiline)
     kerning = resolve_boolean!(:kerning, raw_kerning)
     ligatures = resolve_boolean!(:ligatures, raw_ligatures)
+    white_space = resolve_white_space!(raw_white_space)
+    text_indent = resolve_text_indent!(raw_text_indent)
 
     color = if raw_color == :missing, do: @default_color, else: raw_color
     font_instance = if raw_font_instance == :missing, do: nil, else: raw_font_instance
@@ -327,16 +386,25 @@ defmodule PaperForge.Graphics.TextBox do
     prewrapped_lines = if raw_prewrapped == :missing, do: nil, else: raw_prewrapped
 
     {{x, y, width, height, line_height}, {font, font_instance, resource_name},
-     {size, align, color, direction, overflow, prewrapped_lines, kerning, ligatures}}
+     {size, align, color, direction, overflow, prewrapped_lines, kerning, ligatures, white_space,
+      text_indent}}
   end
 
-  defp parse_options([], acc), do: acc
+  defp parse_options([], acc, extra), do: {acc, extra}
 
-  defp parse_options([{key, value} | rest], acc) do
-    parse_options(rest, put_opt(key, value, acc))
+  defp parse_options([{:white_space, value} | rest], acc, {:missing, ti}) do
+    parse_options(rest, acc, {value, ti})
   end
 
-  defp parse_options([_other | rest], acc), do: parse_options(rest, acc)
+  defp parse_options([{:text_indent, value} | rest], acc, {ws, :missing}) do
+    parse_options(rest, acc, {ws, value})
+  end
+
+  defp parse_options([{key, value} | rest], acc, extra) do
+    parse_options(rest, put_opt(key, value, acc), extra)
+  end
+
+  defp parse_options([_other | rest], acc, extra), do: parse_options(rest, acc, extra)
 
   defp put_opt(:x, v, {:missing, y, w, f, r, s, lh, h, fi, o, a, c, d, m, p, k, l}),
     do: {v, y, w, f, r, s, lh, h, fi, o, a, c, d, m, p, k, l}
@@ -502,5 +570,21 @@ defmodule PaperForge.Graphics.TextBox do
 
   defp resolve_boolean!(name, value) do
     raise ArgumentError, "#{name} must be a boolean, received: #{inspect(value)}"
+  end
+
+  defp resolve_white_space!(:missing), do: :normal
+  defp resolve_white_space!(value) when value in [:normal, :nowrap], do: value
+
+  defp resolve_white_space!(value) do
+    raise ArgumentError,
+          "unsupported white_space #{inspect(value)}. Expected :normal or :nowrap"
+  end
+
+  defp resolve_text_indent!(:missing), do: 0
+  defp resolve_text_indent!(nil), do: 0
+  defp resolve_text_indent!(value) when is_number(value) and value >= 0, do: value
+
+  defp resolve_text_indent!(value) do
+    raise ArgumentError, "text_indent must be a non-negative number, received: #{inspect(value)}"
   end
 end

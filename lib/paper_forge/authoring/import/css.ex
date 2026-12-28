@@ -41,7 +41,16 @@ defmodule PaperForge.Import.CSS do
     content counter-reset counter-increment size src
   ))
 
-  @inheritable ~w(color font-family font-size font-weight font-style text-align line-height)
+  @inheritable ~w(color font-family font-size font-weight font-style text-align line-height white-space text-indent)
+
+  @non_visual_web_properties ~w(cursor box-sizing table-layout float clear z-index outline transform)
+
+  @corner_radius_props ~w(
+    border-top-left-radius
+    border-top-right-radius
+    border-bottom-right-radius
+    border-bottom-left-radius
+  )
 
   @page_margin_boxes %{
     "@top-left" => :top_left,
@@ -118,6 +127,28 @@ defmodule PaperForge.Import.CSS do
     "stretch" => :stretch
   }
 
+  @align_self_values %{
+    "flex-start" => :top,
+    "start" => :top,
+    "top" => :top,
+    "center" => :center,
+    "flex-end" => :bottom,
+    "end" => :bottom,
+    "bottom" => :bottom,
+    "stretch" => :stretch
+  }
+
+  @white_space_values %{
+    "nowrap" => :nowrap,
+    "pre" => :pre,
+    "pre-wrap" => :pre_wrap,
+    "normal" => :normal
+  }
+
+  @overflow_values %{
+    "hidden" => :hidden
+  }
+
   @text_align_values %{
     "left" => :left,
     "center" => :center,
@@ -153,6 +184,10 @@ defmodule PaperForge.Import.CSS do
 
   @css_cache_table :paper_forge_css_cache
   @css_cache_max_entries 256
+
+  @doc false
+  @spec non_visual_web_properties() :: [binary()]
+  def non_visual_web_properties, do: @non_visual_web_properties
 
   @spec parse(binary(), keyword()) :: {:ok, list()} | {:error, term()}
   def parse(source, options \\ []) when is_binary(source) do
@@ -854,6 +889,8 @@ defmodule PaperForge.Import.CSS do
     |> cons_enum(:style, styles["font-style"], @font_style_values)
     |> put_align_valign(styles)
     |> cons_text_decoration(styles["text-decoration"])
+    |> cons_enum(:white_space, styles["white-space"], @white_space_values)
+    |> cons_text_indent(styles["text-indent"], font_size, px_ratio)
     |> cons_grid_col_span(styles["grid-column"])
   end
 
@@ -901,15 +938,21 @@ defmodule PaperForge.Import.CSS do
     |> cons_box_padding(styles, px_ratio)
     |> maybe_cons(:margin_top, margin_top)
     |> maybe_cons(:margin_bottom, margin_bottom)
+    |> cons_auto_margin_align(styles)
     |> cons_box_border(styles, px_ratio)
     |> cons_side_borders(styles, px_ratio)
-    |> cons_first_length(:border_radius, styles["border-radius"], px_ratio)
+    |> cons_border_radius(styles, px_ratio)
     |> cons_box_shadow(styles["box-shadow"], px_ratio)
     |> cons_opacity(styles["opacity"])
     |> cons_box_width(styles["width"], styles["display"], px_ratio)
+    |> cons_length_or_percent(:min_width, styles["min-width"], px_ratio)
+    |> cons_length_or_percent(:max_width, styles["max-width"], px_ratio)
     |> cons_position_options(styles, px_ratio)
     |> cons_length(:height, styles["height"], px_ratio)
     |> cons_length(:min_height, styles["min-height"], px_ratio)
+    |> cons_length(:max_height, styles["max-height"], px_ratio)
+    |> cons_enum(:overflow, styles["overflow"], @overflow_values)
+    |> cons_enum(:white_space, styles["white-space"], @white_space_values)
     |> cons_color(:color, styles["color"])
     |> cons_font(styles["font-family"], custom_fonts)
     |> maybe_cons(:size, font_size)
@@ -924,6 +967,7 @@ defmodule PaperForge.Import.CSS do
     |> cons_flex_wrap(styles["flex-wrap"])
     |> cons_enum(:justify, styles["justify-content"], @justify_values)
     |> cons_enum(:valign, styles["align-items"], @align_items_values)
+    |> cons_enum(:align_self, styles["align-self"], @align_self_values)
     |> cons_grid_col_span(styles["grid-column"])
   end
 
@@ -949,10 +993,38 @@ defmodule PaperForge.Import.CSS do
     px_ratio = extract_px_ratio(options)
 
     cond do
-      is_binary(styles["width"]) -> parse_column_width_token(styles["width"], px_ratio)
-      is_binary(styles["flex-basis"]) -> parse_column_width_token(styles["flex-basis"], px_ratio)
-      is_binary(styles["flex"]) -> parse_flex_column_width(styles["flex"], px_ratio)
-      true -> nil
+      is_binary(styles["width"]) ->
+        parse_column_width_token(styles["width"], px_ratio)
+
+      is_binary(styles["flex-basis"]) ->
+        parse_flex_basis_column_width(styles["flex-basis"], styles["flex-grow"], px_ratio)
+
+      is_binary(styles["flex"]) ->
+        parse_flex_column_width(styles["flex"], px_ratio)
+
+      true ->
+        parse_flex_grow_or_display_width(styles)
+    end
+  end
+
+  @doc false
+  @spec parse_table_col_width(binary() | nil, keyword()) :: {:percent, float()} | float() | nil
+  def parse_table_col_width(value, options \\ [])
+  def parse_table_col_width(nil, _options), do: nil
+
+  def parse_table_col_width(value, options) when is_binary(value) do
+    px_ratio = extract_px_ratio(options)
+    down = value |> String.trim() |> String.downcase()
+
+    cond do
+      down == "" or down in ["auto", "none"] ->
+        nil
+
+      String.ends_with?(down, "%") ->
+        parse_percent_track(down)
+
+      true ->
+        parse_positive_length(down, px_ratio)
     end
   end
 
@@ -3440,20 +3512,82 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
+  defp parse_flex_basis_column_width(basis, flex_grow, px_ratio) do
+    if auto_or_zero_basis?(basis) do
+      case parse_positive_float(flex_grow) do
+        n when is_number(n) -> {:fr, n}
+        nil -> parse_column_width_token(basis, px_ratio)
+      end
+    else
+      parse_column_width_token(basis, px_ratio)
+    end
+  end
+
+  defp parse_flex_grow_or_display_width(styles) do
+    case parse_positive_float(styles["flex-grow"]) do
+      n when is_number(n) -> {:fr, n}
+      nil -> if(inline_block_display?(styles["display"]), do: :intrinsic, else: nil)
+    end
+  end
+
   defp parse_flex_column_width(val, px_ratio) do
     case tokenize_css_value(val) do
       [grow] ->
-        case Float.parse(grow) do
-          {n, ""} when n > 0 -> {:fr, n}
-          _ -> :fill
-        end
+        flex_grow_or_fill(grow)
 
-      [_grow, _shrink, basis | _] ->
-        parse_column_width_token(basis, px_ratio)
+      [grow, _shrink] ->
+        flex_grow_or_fill(grow)
+
+      [grow, _shrink, basis | _] ->
+        parse_flex_triple_width(grow, basis, px_ratio)
 
       _ ->
         :fill
     end
+  end
+
+  defp parse_flex_triple_width(grow, basis, px_ratio) do
+    if auto_or_zero_basis?(basis) do
+      case parse_positive_float(grow) do
+        n when is_number(n) -> {:fr, n}
+        nil -> parse_column_width_token(basis, px_ratio)
+      end
+    else
+      parse_column_width_token(basis, px_ratio)
+    end
+  end
+
+  defp flex_grow_or_fill(grow) do
+    case parse_positive_float(grow) do
+      n when is_number(n) -> {:fr, n}
+      nil -> :fill
+    end
+  end
+
+  defp auto_or_zero_basis?(basis) when is_binary(basis) do
+    String.downcase(String.trim(basis)) in ["auto", "0", "0px", "0pt", "0%"]
+  end
+
+  defp parse_positive_float(nil), do: nil
+
+  defp parse_positive_float(val) when is_binary(val) do
+    case Float.parse(String.trim(val)) do
+      {n, ""} when n > 0 -> n
+      _ -> nil
+    end
+  end
+
+  defp parse_positive_length(down, px_ratio) do
+    case do_parse_length(down, 10.0, px_ratio) do
+      n when is_number(n) and n > 0 -> n * 1.0
+      _ -> nil
+    end
+  end
+
+  defp inline_block_display?(nil), do: false
+
+  defp inline_block_display?(display) when is_binary(display) do
+    display == "inline-block" or String.downcase(String.trim(display)) == "inline-block"
   end
 
   defp cons_flex_wrap(options, "wrap"), do: [{:flex_wrap, true} | options]
@@ -3574,6 +3708,12 @@ defmodule PaperForge.Import.CSS do
   defp cons_first_length(options, _key, nil, _px_ratio), do: options
 
   defp cons_first_length(options, key, value, px_ratio) do
+    maybe_cons(options, key, parse_first_length(value, px_ratio))
+  end
+
+  defp parse_first_length(nil, _px_ratio), do: nil
+
+  defp parse_first_length(value, px_ratio) do
     first =
       if :binary.match(value, " ") == :nomatch and :binary.match(value, "\t") == :nomatch do
         value
@@ -3581,7 +3721,85 @@ defmodule PaperForge.Import.CSS do
         value |> tokenize_css_value() |> List.first()
       end
 
-    maybe_cons(options, key, do_parse_length(first, 10.0, px_ratio))
+    do_parse_length(first, 10.0, px_ratio)
+  end
+
+  defp cons_border_radius(options, styles, px_ratio) do
+    case styles["border-radius"] do
+      nil -> cons_corner_border_radius(options, styles, px_ratio)
+      value -> cons_first_length(options, :border_radius, value, px_ratio)
+    end
+  end
+
+  defp cons_corner_border_radius(options, styles, px_ratio)
+       when is_map_key(styles, "border-top-left-radius") or
+              is_map_key(styles, "border-top-right-radius") or
+              is_map_key(styles, "border-bottom-right-radius") or
+              is_map_key(styles, "border-bottom-left-radius") do
+    radii =
+      @corner_radius_props
+      |> Enum.map(&parse_first_length(styles[&1], px_ratio))
+      |> Enum.filter(&(is_number(&1) and &1 > 0))
+
+    case radii do
+      [] -> options
+      list -> [{:border_radius, Enum.max(list)} | options]
+    end
+  end
+
+  defp cons_corner_border_radius(options, _styles, _px_ratio), do: options
+
+  defp cons_auto_margin_align(options, styles)
+       when is_map_key(styles, "margin") or is_map_key(styles, "margin-left") or
+              is_map_key(styles, "margin-right") do
+    {shorthand_left, shorthand_right} = parse_margin_horizontal_tokens(styles["margin"])
+    left_auto? = auto_token?(styles["margin-left"] || shorthand_left)
+    right_auto? = auto_token?(styles["margin-right"] || shorthand_right)
+
+    cond do
+      left_auto? and right_auto? -> [{:align, :center} | options]
+      left_auto? -> [{:align, :right} | options]
+      true -> options
+    end
+  end
+
+  defp cons_auto_margin_align(options, _styles), do: options
+
+  defp parse_margin_horizontal_tokens(nil), do: {nil, nil}
+
+  defp parse_margin_horizontal_tokens(value) when is_binary(value) do
+    case tokenize_css_value(value) do
+      [all] -> {all, all}
+      [_v, h] -> {h, h}
+      [_t, h, _b] -> {h, h}
+      [_t, r, _b, l | _] -> {l, r}
+      _ -> {nil, nil}
+    end
+  end
+
+  defp auto_token?(nil), do: false
+  defp auto_token?("auto"), do: true
+  defp auto_token?(val) when is_binary(val), do: String.downcase(String.trim(val)) == "auto"
+
+  defp cons_length_or_percent(options, _key, nil, _px_ratio), do: options
+
+  defp cons_length_or_percent(options, key, value, px_ratio) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    if String.ends_with?(trimmed, "%") do
+      case parse_bare_float(String.trim_trailing(trimmed, "%")) do
+        pct when is_number(pct) and pct > 0 -> [{key, {:percent, pct}} | options]
+        _ -> options
+      end
+    else
+      cons_length(options, key, trimmed, px_ratio)
+    end
+  end
+
+  defp cons_text_indent(options, nil, _font_size, _px_ratio), do: options
+
+  defp cons_text_indent(options, value, font_size, px_ratio) do
+    maybe_cons(options, :text_indent, do_parse_length(value, font_size || 10.0, px_ratio))
   end
 
   defp cons_line_height(options, nil, _font_size, _px_ratio), do: options
@@ -3614,11 +3832,7 @@ defmodule PaperForge.Import.CSS do
   end
 
   defp cons_box_width(options, nil, display, _px_ratio) when is_binary(display) do
-    if display == "inline-block" or String.downcase(String.trim(display)) == "inline-block" do
-      [{:width, :intrinsic} | options]
-    else
-      options
-    end
+    if inline_block_display?(display), do: [{:width, :intrinsic} | options], else: options
   end
 
   defp cons_box_width(options, nil, _display, _px_ratio), do: options

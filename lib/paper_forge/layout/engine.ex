@@ -156,6 +156,7 @@ defmodule PaperForge.Layout.Engine do
 
   defp validate_local_width!(:content, _width), do: :ok
   defp validate_local_width!(:intrinsic, _width), do: :ok
+  defp validate_local_width!(:fill, _width), do: :ok
 
   defp validate_local_width!({:percent, pct}, _width)
        when is_number(pct) and pct > 0 and pct <= 100,
@@ -1783,7 +1784,7 @@ defmodule PaperForge.Layout.Engine do
     Enum.reduce(children, state, &place_block/2)
   end
 
-  defp place_text_lines(block, lines, state) do
+  defp place_text_lines(block, lines, state, first_fragment? \\ true) do
     opts = block.options
     line_h = line_height(block)
     padding = Keyword.get(opts, :padding, 0)
@@ -1828,7 +1829,8 @@ defmodule PaperForge.Layout.Engine do
       block: block,
       y: state.cursor_y + space_before,
       height: height - space_before,
-      lines: visible
+      lines: visible,
+      first_fragment?: first_fragment?
     }
 
     state = add_fragment(%{state | cursor_y: state.cursor_y + space_before}, fragment)
@@ -1836,7 +1838,7 @@ defmodule PaperForge.Layout.Engine do
     if remaining == [] do
       state
     else
-      place_text_lines(block, remaining, next_page(state))
+      place_text_lines(block, remaining, next_page(state), false)
     end
   end
 
@@ -1915,12 +1917,7 @@ defmodule PaperForge.Layout.Engine do
   defp fragment_y(%{block: block, y: flow_y}),
     do: Keyword.get(block.options, :y, flow_y)
 
-  defp fragment_width(%{block: block}, page) do
-    case Keyword.get(block.options, :width, Page.content_width(page)) do
-      :content -> Page.content_width(page)
-      width -> width
-    end
-  end
+  defp fragment_width(%{block: block}, page), do: resolved_block_width(block, page)
 
   defp maybe_page_break_before(block, state) do
     state = apply_block_layout_options(block, state)
@@ -2091,17 +2088,68 @@ defmodule PaperForge.Layout.Engine do
   defp paragraph_lines(block, state) do
     padding = Keyword.get(block.options, :padding, 0)
     width = max(resolved_block_width(block, state.page) - padding * 2, 1)
+    white_space = Keyword.get(block.options, :white_space, :normal)
+    indent = resolve_text_indent(block.options)
 
-    if block.type == :rich_text do
-      rich_text_lines(block.content, block, width, state.document)
-    else
-      TextWrapper.wrap(
-        block_text(block),
-        width: width,
-        font: metric_font_for_block(block, state.document),
-        size: Keyword.get(block.options, :size, default_size(block)),
-        hyphenate: Keyword.get(block.options, :hyphenate, false)
-      )
+    cond do
+      block.type == :rich_text ->
+        effective_width = if white_space == :nowrap, do: 1.0e9, else: width
+        rich_text_lines(block.content, block, effective_width, state.document)
+
+      white_space == :nowrap ->
+        :binary.split(block_text(block), "\n", [:global])
+
+      indent > 0 ->
+        wrap_indented_text(
+          block_text(block),
+          width,
+          indent,
+          font: metric_font_for_block(block, state.document),
+          size: Keyword.get(block.options, :size, default_size(block)),
+          hyphenate: Keyword.get(block.options, :hyphenate, false)
+        )
+
+      true ->
+        TextWrapper.wrap(
+          block_text(block),
+          width: width,
+          font: metric_font_for_block(block, state.document),
+          size: Keyword.get(block.options, :size, default_size(block)),
+          hyphenate: Keyword.get(block.options, :hyphenate, false)
+        )
+    end
+  end
+
+  defp resolve_text_indent(opts) do
+    case Keyword.get(opts, :text_indent) do
+      indent when is_number(indent) and indent > 0 -> indent
+      _ -> 0
+    end
+  end
+
+  defp wrap_indented_text(text, width, indent, wrap_opts) do
+    case :binary.split(text, "\n") do
+      [first_para] ->
+        wrap_indented_paragraph(first_para, width, indent, wrap_opts)
+
+      [first_para, tail] ->
+        wrap_indented_paragraph(first_para, width, indent, wrap_opts) ++
+          TextWrapper.wrap(tail, Keyword.put(wrap_opts, :width, width))
+    end
+  end
+
+  defp wrap_indented_paragraph("", _width, _indent, _wrap_opts), do: [""]
+
+  defp wrap_indented_paragraph(paragraph, width, indent, wrap_opts) do
+    first_width = max(width - indent, 1)
+
+    case TextWrapper.wrap(paragraph, Keyword.put(wrap_opts, :width, first_width)) do
+      [single] ->
+        [single]
+
+      [first_line | rest] ->
+        remainder = Enum.join(rest, " ")
+        [first_line | TextWrapper.wrap(remainder, Keyword.put(wrap_opts, :width, width))]
     end
   end
 
@@ -2198,9 +2246,20 @@ defmodule PaperForge.Layout.Engine do
   end
 
   defp resolved_block_width(block, page) do
-    case Keyword.get(block.options, :width, Page.content_width(page)) do
-      :content -> Page.content_width(page)
-      width -> width
+    content_width = Page.content_width(page)
+
+    case Keyword.get(block.options, :width, content_width) do
+      value when value in [:content, :fill, :intrinsic] ->
+        content_width
+
+      {:percent, pct} when is_number(pct) and pct > 0 ->
+        min(content_width, content_width * pct / 100.0)
+
+      {:calc, pct, offset} when is_number(pct) and is_number(offset) ->
+        max(1.0, min(content_width, content_width * pct / 100.0 + offset))
+
+      width ->
+        width
     end
   end
 
@@ -2494,7 +2553,11 @@ defmodule PaperForge.Layout.Engine do
       y + padding,
       max(placement.width - padding * 2, 1),
       block,
-      document
+      document,
+      if(Map.get(placement, :first_fragment?, true),
+        do: resolve_text_indent(block.options),
+        else: 0
+      )
     )
     |> maybe_render_block_link(block, placement, y)
   end
@@ -2526,22 +2589,22 @@ defmodule PaperForge.Layout.Engine do
     decorated_height = line_count * line_h + padding * 2
 
     page = render_text_background(page, block, placement, y, decorated_height)
+    indent = if Map.get(placement, :first_fragment?, true), do: resolve_text_indent(opts), else: 0
 
-    page =
-      Page.text_box(page, text,
-        x: placement.x + padding,
-        y: y + padding + size,
-        width: max(placement.width - padding * 2, 1),
-        font: Keyword.get(opts, :font, document.default_font),
-        size: size,
-        line_height: line_h,
-        align: Keyword.get(opts, :align, :left),
-        color: Keyword.get(opts, :color, PaperForge.Color.black()),
-        weight: Keyword.get(opts, :weight, default_weight),
-        style: Keyword.get(opts, :style, :normal),
-        prewrapped_lines: lines
-      )
+    geom =
+      {placement.x + padding, y + padding + size, max(placement.width - padding * 2, 1), line_h}
 
+    text_box_opts = [
+      font: Keyword.get(opts, :font, document.default_font),
+      size: size,
+      line_height: line_h,
+      align: Keyword.get(opts, :align, :left),
+      color: Keyword.get(opts, :color, PaperForge.Color.black()),
+      weight: Keyword.get(opts, :weight, default_weight),
+      style: Keyword.get(opts, :style, :normal)
+    ]
+
+    page = render_text_box_lines(page, text, lines, geom, text_box_opts, indent)
     maybe_render_block_link(page, block, placement, y)
   end
 
@@ -2609,6 +2672,51 @@ defmodule PaperForge.Layout.Engine do
 
   defp render_placement(page, placement, context, document),
     do: render_special_placement(page, placement, context, document)
+
+  defp render_text_box_lines(page, _text, [first_line | rest_lines], geom, opts, indent)
+       when indent > 0 do
+    {box_x, box_y, box_width, line_h} = geom
+
+    page =
+      Page.text_box(
+        page,
+        first_line,
+        [
+          x: box_x + indent,
+          y: box_y,
+          width: max(box_width - indent, 1),
+          prewrapped_lines: [first_line]
+        ] ++ opts
+      )
+
+    if rest_lines == [] do
+      page
+    else
+      Page.text_box(
+        page,
+        Enum.join(rest_lines, "\n"),
+        [
+          x: box_x,
+          y: box_y + line_h,
+          width: box_width,
+          prewrapped_lines: rest_lines
+        ] ++ opts
+      )
+    end
+  end
+
+  defp render_text_box_lines(page, text, lines, {box_x, box_y, box_width, _line_h}, opts, _indent) do
+    Page.text_box(
+      page,
+      text,
+      [
+        x: box_x,
+        y: box_y,
+        width: box_width,
+        prewrapped_lines: lines
+      ] ++ opts
+    )
+  end
 
   defp render_table_placement(page, block, y, width, measured_rows, document) do
     layout = table_render_layout(page, block, y, width, measured_rows, document)
@@ -3552,16 +3660,21 @@ defmodule PaperForge.Layout.Engine do
     end
   end
 
-  defp render_rich_text_lines(page, lines, x, y, width, block, document) do
+  defp render_rich_text_lines(page, lines, x, y, width, block, document, indent) do
     lines
     |> Enum.with_index()
     |> Enum.reduce(page, fn {runs, line_index}, current ->
+      {line_x, line_w} =
+        if line_index == 0 and indent > 0,
+          do: {x + indent, max(width - indent, 1)},
+          else: {x, width}
+
       render_rich_text_line(
         current,
         runs,
-        x,
+        line_x,
         y + line_index * line_height(block),
-        width,
+        line_w,
         block,
         document
       )
