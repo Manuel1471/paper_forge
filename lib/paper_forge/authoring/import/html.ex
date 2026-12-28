@@ -15,6 +15,8 @@ defmodule PaperForge.Import.HTML do
   @container_tags ~w(div section article header footer main aside nav figure dl details)
   @inline_tags ~w(strong b em i u s del sup sub mark a span code small q cite abbr time)
   @ignored_tags ~w(style script head title meta link)
+  @header_margin_slots [{:top_left, :left}, {:top_center, :center}, {:top_right, :right}]
+  @footer_margin_slots [{:bottom_left, :left}, {:bottom_center, :center}, {:bottom_right, :right}]
   @font_face_extensions [".ttf", ".otf"]
   @document_option_keys [
     :compress,
@@ -237,14 +239,17 @@ defmodule PaperForge.Import.HTML do
   # -- DOM context enrichment (ancestors & element siblings) --
 
   defp enrich_nodes(nodes, ancestors) do
-    sibling_count = Enum.count(nodes, &element_node?/1)
+    {sibling_count, type_counts} = count_element_siblings(nodes)
 
-    {enriched_rev, _idx, _prev} =
-      Enum.reduce(nodes, {[], 0, []}, fn node, {acc, idx, prev_siblings} ->
+    {enriched_rev, _idx, _type_seen, _prev} =
+      Enum.reduce(nodes, {[], 0, %{}, []}, fn node, {acc, idx, type_seen, prev_siblings} ->
         if element_node?(node) do
           next_idx = idx + 1
+          type_idx = Map.get(type_seen, node.tag, 0) + 1
+          type_count = Map.fetch!(type_counts, node.tag)
+          next_type_seen = Map.put(type_seen, node.tag, type_idx)
           classes = Map.get(node, :classes, [])
-          summary = node_summary(node, classes, next_idx, sibling_count)
+          summary = node_summary(node, classes, next_idx, sibling_count, type_idx, type_count)
           children = enrich_nodes(node.children, [summary | ancestors])
 
           enriched =
@@ -252,28 +257,42 @@ defmodule PaperForge.Import.HTML do
             |> Map.put(:children, children)
             |> Map.put(:index, next_idx)
             |> Map.put(:sibling_count, sibling_count)
+            |> Map.put(:type_index, type_idx)
+            |> Map.put(:type_count, type_count)
             |> Map.put(:prev_siblings, prev_siblings)
             |> Map.put(:ancestors, ancestors)
 
-          {[enriched | acc], next_idx, [summary | prev_siblings]}
+          {[enriched | acc], next_idx, next_type_seen, [summary | prev_siblings]}
         else
-          {[node | acc], idx, prev_siblings}
+          {[node | acc], idx, type_seen, prev_siblings}
         end
       end)
 
     Enum.reverse(enriched_rev)
   end
 
+  defp count_element_siblings(nodes) do
+    Enum.reduce(nodes, {0, %{}}, fn node, {count, by_tag} ->
+      if element_node?(node) do
+        {count + 1, Map.update(by_tag, node.tag, 1, &(&1 + 1))}
+      else
+        {count, by_tag}
+      end
+    end)
+  end
+
   defp element_node?(%{tag: "#text"}), do: false
   defp element_node?(%{tag: tag}), do: tag not in @ignored_tags
 
-  defp node_summary(node, classes, index, sibling_count) do
+  defp node_summary(node, classes, index, sibling_count, type_index, type_count) do
     %{
       tag: node.tag,
       attrs: node.attrs,
       classes: classes,
       index: index,
       sibling_count: sibling_count,
+      type_index: type_index,
+      type_count: type_count,
       children_empty?: node_empty?(node)
     }
   end
@@ -289,42 +308,85 @@ defmodule PaperForge.Import.HTML do
 
   defp finalize_page_options(page_options, css_opts) do
     {margin_boxes, cleaned} = Keyword.pop(page_options, :page_margins_boxes)
+    {page_variants, cleaned} = Keyword.pop(cleaned, :page_variants)
     cleaned = Keyword.delete(cleaned, :font_faces)
+    base_boxes = if is_map(margin_boxes), do: margin_boxes, else: %{}
+    variants = if is_map(page_variants), do: page_variants, else: %{}
 
-    case margin_boxes do
-      boxes when is_map(boxes) and map_size(boxes) > 0 ->
-        cleaned
-        |> maybe_put_margin_band(
-          :header,
-          boxes,
-          [
-            {:top_left, :left},
-            {:top_center, :center},
-            {:top_right, :right}
-          ],
-          css_opts
-        )
-        |> maybe_put_margin_band(
-          :footer,
-          boxes,
-          [
-            {:bottom_left, :left},
-            {:bottom_center, :center},
-            {:bottom_right, :right}
-          ],
-          css_opts
-        )
-
-      _ ->
-        cleaned
+    if map_size(base_boxes) == 0 and map_size(variants) == 0 do
+      cleaned
+    else
+      cleaned
+      |> maybe_put_margin_band(:header, base_boxes, variants, @header_margin_slots, css_opts)
+      |> maybe_put_margin_band(:footer, base_boxes, variants, @footer_margin_slots, css_opts)
     end
   end
 
-  defp maybe_put_margin_band(options, kind, boxes, slots, css_opts) do
-    case extract_margin_entries(boxes, slots) do
+  defp maybe_put_margin_band(options, kind, base_boxes, variants, slots, css_opts)
+       when map_size(variants) == 0 do
+    case extract_margin_entries(base_boxes, slots) do
       [] -> options
       entries -> Keyword.put(options, kind, margin_band_renderer(kind, entries, css_opts))
     end
+  end
+
+  defp maybe_put_margin_band(options, kind, base_boxes, variants, slots, css_opts) do
+    if any_margin_band_entries?(base_boxes, variants, slots) do
+      renderer = variant_margin_band_renderer(kind, base_boxes, variants, slots, css_opts)
+      Keyword.put(options, kind, renderer)
+    else
+      options
+    end
+  end
+
+  defp any_margin_band_entries?(base_boxes, variants, slots) do
+    variant_boxes = Enum.map(Map.values(variants), &Map.get(&1, :page_margins_boxes, %{}))
+
+    Enum.any?([base_boxes | variant_boxes], fn boxes ->
+      is_map(boxes) and extract_margin_entries(boxes, slots) != []
+    end)
+  end
+
+  defp variant_margin_band_renderer(kind, base_boxes, variants, slots, css_opts) do
+    fn page, ctx ->
+      base_boxes
+      |> resolve_page_variant_boxes(variants, ctx.page_number)
+      |> extract_margin_entries(slots)
+      |> Enum.reduce(page, fn {align, entry}, acc ->
+        render_margin_box_entry(acc, kind, align, entry, ctx, css_opts)
+      end)
+    end
+  end
+
+  defp resolve_page_variant_boxes(base_boxes, variants, page_number) do
+    side = if rem(page_number, 2) == 0, do: :left, else: :right
+
+    base_boxes
+    |> merge_variant_boxes(variant_margin_boxes(variants, side))
+    |> maybe_merge_first_variant_boxes(variants, page_number)
+  end
+
+  defp maybe_merge_first_variant_boxes(boxes, variants, 1),
+    do: merge_variant_boxes(boxes, variant_margin_boxes(variants, :first))
+
+  defp maybe_merge_first_variant_boxes(boxes, _variants, _page_number), do: boxes
+
+  defp variant_margin_boxes(variants, key) do
+    case Map.get(variants, key) do
+      %{page_margins_boxes: boxes} when is_map(boxes) -> boxes
+      _ -> nil
+    end
+  end
+
+  defp merge_variant_boxes(acc_boxes, nil), do: acc_boxes
+
+  defp merge_variant_boxes(acc_boxes, variant_boxes) when is_map(variant_boxes) do
+    Map.merge(acc_boxes, variant_boxes, fn _key, base, override ->
+      %{
+        content: if(is_nil(override.content), do: base.content, else: override.content),
+        styles: Map.merge(base.styles, override.styles)
+      }
+    end)
   end
 
   defp extract_margin_entries(boxes, slots) do
@@ -545,7 +607,7 @@ defmodule PaperForge.Import.HTML do
       if needs_visual_wrapper?(styles) do
         box_opts =
           styles
-          |> CSS.to_box_options(ctx.css_opts)
+          |> box_options(ctx.css_opts)
           |> maybe_put_absolute_intrinsic(styles)
           |> Keyword.put_new(:padding, 0)
           |> Keyword.put_new(:gap, 0)
@@ -662,7 +724,7 @@ defmodule PaperForge.Import.HTML do
       if position_absolute?(styles) do
         box_opts =
           styles
-          |> CSS.to_box_options(ctx.css_opts)
+          |> box_options(ctx.css_opts)
           |> maybe_put_absolute_intrinsic(styles)
           |> Keyword.put_new(:padding, 0)
           |> Keyword.put_new(:gap, 0)
@@ -691,7 +753,7 @@ defmodule PaperForge.Import.HTML do
     if needs_visual_wrapper?(styles) do
       box_opts =
         styles
-        |> CSS.to_box_options(ctx.css_opts)
+        |> box_options(ctx.css_opts)
         |> maybe_put_absolute_intrinsic(styles)
         |> Keyword.put_new(:padding, 0)
         |> Keyword.put_new(:gap, 0)
@@ -776,6 +838,30 @@ defmodule PaperForge.Import.HTML do
       else: opts
   end
 
+  defp box_options(styles, css_opts) do
+    styles
+    |> CSS.to_box_options(css_opts)
+    |> resolve_box_background_image()
+  end
+
+  defp resolve_box_background_image(opts) do
+    case Keyword.fetch(opts, :background_image) do
+      {:ok, src} when is_binary(src) ->
+        decode_box_background_image(opts, src)
+
+      _ ->
+        opts
+    end
+  end
+
+  defp decode_box_background_image(opts, src) do
+    case decode_data_uri(String.trim(src)) do
+      :not_data_uri -> opts
+      {:image, bytes} -> Keyword.put(opts, :background_image, bytes)
+      _ -> Keyword.delete(opts, :background_image)
+    end
+  end
+
   # -- Native Box Model containers (flex, grid, box) --
 
   defp render_container(flow, node, ctx, styles, item_mode?) do
@@ -789,7 +875,7 @@ defmodule PaperForge.Import.HTML do
   defp render_flex_container(flow, node, ctx, styles, item_mode?) do
     box_opts =
       styles
-      |> CSS.to_box_options(ctx.css_opts)
+      |> box_options(ctx.css_opts)
       |> maybe_strip_width(item_mode?)
       |> Keyword.put_new(:padding, 0)
       |> Keyword.put_new(:gap, 0)
@@ -818,7 +904,8 @@ defmodule PaperForge.Import.HTML do
 
     grid_opts =
       styles
-      |> CSS.to_box_options(ctx.css_opts)
+      |> box_options(ctx.css_opts)
+      |> normalize_grid_areas_for_visual()
       |> maybe_strip_width(item_mode?)
       |> Keyword.put(:columns, columns)
       |> Keyword.put_new(:padding, 0)
@@ -829,13 +916,32 @@ defmodule PaperForge.Import.HTML do
     {Flow.visual(flow, :block_grid, children_flow, grid_opts), next_ctx}
   end
 
+  defp normalize_grid_areas_for_visual(opts) do
+    case Keyword.fetch(opts, :grid_areas) do
+      {:ok, areas} when is_map(areas) and map_size(areas) > 0 ->
+        normalized =
+          Map.new(areas, fn
+            {name, {r, c, rs, cs}} when is_integer(r) and r >= 1 and is_integer(c) and c >= 1 ->
+              {name, {r - 1, c - 1, rs, cs}}
+
+            other ->
+              other
+          end)
+
+        Keyword.put(opts, :grid_areas, normalized)
+
+      _ ->
+        opts
+    end
+  end
+
   defp render_block_container(flow, node, ctx, styles, {item_mode?, strip_width?}) do
     cond do
       CSS.has_box_styling?(styles) or position_absolute?(styles) or
           inline_block?(styles) ->
         box_opts =
           styles
-          |> CSS.to_box_options(ctx.css_opts)
+          |> box_options(ctx.css_opts)
           |> maybe_put_absolute_intrinsic(styles)
           |> maybe_put_inline_block_align(styles)
           |> maybe_strip_width(strip_width?)
@@ -849,7 +955,7 @@ defmodule PaperForge.Import.HTML do
       item_mode? ->
         col_opts =
           styles
-          |> CSS.to_box_options(ctx.css_opts)
+          |> box_options(ctx.css_opts)
           |> maybe_strip_width(strip_width?)
           |> Keyword.put_new(:padding, 0)
           |> Keyword.put_new(:gap, 2)
@@ -1094,7 +1200,7 @@ defmodule PaperForge.Import.HTML do
     if CSS.has_box_styling?(p_styles) or position_absolute?(p_styles) do
       box_opts =
         p_styles
-        |> CSS.to_box_options(css_opts)
+        |> box_options(css_opts)
         |> maybe_put_absolute_intrinsic(p_styles)
         |> Keyword.put_new(:padding, 0)
         |> Keyword.put_new(:gap, 0)

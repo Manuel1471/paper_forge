@@ -2097,7 +2097,10 @@ defmodule PaperForge.Layout.Engine do
         rich_text_lines(block.content, block, effective_width, state.document)
 
       white_space == :nowrap ->
-        :binary.split(block_text(block), "\n", [:global])
+        block
+        |> block_text()
+        |> :binary.split("\n", [:global])
+        |> maybe_ellipsize_nowrap_lines(block, width, state.document)
 
       indent > 0 ->
         wrap_indented_text(
@@ -2124,6 +2127,54 @@ defmodule PaperForge.Layout.Engine do
     case Keyword.get(opts, :text_indent) do
       indent when is_number(indent) and indent > 0 -> indent
       _ -> 0
+    end
+  end
+
+  defp resolve_word_spacing(opts) do
+    case Keyword.get(opts, :word_spacing) do
+      spacing when is_number(spacing) and spacing > 0 -> spacing
+      _ -> 0
+    end
+  end
+
+  defp maybe_ellipsize_nowrap_lines(lines, block, width, document) do
+    if Keyword.get(block.options, :text_overflow) == :ellipsis do
+      font = metric_font_for_block(block, document)
+      size = Keyword.get(block.options, :size, default_size(block))
+      Enum.map(lines, &ellipsize_nowrap_line(&1, width, font, size))
+    else
+      lines
+    end
+  end
+
+  defp ellipsize_nowrap_line(line, width, font, size) do
+    if TextMetrics.width(line, font: font, size: size) <= width do
+      line
+    else
+      ellipsis = "..."
+      ellipsis_w = TextMetrics.width(ellipsis, font: font, size: size)
+      target_w = max(width - ellipsis_w, 0)
+      graphemes = String.graphemes(line)
+      fit_count = binary_search_prefix(graphemes, 0, length(graphemes), target_w, font, size)
+
+      prefix =
+        graphemes |> Enum.take(fit_count) |> IO.iodata_to_binary() |> String.trim_trailing()
+
+      prefix <> ellipsis
+    end
+  end
+
+  defp binary_search_prefix(_graphemes, low, high, _target_w, _font, _size) when low >= high,
+    do: low
+
+  defp binary_search_prefix(graphemes, low, high, target_w, font, size) do
+    mid = div(low + high + 1, 2)
+    prefix = graphemes |> Enum.take(mid) |> IO.iodata_to_binary()
+
+    if TextMetrics.width(prefix, font: font, size: size) <= target_w do
+      binary_search_prefix(graphemes, mid, high, target_w, font, size)
+    else
+      binary_search_prefix(graphemes, low, mid - 1, target_w, font, size)
     end
   end
 
@@ -2604,7 +2655,8 @@ defmodule PaperForge.Layout.Engine do
       style: Keyword.get(opts, :style, :normal)
     ]
 
-    page = render_text_box_lines(page, text, lines, geom, text_box_opts, indent)
+    word_spacing = resolve_word_spacing(opts)
+    page = render_text_box_lines(page, text, lines, geom, text_box_opts, indent, word_spacing)
     maybe_render_block_link(page, block, placement, y)
   end
 
@@ -2673,48 +2725,63 @@ defmodule PaperForge.Layout.Engine do
   defp render_placement(page, placement, context, document),
     do: render_special_placement(page, placement, context, document)
 
-  defp render_text_box_lines(page, _text, [first_line | rest_lines], geom, opts, indent)
+  defp render_text_box_lines(
+         page,
+         _text,
+         [first_line | rest_lines],
+         geom,
+         opts,
+         indent,
+         word_spacing
+       )
        when indent > 0 do
     {box_x, box_y, box_width, line_h} = geom
 
     page =
-      Page.text_box(
+      emit_engine_text_box(
         page,
         first_line,
-        [
-          x: box_x + indent,
-          y: box_y,
-          width: max(box_width - indent, 1),
-          prewrapped_lines: [first_line]
-        ] ++ opts
+        [first_line],
+        {box_x + indent, box_y, max(box_width - indent, 1)},
+        opts,
+        word_spacing
       )
 
     if rest_lines == [] do
       page
     else
-      Page.text_box(
+      emit_engine_text_box(
         page,
         Enum.join(rest_lines, "\n"),
-        [
-          x: box_x,
-          y: box_y + line_h,
-          width: box_width,
-          prewrapped_lines: rest_lines
-        ] ++ opts
+        rest_lines,
+        {box_x, box_y + line_h, box_width},
+        opts,
+        word_spacing
       )
     end
   end
 
-  defp render_text_box_lines(page, text, lines, {box_x, box_y, box_width, _line_h}, opts, _indent) do
+  defp render_text_box_lines(
+         page,
+         text,
+         lines,
+         {box_x, box_y, box_width, _line_h},
+         opts,
+         _indent,
+         word_spacing
+       ) do
+    emit_engine_text_box(page, text, lines, {box_x, box_y, box_width}, opts, word_spacing)
+  end
+
+  defp emit_engine_text_box(page, text, lines, {x, y, width}, opts, 0) do
+    Page.text_box(page, text, [x: x, y: y, width: width, prewrapped_lines: lines] ++ opts)
+  end
+
+  defp emit_engine_text_box(page, _text, lines, {x, y, width}, opts, word_spacing) do
     Page.text_box(
       page,
-      text,
-      [
-        x: box_x,
-        y: box_y,
-        width: box_width,
-        prewrapped_lines: lines
-      ] ++ opts
+      Enum.join(lines, "\n"),
+      [x: x, y: y, width: width, white_space: :nowrap, word_spacing: word_spacing] ++ opts
     )
   end
 

@@ -1,6 +1,7 @@
 defmodule PaperForge.Layout.Visual do
   @moduledoc false
   alias PaperForge.{Color, Document, FontRegistry, Page, TextMetrics}
+  alias PaperForge.Graphics.Path
   alias PaperForge.Layout.{Block, Engine}
 
   @kinds [
@@ -19,9 +20,24 @@ defmodule PaperForge.Layout.Visual do
 
   @justify_modes [:start, :center, :end, :space_between, :space_around, :space_evenly]
   @border_styles [:solid, :dashed, :dotted]
+  @background_sizes [:cover, :contain, :auto, :fill]
+  @background_positions [
+    :center,
+    :top,
+    :bottom,
+    :left,
+    :right,
+    :top_left,
+    :top_center,
+    :top_right,
+    :center_left,
+    :center_right,
+    :bottom_left,
+    :bottom_center,
+    :bottom_right
+  ]
   @nonnegative_style_keys [
     :border_width,
-    :border_radius,
     :space_after,
     :space_before,
     :margin_top,
@@ -309,11 +325,37 @@ defmodule PaperForge.Layout.Visual do
     {start_x, step_gap} = row_x_and_gap(justify, width, widths, gap, count)
     alignment = Map.get(opts_map, :valign, :top)
 
+    grid = %{
+      count: count,
+      widths: widths,
+      start_x: start_x,
+      step_gap: step_gap,
+      gap: gap,
+      alignment: alignment
+    }
+
+    if use_2d_grid?(kind, children, opts_map) do
+      row_gap = nonnegative!(Map.get(opts_map, :row_gap, gap), :row_gap)
+      contents_2d_grid(children, Map.put(grid, :row_gap, row_gap), opts_map, doc)
+    else
+      contents_1d_grid(kind, children, grid, doc)
+    end
+  end
+
+  defp use_2d_grid?(:block_grid, children, opts_map) do
+    not is_nil(Map.get(opts_map, :grid_areas)) or
+      not is_nil(Map.get(opts_map, :row_heights)) or
+      Enum.any?(children, &has_grid_row_span?/1)
+  end
+
+  defp use_2d_grid?(_kind, _children, _opts_map), do: false
+
+  defp contents_1d_grid(kind, children, grid, doc) do
     grid_rows =
       if kind == :block_grid and Enum.any?(children, &has_grid_col_span?/1) do
-        pack_spanned_grid_rows(children, count, widths, start_x, step_gap)
+        pack_spanned_grid_rows(children, grid.count, grid.widths, grid.start_x, grid.step_gap)
       else
-        pack_uniform_grid_rows(children, count, widths, start_x, step_gap)
+        pack_uniform_grid_rows(children, grid.count, grid.widths, grid.start_x, grid.step_gap)
       end
 
     {rows, height} =
@@ -333,11 +375,265 @@ defmodule PaperForge.Layout.Visual do
           end)
 
         row_height = cells |> Enum.map(& &1.height) |> Enum.max(fn -> 0 end)
-        aligned = Enum.map(cells, &align_cell(&1, alignment, y, row_height))
-        {aligned, y + row_height + gap}
+        aligned = Enum.map(cells, &align_cell(&1, grid.alignment, y, row_height))
+        {aligned, y + row_height + grid.gap}
       end)
 
-    {List.flatten(rows), max(height - gap, 0)}
+    {List.flatten(rows), max(height - grid.gap, 0)}
+  end
+
+  defp has_grid_row_span?(child) do
+    case Keyword.get(child.options, :grid_row_span, 1) do
+      span when is_integer(span) and span > 1 -> true
+      _ -> false
+    end
+  end
+
+  defp contents_2d_grid(children, grid, opts_map, doc) do
+    {col_xs_list, _} =
+      Enum.map_reduce(grid.widths, grid.start_x, fn w, x -> {x, x + w + grid.step_gap} end)
+
+    col_x = List.to_tuple(col_xs_list)
+    area_map = parse_grid_areas(Map.get(opts_map, :grid_areas), grid.count)
+    placed = place_2d_children(children, grid.count, area_map)
+
+    measured =
+      Enum.map(placed, fn {child, row, col, row_span, col_span} ->
+        x = elem(col_x, col)
+
+        w =
+          (grid.widths |> Enum.slice(col, col_span) |> Enum.sum()) +
+            (col_span - 1) * grid.step_gap
+
+        {placements, h} = Engine.measure_fragment([child], w, doc)
+
+        %{
+          row: row,
+          col: col,
+          row_span: row_span,
+          col_span: col_span,
+          x: x,
+          width: w,
+          height: h,
+          placements: placements,
+          align_self: Keyword.get(child.options, :align_self)
+        }
+      end)
+
+    row_heights = compute_2d_row_heights(measured, Map.get(opts_map, :row_heights), grid.row_gap)
+
+    {row_ys_list, total_y} =
+      Enum.map_reduce(row_heights, 0, fn rh, y -> {y, y + rh + grid.row_gap} end)
+
+    row_hs = List.to_tuple(row_heights)
+    row_ys = List.to_tuple(row_ys_list)
+
+    cells =
+      Enum.map(measured, fn item ->
+        cell_y = elem(row_ys, item.row)
+        span_h = spanned_row_height(row_hs, item.row, item.row_span, grid.row_gap)
+
+        cell = %{
+          x: item.x,
+          y: cell_y,
+          width: item.width,
+          height: item.height,
+          placements: item.placements,
+          align_self: item.align_self
+        }
+
+        align_cell(cell, grid.alignment, cell_y, span_h)
+      end)
+
+    {cells, max(total_y - grid.row_gap, 0)}
+  end
+
+  defp parse_grid_areas(nil, _count), do: %{}
+
+  defp parse_grid_areas(%{} = area_map, count) do
+    Map.new(area_map, fn {name, slot} ->
+      {to_string(name), normalize_area_slot!(slot, count)}
+    end)
+  end
+
+  defp parse_grid_areas(rows, count) when is_list(rows) do
+    rows
+    |> Enum.with_index()
+    |> Enum.reduce(%{}, fn {row_spec, r}, acc ->
+      tokens = tokenize_area_row(row_spec)
+
+      tokens
+      |> Enum.with_index()
+      |> Enum.reduce(acc, fn {token, c}, inner ->
+        record_area_cell(inner, token, r, c, count)
+      end)
+    end)
+    |> Map.new(fn {name, {min_r, min_c, max_r, max_c}} ->
+      {name, {min_r, min_c, max_r - min_r + 1, max_c - min_c + 1}}
+    end)
+  end
+
+  defp tokenize_area_row(row) when is_binary(row), do: String.split(row, ~r/\s+/, trim: true)
+  defp tokenize_area_row(row) when is_list(row), do: row
+
+  defp record_area_cell(acc, token, _r, _c, _count) when token in [nil, ".", :empty], do: acc
+  defp record_area_cell(acc, _token, _r, c, count) when c >= count, do: acc
+
+  defp record_area_cell(acc, token, r, c, _count) do
+    key = to_string(token)
+
+    Map.update(acc, key, {r, c, r, c}, fn {min_r, min_c, max_r, max_c} ->
+      {min(min_r, r), min(min_c, c), max(max_r, r), max(max_c, c)}
+    end)
+  end
+
+  defp normalize_area_slot!({r, c, rs, cs}, count)
+       when is_integer(r) and r >= 0 and is_integer(c) and c >= 0 and is_integer(rs) and rs > 0 and
+              is_integer(cs) and cs > 0 do
+    clamped_c = min(c, count - 1)
+    {r, clamped_c, rs, min(cs, count - clamped_c)}
+  end
+
+  defp normalize_area_slot!(%{row: r, col: c} = slot, count) do
+    rs = Map.get(slot, :row_span, 1)
+    cs = Map.get(slot, :col_span, 1)
+    normalize_area_slot!({r, c, rs, cs}, count)
+  end
+
+  defp normalize_area_slot!(other, _count),
+    do: raise(ArgumentError, "invalid grid_areas slot: #{inspect(other)}")
+
+  defp place_2d_children(children, count, area_map) do
+    {area_placed, flow_children, occupied} =
+      Enum.reduce(children, {[], [], MapSet.new()}, fn child, {placed, flow, occ} ->
+        case lookup_grid_area(child, area_map) do
+          {:ok, {r, c, rs, cs}} ->
+            {[{child, r, c, rs, cs} | placed], flow, mark_occupied(occ, r, c, rs, cs)}
+
+          :none ->
+            {placed, [child | flow], occ}
+        end
+      end)
+
+    {flow_placed, _occ, _cursor} =
+      flow_children
+      |> Enum.reverse()
+      |> Enum.reduce({[], occupied, {0, 0}}, fn child, {acc, occ, cursor} ->
+        col_span = normalize_grid_col_span(Keyword.get(child.options, :grid_col_span, 1), count)
+        row_span = normalize_grid_row_span(Keyword.get(child.options, :grid_row_span, 1))
+        {r, c} = find_free_2d_slot(occ, cursor, row_span, col_span, count)
+        next_occ = mark_occupied(occ, r, c, row_span, col_span)
+        next_cursor = advance_2d_cursor(r, c + col_span, count)
+        {[{child, r, c, row_span, col_span} | acc], next_occ, next_cursor}
+      end)
+
+    Enum.reverse(area_placed) ++ Enum.reverse(flow_placed)
+  end
+
+  defp lookup_grid_area(_child, area_map) when map_size(area_map) == 0, do: :none
+
+  defp lookup_grid_area(child, area_map) do
+    case Keyword.get(child.options, :grid_area) do
+      nil -> :none
+      name -> Map.fetch(area_map, to_string(name)) |> normalize_area_lookup()
+    end
+  end
+
+  defp normalize_area_lookup({:ok, slot}), do: {:ok, slot}
+  defp normalize_area_lookup(:error), do: :none
+
+  defp normalize_grid_row_span(span) when is_integer(span) and span > 0, do: span
+  defp normalize_grid_row_span(_span), do: 1
+
+  defp find_free_2d_slot(occupied, {r, c}, row_span, col_span, count) do
+    cond do
+      c + col_span > count ->
+        find_free_2d_slot(occupied, {r + 1, 0}, row_span, col_span, count)
+
+      slot_free?(occupied, r, c, row_span, col_span) ->
+        {r, c}
+
+      true ->
+        find_free_2d_slot(occupied, advance_2d_cursor(r, c + 1, count), row_span, col_span, count)
+    end
+  end
+
+  defp slot_free?(occupied, r, c, row_span, col_span) do
+    not Enum.any?(r..(r + row_span - 1), fn rr ->
+      Enum.any?(c..(c + col_span - 1), &MapSet.member?(occupied, {rr, &1}))
+    end)
+  end
+
+  defp mark_occupied(occupied, r, c, row_span, col_span) do
+    Enum.reduce(r..(r + row_span - 1), occupied, fn rr, acc ->
+      Enum.reduce(c..(c + col_span - 1), acc, &MapSet.put(&2, {rr, &1}))
+    end)
+  end
+
+  defp advance_2d_cursor(r, c, count) when c >= count, do: {r + 1, 0}
+  defp advance_2d_cursor(r, c, _count), do: {r, c}
+
+  defp compute_2d_row_heights([], nil, _row_gap), do: []
+
+  defp compute_2d_row_heights(measured, spec, row_gap) do
+    spec_list = if is_list(spec), do: spec, else: []
+    max_row_end = measured |> Enum.map(&(&1.row + &1.row_span)) |> Enum.max(fn -> 0 end)
+    total_rows = max(max_row_end, length(spec_list))
+
+    if total_rows == 0 do
+      []
+    else
+      {singles, multis} = Enum.split_with(measured, &(&1.row_span == 1))
+
+      total_rows
+      |> initial_2d_row_heights(spec_list)
+      |> apply_single_row_heights(singles)
+      |> apply_multi_row_heights(multis, row_gap)
+    end
+  end
+
+  defp initial_2d_row_heights(total_rows, spec_list) do
+    Enum.map(0..(total_rows - 1), fn r ->
+      case Enum.at(spec_list, r, :auto) do
+        h when is_number(h) -> h
+        _ -> 0
+      end
+    end)
+  end
+
+  defp apply_single_row_heights(base, singles) do
+    Enum.reduce(singles, base, fn item, heights ->
+      List.update_at(heights, item.row, &max(&1, item.height))
+    end)
+  end
+
+  defp apply_multi_row_heights(heights, multis, row_gap) do
+    Enum.reduce(multis, heights, &expand_spanned_rows(&1, &2, row_gap))
+  end
+
+  defp expand_spanned_rows(item, heights, row_gap) do
+    current =
+      (heights |> Enum.slice(item.row, item.row_span) |> Enum.sum()) +
+        (item.row_span - 1) * row_gap
+
+    if item.height > current do
+      extra = (item.height - current) / item.row_span
+
+      Enum.reduce(item.row..(item.row + item.row_span - 1), heights, fn r, acc ->
+        List.update_at(acc, r, &(&1 + extra))
+      end)
+    else
+      heights
+    end
+  end
+
+  defp spanned_row_height(row_hs, row, row_span, row_gap) do
+    sum =
+      row..(row + row_span - 1)
+      |> Enum.map(&elem(row_hs, &1))
+      |> Enum.sum()
+
+    sum + (row_span - 1) * row_gap
   end
 
   defp has_grid_col_span?(child) do
@@ -526,6 +822,21 @@ defmodule PaperForge.Layout.Visual do
         _ -> opts_to_map(plan.options)
       end
 
+    rotate = Map.get(opts_map, :rotate, 0)
+
+    if is_number(rotate) and rotate != 0 do
+      cx = x + plan.width / 2
+      cy = y + plan.height / 2
+
+      Page.rotate(page, rotate, cx, cy, fn rotated ->
+        render_unrotated(rotated, plan, x, y, opts_map, document)
+      end)
+    else
+      render_unrotated(page, plan, x, y, opts_map, document)
+    end
+  end
+
+  defp render_unrotated(page, plan, x, y, opts_map, document) do
     extended? =
       case plan do
         %{extended_decoration: flag} -> flag
@@ -566,7 +877,16 @@ defmodule PaperForge.Layout.Visual do
       clip_y = y + pad_top
       clip_w = max(plan.width - pad_left - pad_right, 0)
       clip_h = max(plan.height - pad_top - pad_bottom, 0)
-      radius = max(Map.get(opts_map, :border_radius, 0) - min(pad_left, pad_top), 0)
+
+      radius =
+        inset_radius(
+          Map.get(opts_map, :border_radius, 0),
+          pad_top,
+          pad_right,
+          pad_bottom,
+          pad_left
+        )
+
       clip_path = rounded_path(clip_x, clip_y, clip_w, clip_h, radius)
 
       Page.clip(page, clip_path, fn clipped ->
@@ -575,6 +895,19 @@ defmodule PaperForge.Layout.Visual do
     else
       render_plan_items(page, plan.items, x + pad_left, y + pad_top, document)
     end
+  end
+
+  defp inset_radius(radius, pad_top, _pad_right, _pad_bottom, pad_left) when is_number(radius) do
+    max(radius - min(pad_left, pad_top), 0)
+  end
+
+  defp inset_radius({tl, tr, br, bl}, pad_top, pad_right, pad_bottom, pad_left) do
+    {
+      max(tl - min(pad_left, pad_top), 0),
+      max(tr - min(pad_right, pad_top), 0),
+      max(br - min(pad_right, pad_bottom), 0),
+      max(bl - min(pad_left, pad_bottom), 0)
+    }
   end
 
   defp render_plan_items(page, items, base_x, base_y, document) do
@@ -757,21 +1090,7 @@ defmodule PaperForge.Layout.Visual do
   end
 
   def rounded_path(x, y, w, h, radius) do
-    r = min(max(radius, 0), min(w, h) / 2)
-    k = r * 0.5522847498
-
-    [
-      {:move_to, x + r, y},
-      {:line_to, x + w - r, y},
-      {:curve_to, x + w - r + k, y, x + w, y + r - k, x + w, y + r},
-      {:line_to, x + w, y + h - r},
-      {:curve_to, x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h},
-      {:line_to, x + r, y + h},
-      {:curve_to, x + r - k, y + h, x, y + h - r + k, x, y + h - r},
-      {:line_to, x, y + r},
-      {:curve_to, x, y + r - k, x + r - k, y, x + r, y},
-      :close
-    ]
+    Path.rounded_rect(x, y, w, h, radius)
   end
 
   defp ellipse_path(x, y, w, h) do
@@ -807,6 +1126,72 @@ defmodule PaperForge.Layout.Visual do
 
   defp validate_style_entry!({key, value}) when key in @nonnegative_style_keys,
     do: nonnegative!(value, key)
+
+  defp validate_style_entry!({:border_radius, value}) when is_number(value) and value >= 0,
+    do: :ok
+
+  defp validate_style_entry!({:border_radius, {tl, tr, br, bl}})
+       when is_number(tl) and tl >= 0 and is_number(tr) and tr >= 0 and is_number(br) and br >= 0 and
+              is_number(bl) and bl >= 0,
+       do: :ok
+
+  defp validate_style_entry!({:border_radius, _}),
+    do:
+      raise(
+        ArgumentError,
+        "border_radius must be a nonnegative number or {tl, tr, br, bl} tuple"
+      )
+
+  defp validate_style_entry!({:rotate, nil}), do: :ok
+  defp validate_style_entry!({:rotate, value}) when is_number(value), do: :ok
+  defp validate_style_entry!({:rotate, _}), do: raise(ArgumentError, "rotate must be a number")
+
+  defp validate_style_entry!({:background_image, nil}), do: :ok
+
+  defp validate_style_entry!({:background_image, value})
+       when is_binary(value) and byte_size(value) > 0,
+       do: :ok
+
+  defp validate_style_entry!({:background_image, _}),
+    do: raise(ArgumentError, "background_image must be a non-empty binary or file path")
+
+  defp validate_style_entry!({:background_size, nil}), do: :ok
+
+  defp validate_style_entry!({:background_size, value}) when value in @background_sizes, do: :ok
+
+  defp validate_style_entry!({:background_size, _}),
+    do: raise(ArgumentError, "invalid visual background_size")
+
+  defp validate_style_entry!({:background_position, nil}), do: :ok
+
+  defp validate_style_entry!({:background_position, value}) when value in @background_positions,
+    do: :ok
+
+  defp validate_style_entry!({:background_position, {fx, fy}})
+       when is_number(fx) and fx >= 0 and fx <= 1 and is_number(fy) and fy >= 0 and fy <= 1,
+       do: :ok
+
+  defp validate_style_entry!({:background_position, _}),
+    do: raise(ArgumentError, "invalid visual background_position")
+
+  defp validate_style_entry!({:row_heights, nil}), do: :ok
+
+  defp validate_style_entry!({:row_heights, list}) when is_list(list) do
+    Enum.each(list, fn
+      :auto -> :ok
+      h when is_number(h) and h > 0 -> :ok
+      _ -> raise ArgumentError, "row_heights entries must be :auto or positive numbers"
+    end)
+  end
+
+  defp validate_style_entry!({:row_heights, _}),
+    do: raise(ArgumentError, "row_heights must be a list of :auto or positive numbers")
+
+  defp validate_style_entry!({:grid_areas, nil}), do: :ok
+  defp validate_style_entry!({:grid_areas, areas}) when is_list(areas) or is_map(areas), do: :ok
+
+  defp validate_style_entry!({:grid_areas, _}),
+    do: raise(ArgumentError, "grid_areas must be a list of row templates or a map of area slots")
 
   defp validate_style_entry!({:align, value}) when value in [:left, :center, :right], do: :ok
   defp validate_style_entry!({:align, _}), do: raise(ArgumentError, "invalid visual alignment")
@@ -1044,6 +1429,7 @@ defmodule PaperForge.Layout.Visual do
       Map.get(opts_map, :opacity, 1.0) < 1.0 or
       not is_nil(Map.get(opts_map, :shadow)) or
       not is_nil(Map.get(opts_map, :background_gradient)) or
+      not is_nil(Map.get(opts_map, :background_image)) or
       not is_nil(Map.get(opts_map, :border_top)) or
       not is_nil(Map.get(opts_map, :border_right)) or
       not is_nil(Map.get(opts_map, :border_bottom)) or
@@ -1057,8 +1443,56 @@ defmodule PaperForge.Layout.Visual do
     page
     |> maybe_draw_shadow(x, y, width, height, radius, opts_map)
     |> draw_box_background(x, y, width, height, radius, opacity, opts_map)
+    |> maybe_draw_background_image(x, y, width, height, radius, opts_map)
     |> draw_box_borders(x, y, width, height, radius, opacity, opts_map)
   end
+
+  defp maybe_draw_background_image(page, x, y, width, height, radius, opts_map) do
+    case Map.get(opts_map, :background_image) do
+      nil ->
+        page
+
+      source ->
+        fit = background_size_to_fit(Map.get(opts_map, :background_size, :cover))
+
+        focal_point =
+          background_position_to_focal(Map.get(opts_map, :background_position, :center))
+
+        path = rounded_path(x, y, width, height, radius)
+
+        Page.clip(page, path, fn clipped ->
+          Page.image(clipped, source,
+            x: x,
+            y: y,
+            width: width,
+            height: height,
+            fit: fit,
+            focal_point: focal_point
+          )
+        end)
+    end
+  end
+
+  defp background_size_to_fit(:cover), do: :cover
+  defp background_size_to_fit(:contain), do: :contain
+  defp background_size_to_fit(:fill), do: :fill
+  defp background_size_to_fit(_other), do: :contain
+
+  defp background_position_to_focal({fx, fy}), do: {fx, fy}
+  defp background_position_to_focal(:center), do: {0.5, 0.5}
+  defp background_position_to_focal(:top), do: {0.5, 0.0}
+  defp background_position_to_focal(:top_center), do: {0.5, 0.0}
+  defp background_position_to_focal(:bottom), do: {0.5, 1.0}
+  defp background_position_to_focal(:bottom_center), do: {0.5, 1.0}
+  defp background_position_to_focal(:left), do: {0.0, 0.5}
+  defp background_position_to_focal(:center_left), do: {0.0, 0.5}
+  defp background_position_to_focal(:right), do: {1.0, 0.5}
+  defp background_position_to_focal(:center_right), do: {1.0, 0.5}
+  defp background_position_to_focal(:top_left), do: {0.0, 0.0}
+  defp background_position_to_focal(:top_right), do: {1.0, 0.0}
+  defp background_position_to_focal(:bottom_left), do: {0.0, 1.0}
+  defp background_position_to_focal(:bottom_right), do: {1.0, 1.0}
+  defp background_position_to_focal(_other), do: {0.5, 0.5}
 
   defp maybe_draw_shadow(page, x, y, width, height, radius, opts_map) do
     case Map.get(opts_map, :shadow) do
@@ -1106,7 +1540,13 @@ defmodule PaperForge.Layout.Visual do
     end
   end
 
-  defp draw_gradient_fill(page, {x, y, width, height}, radius, {from_c, to_c, direction}, opacity) do
+  defp draw_gradient_fill(
+         page,
+         {x, y, width, height},
+         radius,
+         {:linear_2stop, from_c, to_c, direction},
+         opacity
+       ) do
     path = rounded_path(x, y, width, height, radius)
 
     Page.clip(page, path, fn clipped ->
@@ -1128,6 +1568,130 @@ defmodule PaperForge.Layout.Visual do
         )
       end)
     end)
+  end
+
+  defp draw_gradient_fill(
+         page,
+         {x, y, width, height},
+         radius,
+         {:linear_stops, stops, direction},
+         opacity
+       ) do
+    path = rounded_path(x, y, width, height, radius)
+    steps = max(@gradient_steps, length(stops) * 12)
+
+    Page.clip(page, path, fn clipped ->
+      Enum.reduce(0..(steps - 1), clipped, fn i, acc ->
+        t = i / (steps - 1)
+        band_color = stops |> interpolate_stops(t) |> apply_opacity(opacity)
+        {bx, by, bw, bh} = gradient_band_rect(direction, x, y, width, height, i, steps)
+
+        Page.rectangle(acc,
+          x: bx,
+          y: by,
+          width: bw,
+          height: bh,
+          fill: true,
+          fill_color: band_color,
+          stroke: false
+        )
+      end)
+    end)
+  end
+
+  defp draw_gradient_fill(
+         page,
+         {x, y, width, height},
+         radius,
+         {:linear_angle, stops, angle},
+         opacity
+       ) do
+    path = rounded_path(x, y, width, height, radius)
+    steps = max(@gradient_steps, length(stops) * 12)
+    rad = angle * :math.pi() / 180.0
+    dx = :math.sin(rad)
+    dy = -:math.cos(rad)
+    cx = x + width / 2
+    cy = y + height / 2
+    half_len = (abs(width * dx) + abs(height * dy)) / 2
+    half_perp = (abs(width * dy) + abs(height * dx)) / 2 + 1.0
+    step_len = 2 * half_len / steps
+
+    Page.clip(page, path, fn clipped ->
+      Enum.reduce(0..(steps - 1), clipped, fn i, acc ->
+        t = i / (steps - 1)
+        band_color = stops |> interpolate_stops(t) |> apply_opacity(opacity)
+        s0 = -half_len + i * step_len
+        s1 = s0 + step_len + 0.5
+        strip = angled_band_path({cx, cy, dx, dy, half_perp}, s0, s1)
+        Page.path(acc, strip, fill: true, fill_color: band_color, stroke: false)
+      end)
+    end)
+  end
+
+  defp draw_gradient_fill(
+         page,
+         {x, y, width, height},
+         radius,
+         {:radial, stops, cx_ratio, cy_ratio, shape},
+         opacity
+       ) do
+    path = rounded_path(x, y, width, height, radius)
+    steps = max(@gradient_steps, length(stops) * 12)
+    cx = x + width * cx_ratio
+    cy = y + height * cy_ratio
+    {rx, ry} = radial_extents(shape, {x, y, width, height}, {cx, cy})
+    outer_color = stops |> interpolate_stops(1.0) |> apply_opacity(opacity)
+
+    Page.clip(page, path, fn clipped ->
+      base =
+        Page.rectangle(clipped,
+          x: x,
+          y: y,
+          width: width,
+          height: height,
+          fill: true,
+          fill_color: outer_color,
+          stroke: false
+        )
+
+      Enum.reduce((steps - 1)..0//-1, base, fn i, acc ->
+        t = i / (steps - 1)
+        ring_color = stops |> interpolate_stops(t) |> apply_opacity(opacity)
+        scale = (i + 1) / steps
+        cur_rx = rx * scale
+        cur_ry = ry * scale
+        ring = ellipse_path(cx - cur_rx, cy - cur_ry, cur_rx * 2, cur_ry * 2)
+        Page.path(acc, ring, fill: true, fill_color: ring_color, stroke: false)
+      end)
+    end)
+  end
+
+  defp angled_band_path({cx, cy, dx, dy, half_perp}, s0, s1) do
+    px = -dy * half_perp
+    py = dx * half_perp
+
+    [
+      {:move_to, cx + s0 * dx + px, cy + s0 * dy + py},
+      {:line_to, cx + s1 * dx + px, cy + s1 * dy + py},
+      {:line_to, cx + s1 * dx - px, cy + s1 * dy - py},
+      {:line_to, cx + s0 * dx - px, cy + s0 * dy - py},
+      :close
+    ]
+  end
+
+  defp radial_extents(:circle, {x, y, width, height}, {cx, cy}) do
+    max_dx = max(cx - x, x + width - cx)
+    max_dy = max(cy - y, y + height - cy)
+    r = :math.sqrt(max_dx * max_dx + max_dy * max_dy)
+    {r, r}
+  end
+
+  defp radial_extents(_ellipse, {x, y, width, height}, {cx, cy}) do
+    root2 = :math.sqrt(2)
+    rx = max(cx - x, x + width - cx) * root2
+    ry = max(cy - y, y + height - cy) * root2
+    {rx, ry}
   end
 
   defp gradient_band_rect(:vertical, x, y, width, height, i, steps) do
@@ -1276,22 +1840,98 @@ defmodule PaperForge.Layout.Visual do
     }
   end
 
-  defp normalize_gradient({from_c, to_c}), do: {from_c, to_c, :vertical}
+  defp normalize_gradient({from_c, to_c}), do: {:linear_2stop, from_c, to_c, :vertical}
 
   defp normalize_gradient(opts) when is_list(opts) do
-    {
-      Keyword.fetch!(opts, :from),
-      Keyword.fetch!(opts, :to),
-      Keyword.get(opts, :direction, :vertical)
-    }
+    opts |> Map.new() |> normalize_gradient()
   end
 
   defp normalize_gradient(%{} = opts) do
-    {
-      Map.fetch!(opts, :from),
-      Map.fetch!(opts, :to),
-      Map.get(opts, :direction, :vertical)
-    }
+    type = Map.get(opts, :type, :linear)
+    stops_opt = Map.get(opts, :stops)
+    angle = Map.get(opts, :angle)
+
+    cond do
+      type == :radial ->
+        stops = extract_gradient_stops!(opts)
+        {cx, cy} = extract_radial_center(opts)
+        shape = Map.get(opts, :shape, :ellipse)
+        {:radial, stops, cx, cy, shape}
+
+      type != :linear ->
+        raise ArgumentError, "gradient type must be :linear or :radial"
+
+      is_nil(stops_opt) and is_nil(angle) ->
+        {:linear_2stop, Map.fetch!(opts, :from), Map.fetch!(opts, :to),
+         Map.get(opts, :direction, :vertical)}
+
+      not is_nil(angle) ->
+        {:linear_angle, extract_gradient_stops!(opts), angle}
+
+      true ->
+        {:linear_stops, extract_gradient_stops!(opts), Map.get(opts, :direction, :vertical)}
+    end
+  end
+
+  defp extract_radial_center(opts) do
+    case Map.get(opts, :center) do
+      {cx, cy} -> {cx, cy}
+      _ -> {Map.get(opts, :cx, 0.5), Map.get(opts, :cy, 0.5)}
+    end
+  end
+
+  defp extract_gradient_stops!(%{stops: stops}) when is_list(stops) and length(stops) >= 2 do
+    normalize_color_stops!(stops)
+  end
+
+  defp extract_gradient_stops!(%{stops: _}),
+    do: raise(ArgumentError, "gradient stops must be a list of at least two color stops")
+
+  defp extract_gradient_stops!(%{from: from_c, to: to_c}) do
+    [{0.0, from_c}, {1.0, to_c}]
+  end
+
+  defp extract_gradient_stops!(_opts),
+    do: raise(ArgumentError, "gradient requires :from/:to or :stops")
+
+  defp normalize_color_stops!(stops) do
+    last = length(stops) - 1
+
+    stops
+    |> Enum.with_index()
+    |> Enum.map(fn
+      {%Color{} = color, idx} ->
+        {idx / last, color}
+
+      {{pos, %Color{} = color}, _idx} when is_number(pos) and pos >= 0 and pos <= 1 ->
+        {pos * 1.0, color}
+
+      {%{offset: pos, color: %Color{} = color}, _idx}
+      when is_number(pos) and pos >= 0 and pos <= 1 ->
+        {pos * 1.0, color}
+
+      {%{position: pos, color: %Color{} = color}, _idx}
+      when is_number(pos) and pos >= 0 and pos <= 1 ->
+        {pos * 1.0, color}
+
+      {other, _idx} ->
+        raise ArgumentError, "invalid gradient color stop: #{inspect(other)}"
+    end)
+    |> Enum.sort_by(&elem(&1, 0))
+  end
+
+  defp interpolate_stops([{_p, color}], _t), do: color
+
+  defp interpolate_stops([{p1, c1} | _], t) when t <= p1, do: c1
+
+  defp interpolate_stops([{p1, c1}, {p2, c2} | rest], t) do
+    if t <= p2 or rest == [] do
+      span = p2 - p1
+      local_t = if span <= 0, do: 1.0, else: min(max((t - p1) / span, 0.0), 1.0)
+      interpolate_color(c1, c2, local_t)
+    else
+      interpolate_stops([{p2, c2} | rest], t)
+    end
   end
 
   defp normalize_border_side(spec, default_w, default_c, default_s, opacity)
@@ -1343,12 +1983,48 @@ defmodule PaperForge.Layout.Visual do
 
   defp validate_gradient!(nil), do: :ok
 
-  defp validate_gradient!(spec) do
-    {from_c, to_c, dir} = normalize_gradient(spec)
+  defp validate_gradient!(spec),
+    do: spec |> normalize_gradient() |> validate_normalized_gradient!()
 
-    unless match?(%Color{}, from_c) and match?(%Color{}, to_c),
+  defp validate_normalized_gradient!({:linear_2stop, from_c, to_c, dir}) do
+    validate_gradient_colors!([from_c, to_c])
+    validate_gradient_direction!(dir)
+  end
+
+  defp validate_normalized_gradient!({:linear_stops, stops, dir}) do
+    validate_gradient_colors!(Enum.map(stops, &elem(&1, 1)))
+    validate_gradient_direction!(dir)
+  end
+
+  defp validate_normalized_gradient!({:linear_angle, stops, angle}) do
+    validate_gradient_colors!(Enum.map(stops, &elem(&1, 1)))
+    unless is_number(angle), do: raise(ArgumentError, "gradient angle must be a number")
+  end
+
+  defp validate_normalized_gradient!({:radial, stops, cx, cy, shape}) do
+    validate_gradient_colors!(Enum.map(stops, &elem(&1, 1)))
+    validate_radial_center!(cx, cy)
+    validate_radial_shape!(shape)
+  end
+
+  defp validate_radial_center!(cx, cy)
+       when is_number(cx) and cx >= 0 and cx <= 1 and is_number(cy) and cy >= 0 and cy <= 1,
+       do: :ok
+
+  defp validate_radial_center!(_cx, _cy),
+    do: raise(ArgumentError, "radial gradient center must be between 0.0 and 1.0")
+
+  defp validate_radial_shape!(shape) when shape in [:circle, :ellipse], do: :ok
+
+  defp validate_radial_shape!(_shape),
+    do: raise(ArgumentError, "radial gradient shape must be :circle or :ellipse")
+
+  defp validate_gradient_colors!(colors) do
+    unless Enum.all?(colors, &match?(%Color{}, &1)),
       do: raise(ArgumentError, "gradient colors must be Color structs")
+  end
 
+  defp validate_gradient_direction!(dir) do
     unless dir in [:vertical, :horizontal],
       do: raise(ArgumentError, "gradient direction must be :vertical or :horizontal")
   end

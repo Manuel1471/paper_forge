@@ -20,9 +20,9 @@ defmodule PaperForge.Import.CSS do
   alias PaperForge.Color
 
   @properties MapSet.new(~w(
-    color background background-color background-size background-position background-repeat
+    color background background-color background-image background-size background-position background-repeat
     font-family font-size font-weight font-style
-    text-align text-transform text-decoration text-indent vertical-align
+    text-align text-transform text-decoration text-indent text-overflow vertical-align
     line-height letter-spacing word-spacing
     padding padding-top padding-right padding-bottom padding-left
     margin margin-top margin-right margin-bottom margin-left
@@ -35,22 +35,16 @@ defmodule PaperForge.Import.CSS do
     position top right bottom left z-index float clear outline transform
     flex flex-direction flex-wrap flex-grow flex-shrink flex-basis
     justify-content align-items align-self justify-self
-    gap row-gap column-gap grid-template-columns grid-template-rows grid-column grid-row
+    gap row-gap column-gap grid-template-columns grid-template-rows grid-template-areas
+    grid-column grid-row grid-area
     list-style list-style-type object-fit object-position hyphens widows orphans
     break-before break-after break-inside page-break-before page-break-after page-break-inside
     content counter-reset counter-increment size src
   ))
 
-  @inheritable ~w(color font-family font-size font-weight font-style text-align line-height white-space text-indent)
+  @inheritable ~w(color font-family font-size font-weight font-style text-align text-overflow line-height white-space text-indent)
 
   @non_visual_web_properties ~w(cursor box-sizing table-layout float clear z-index outline transform)
-
-  @corner_radius_props ~w(
-    border-top-left-radius
-    border-top-right-radius
-    border-bottom-right-radius
-    border-bottom-left-radius
-  )
 
   @page_margin_boxes %{
     "@top-left" => :top_left,
@@ -60,6 +54,50 @@ defmodule PaperForge.Import.CSS do
     "@bottom-center" => :bottom_center,
     "@bottom-right" => :bottom_right
   }
+
+  @page_variants %{
+    ":first" => :first,
+    ":left" => :left,
+    ":right" => :right
+  }
+
+  @background_size_values %{
+    "cover" => :cover,
+    "contain" => :contain,
+    "auto" => :auto
+  }
+
+  @background_position_values %{
+    "center" => :center,
+    "center center" => :center,
+    "top" => :top,
+    "bottom" => :bottom,
+    "left" => :left,
+    "right" => :right,
+    "top left" => :top_left,
+    "left top" => :top_left,
+    "top center" => :top_center,
+    "center top" => :top_center,
+    "top right" => :top_right,
+    "right top" => :top_right,
+    "center left" => :center_left,
+    "left center" => :center_left,
+    "center right" => :center_right,
+    "right center" => :center_right,
+    "bottom left" => :bottom_left,
+    "left bottom" => :bottom_left,
+    "bottom center" => :bottom_center,
+    "center bottom" => :bottom_center,
+    "bottom right" => :bottom_right,
+    "right bottom" => :bottom_right
+  }
+
+  @text_overflow_values %{
+    "ellipsis" => :ellipsis,
+    "clip" => :clip
+  }
+
+  @interactive_pseudos MapSet.new(~w(hover focus active visited focus-within focus-visible))
 
   @allowed_counters %{
     "page" => :page,
@@ -298,23 +336,25 @@ defmodule PaperForge.Import.CSS do
 
   @doc """
   Extracts `PaperForge` page options (`:size`, `:orientation`, `:margins`,
-  optional `:page_margins_boxes`, and optional `:font_faces`) from `@page`
-  and `@font-face` rules.
+  optional `:page_margins_boxes`, optional `:page_variants`, and optional
+  `:font_faces`) from `@page` and `@font-face` rules.
   """
   @spec page_options(list(), keyword()) :: keyword()
   def page_options(rules, options \\ []) do
     px_ratio = extract_px_ratio(options)
     vars = root_variables(rules)
 
-    {page_decls, margin_boxes, font_faces} =
-      Enum.reduce(rules, {%{}, %{}, []}, &collect_page_rule(&1, &2, vars))
+    {page_decls, margin_boxes, page_variants, font_faces} =
+      Enum.reduce(rules, {%{}, %{}, %{}, []}, &collect_page_rule(&1, &2, vars))
 
     page_styles = resolve_style_vars(page_decls, vars)
+    built_variants = build_page_variants(page_variants, vars, px_ratio)
 
     []
     |> put_page_size(page_styles["size"], px_ratio)
     |> put_page_margins(page_styles, px_ratio)
     |> put_page_margin_boxes(margin_boxes)
+    |> put_page_variants(built_variants)
     |> put_font_faces(Enum.reverse(font_faces))
   end
 
@@ -462,8 +502,13 @@ defmodule PaperForge.Import.CSS do
   defp pseudo_needs_context?(:first_child), do: true
   defp pseudo_needs_context?(:last_child), do: true
   defp pseudo_needs_context?(:only_child), do: true
+  defp pseudo_needs_context?(:first_of_type), do: true
+  defp pseudo_needs_context?(:last_of_type), do: true
+  defp pseudo_needs_context?(:only_of_type), do: true
   defp pseudo_needs_context?(:empty), do: true
   defp pseudo_needs_context?({:nth_child, _, _}), do: true
+  defp pseudo_needs_context?({:nth_of_type, _, _}), do: true
+  defp pseudo_needs_context?({:nth_last_child, _, _}), do: true
   defp pseudo_needs_context?({:not, inner}), do: compound_needs_context?(inner)
   defp pseudo_needs_context?(_), do: false
 
@@ -889,6 +934,8 @@ defmodule PaperForge.Import.CSS do
     |> cons_enum(:style, styles["font-style"], @font_style_values)
     |> put_align_valign(styles)
     |> cons_text_decoration(styles["text-decoration"])
+    |> cons_enum(:text_overflow, styles["text-overflow"], @text_overflow_values)
+    |> cons_length(:word_spacing, styles["word-spacing"], px_ratio)
     |> cons_enum(:white_space, styles["white-space"], @white_space_values)
     |> cons_text_indent(styles["text-indent"], font_size, px_ratio)
     |> cons_grid_col_span(styles["grid-column"])
@@ -934,7 +981,9 @@ defmodule PaperForge.Import.CSS do
     font_size = do_parse_length(styles["font-size"], 10.0, px_ratio)
 
     [space_after: 0]
-    |> cons_box_background(styles["background"], styles["background-color"])
+    |> cons_box_background(styles)
+    |> cons_enum(:background_size, styles["background-size"], @background_size_values)
+    |> cons_background_position(styles["background-position"])
     |> cons_box_padding(styles, px_ratio)
     |> maybe_cons(:margin_top, margin_top)
     |> maybe_cons(:margin_bottom, margin_bottom)
@@ -944,6 +993,7 @@ defmodule PaperForge.Import.CSS do
     |> cons_border_radius(styles, px_ratio)
     |> cons_box_shadow(styles["box-shadow"], px_ratio)
     |> cons_opacity(styles["opacity"])
+    |> cons_transform_rotate(styles["transform"])
     |> cons_box_width(styles["width"], styles["display"], px_ratio)
     |> cons_length_or_percent(:min_width, styles["min-width"], px_ratio)
     |> cons_length_or_percent(:max_width, styles["max-width"], px_ratio)
@@ -952,6 +1002,7 @@ defmodule PaperForge.Import.CSS do
     |> cons_length(:min_height, styles["min-height"], px_ratio)
     |> cons_length(:max_height, styles["max-height"], px_ratio)
     |> cons_enum(:overflow, styles["overflow"], @overflow_values)
+    |> cons_enum(:text_overflow, styles["text-overflow"], @text_overflow_values)
     |> cons_enum(:white_space, styles["white-space"], @white_space_values)
     |> cons_color(:color, styles["color"])
     |> cons_font(styles["font-family"], custom_fonts)
@@ -969,6 +1020,10 @@ defmodule PaperForge.Import.CSS do
     |> cons_enum(:valign, styles["align-items"], @align_items_values)
     |> cons_enum(:align_self, styles["align-self"], @align_self_values)
     |> cons_grid_col_span(styles["grid-column"])
+    |> cons_grid_row_span(styles["grid-row"])
+    |> cons_grid_area(styles["grid-area"])
+    |> cons_grid_row_heights(styles["grid-template-rows"], px_ratio)
+    |> cons_grid_areas(styles["grid-template-areas"])
   end
 
   @doc "Parses `grid-template-columns` into `{column_count, column_widths | nil}`."
@@ -1032,8 +1087,9 @@ defmodule PaperForge.Import.CSS do
   @spec has_box_styling?(map()) :: boolean()
   def has_box_styling?(styles)
       when is_map_key(styles, "background") or is_map_key(styles, "background-color") or
-             is_map_key(styles, "border") or is_map_key(styles, "border-radius") or
-             is_map_key(styles, "box-shadow") or is_map_key(styles, "opacity"),
+             is_map_key(styles, "background-image") or is_map_key(styles, "border") or
+             is_map_key(styles, "border-radius") or is_map_key(styles, "box-shadow") or
+             is_map_key(styles, "opacity") or is_map_key(styles, "transform"),
       do: true
 
   def has_box_styling?(styles)
@@ -1128,6 +1184,9 @@ defmodule PaperForge.Import.CSS do
   defp scale_length_unit(num, "in", _base, _px_ratio, _raw), do: num * 72.0
   defp scale_length_unit(num, "cm", _base, _px_ratio, _raw), do: num * 28.3464567
   defp scale_length_unit(num, "mm", _base, _px_ratio, _raw), do: num * 2.83464567
+  defp scale_length_unit(num, "vw", _base, _px_ratio, _raw), do: num * 5.9528
+  defp scale_length_unit(num, "vh", _base, _px_ratio, _raw), do: num * 8.4189
+  defp scale_length_unit(num, "ch", base, _px_ratio, _raw), do: num * 0.55 * base
   defp scale_length_unit(_num, "%", _base, _px_ratio, _raw), do: nil
 
   defp scale_length_unit(_num, _unit, base, px_ratio, raw),
@@ -1195,6 +1254,7 @@ defmodule PaperForge.Import.CSS do
     |> put_color(:stroke_color, table["border-color"])
     |> put_length(:line_width, table["border-width"], px_ratio)
     |> put_border_style(table["border-style"])
+    |> put_first_length(:border_spacing, table["border-spacing"], px_ratio)
     |> put_color(:header_fill_color, background_value(header))
     |> put_color(:header_color, header["color"])
     |> put_color(:body_fill_color, background_value(cell))
@@ -1337,23 +1397,33 @@ defmodule PaperForge.Import.CSS do
   defp process_block({prelude, body}, {:ok, rules}, strict?) do
     down = String.downcase(prelude)
 
+    if String.starts_with?(down, "@") do
+      process_at_rule_block(down, body, rules, strict?)
+    else
+      process_style_rule(prelude, body, rules, strict?)
+    end
+  end
+
+  defp process_at_rule_block(down, body, rules, strict?) do
     cond do
       String.starts_with?(down, "@media") ->
         process_media_block(down, body, rules, strict?)
 
-      down == "@page" or String.starts_with?(down, "@page ") ->
-        process_page_block(body, rules, strict?)
+      page_at_rule?(down) ->
+        process_page_block(down, body, rules, strict?)
 
       down == "@font-face" ->
         process_font_face_block(body, rules, strict?)
 
-      String.starts_with?(down, "@") ->
-        {:cont, {:ok, rules}}
-
       true ->
-        process_style_rule(prelude, body, rules, strict?)
+        {:cont, {:ok, rules}}
     end
   end
+
+  defp page_at_rule?("@page"), do: true
+  defp page_at_rule?("@page " <> _), do: true
+  defp page_at_rule?("@page:" <> _), do: true
+  defp page_at_rule?(_), do: false
 
   defp process_media_block(down, body, rules, strict?) do
     query = down |> String.trim_leading("@media") |> String.trim()
@@ -1377,13 +1447,15 @@ defmodule PaperForge.Import.CSS do
     end)
   end
 
-  defp process_page_block(body, rules, strict?) do
+  defp process_page_block(down, body, rules, strict?) do
+    variant = parse_page_variant(down)
     {direct_str, nested_blocks} = split_page_body(body)
 
     with {:ok, {normal, important}} <- parse_declarations_layered(direct_str, strict?),
          {:ok, margin_boxes} <- parse_page_margin_boxes(nested_blocks, strict?) do
       page_rule = %{
         kind: :page,
+        variant: variant,
         decls: Map.merge(normal, important),
         margin_boxes: margin_boxes
       }
@@ -1392,6 +1464,11 @@ defmodule PaperForge.Import.CSS do
     else
       error -> {:halt, error}
     end
+  end
+
+  defp parse_page_variant(down) do
+    suffix = down |> String.trim_leading("@page") |> String.trim()
+    Map.get(@page_variants, suffix)
   end
 
   defp split_page_body(body) do
@@ -1991,21 +2068,48 @@ defmodule PaperForge.Import.CSS do
         pseudo_el
       )
 
+  defp parse_simple_pseudo("first-of-type", tail, compound, pseudo_el),
+    do:
+      parse_compound_parts(
+        tail,
+        %{compound | pseudos: [:first_of_type | compound.pseudos]},
+        pseudo_el
+      )
+
+  defp parse_simple_pseudo("last-of-type", tail, compound, pseudo_el),
+    do:
+      parse_compound_parts(
+        tail,
+        %{compound | pseudos: [:last_of_type | compound.pseudos]},
+        pseudo_el
+      )
+
+  defp parse_simple_pseudo("only-of-type", tail, compound, pseudo_el),
+    do:
+      parse_compound_parts(
+        tail,
+        %{compound | pseudos: [:only_of_type | compound.pseudos]},
+        pseudo_el
+      )
+
   defp parse_simple_pseudo("empty", tail, compound, pseudo_el),
     do: parse_compound_parts(tail, %{compound | pseudos: [:empty | compound.pseudos]}, pseudo_el)
 
-  defp parse_simple_pseudo(_unknown, tail, compound, pseudo_el),
-    do: parse_compound_parts(tail, %{compound | pseudos: [:never | compound.pseudos]}, pseudo_el)
+  defp parse_simple_pseudo(name, tail, compound, pseudo_el) do
+    _interactive? = MapSet.member?(@interactive_pseudos, name)
+    parse_compound_parts(tail, %{compound | pseudos: [:never | compound.pseudos]}, pseudo_el)
+  end
 
   defp parse_functional_pseudo("nth-child", paren_rest, compound, pseudo_el) do
-    case extract_balanced_parens(paren_rest, 1, []) do
-      {:ok, arg, tail} ->
-        matcher = parse_nth_formula(arg)
-        parse_compound_parts(tail, %{compound | pseudos: [matcher | compound.pseudos]}, pseudo_el)
+    parse_nth_functional_pseudo(:nth_child, paren_rest, compound, pseudo_el)
+  end
 
-      :error ->
-        :error
-    end
+  defp parse_functional_pseudo("nth-of-type", paren_rest, compound, pseudo_el) do
+    parse_nth_functional_pseudo(:nth_of_type, paren_rest, compound, pseudo_el)
+  end
+
+  defp parse_functional_pseudo("nth-last-child", paren_rest, compound, pseudo_el) do
+    parse_nth_functional_pseudo(:nth_last_child, paren_rest, compound, pseudo_el)
   end
 
   defp parse_functional_pseudo("not", paren_rest, compound, pseudo_el) do
@@ -2025,6 +2129,17 @@ defmodule PaperForge.Import.CSS do
     case extract_balanced_parens(paren_rest, 1, []) do
       {:ok, _arg, tail} ->
         parse_compound_parts(tail, %{compound | pseudos: [:never | compound.pseudos]}, pseudo_el)
+
+      :error ->
+        :error
+    end
+  end
+
+  defp parse_nth_functional_pseudo(tag, paren_rest, compound, pseudo_el) do
+    case extract_balanced_parens(paren_rest, 1, []) do
+      {:ok, arg, tail} ->
+        matcher = parse_nth_formula(arg, tag)
+        parse_compound_parts(tail, %{compound | pseudos: [matcher | compound.pseudos]}, pseudo_el)
 
       :error ->
         :error
@@ -2083,25 +2198,25 @@ defmodule PaperForge.Import.CSS do
   defp attr_op_tag("$="), do: :suffix
   defp attr_op_tag("*="), do: :substr
 
-  defp parse_nth_formula(raw) do
+  defp parse_nth_formula(raw, tag) do
     compact = raw |> String.downcase() |> String.replace(~r/\s+/, "")
 
     cond do
-      compact == "odd" -> {:nth_child, 2, 1}
-      compact == "even" -> {:nth_child, 2, 0}
-      true -> parse_nth_an_plus_b(compact)
+      compact == "odd" -> {tag, 2, 1}
+      compact == "even" -> {tag, 2, 0}
+      true -> parse_nth_an_plus_b(compact, tag)
     end
   end
 
-  defp parse_nth_an_plus_b(compact) do
+  defp parse_nth_an_plus_b(compact, tag) do
     case Integer.parse(compact) do
       {b, ""} ->
-        {:nth_child, 0, b}
+        {tag, 0, b}
 
       _ ->
         case Regex.run(~r/^([+-]?\d*)n([+-]\d+)?$/, compact) do
-          [_, a_str] -> {:nth_child, parse_nth_a(a_str), 0}
-          [_, a_str, b_str] -> {:nth_child, parse_nth_a(a_str), String.to_integer(b_str)}
+          [_, a_str] -> {tag, parse_nth_a(a_str), 0}
+          [_, a_str, b_str] -> {tag, parse_nth_a(a_str), String.to_integer(b_str)}
           _ -> :never
         end
     end
@@ -2409,9 +2524,34 @@ defmodule PaperForge.Import.CSS do
     Map.get(node, :index) == 1 and Map.get(node, :sibling_count) == 1
   end
 
+  defp match_pseudo?(node, :first_of_type), do: Map.get(node, :type_index) == 1
+
+  defp match_pseudo?(node, :last_of_type) do
+    idx = Map.get(node, :type_index)
+    is_integer(idx) and idx == Map.get(node, :type_count)
+  end
+
+  defp match_pseudo?(node, :only_of_type) do
+    Map.get(node, :type_index) == 1 and Map.get(node, :type_count) == 1
+  end
+
   defp match_pseudo?(node, {:nth_child, a, b}) do
+    matches_nth?(Map.get(node, :index), a, b)
+  end
+
+  defp match_pseudo?(node, {:nth_of_type, a, b}) do
+    matches_nth?(Map.get(node, :type_index), a, b)
+  end
+
+  defp match_pseudo?(node, {:nth_last_child, a, b}) do
     idx = Map.get(node, :index)
-    matches_nth?(idx, a, b)
+    count = Map.get(node, :sibling_count)
+
+    if is_integer(idx) and is_integer(count) and idx >= 1 and count >= idx do
+      matches_nth?(count - idx + 1, a, b)
+    else
+      false
+    end
   end
 
   defp match_pseudo?(node, :empty) do
@@ -2526,34 +2666,70 @@ defmodule PaperForge.Import.CSS do
   # -- @page, margin boxes & @font-face extraction --
 
   defp collect_page_rule(
+         %{kind: :page, variant: variant, decls: decls, margin_boxes: boxes},
+         {page_acc, box_acc, variants_acc, face_acc},
+         vars
+       )
+       when variant in [:first, :left, :right] do
+    {prev_decls, prev_boxes} = Map.get(variants_acc, variant, {%{}, %{}})
+    merged_boxes = merge_page_margin_boxes(prev_boxes, boxes, vars)
+    next_variants = Map.put(variants_acc, variant, {Map.merge(prev_decls, decls), merged_boxes})
+    {page_acc, box_acc, next_variants, face_acc}
+  end
+
+  defp collect_page_rule(
          %{kind: :page, decls: decls, margin_boxes: boxes},
-         {page_acc, box_acc, face_acc},
+         {page_acc, box_acc, variants_acc, face_acc},
          vars
        ) do
-    merged_boxes =
-      Enum.reduce(boxes, box_acc, fn {box_key, box_decls}, acc ->
-        resolved = resolve_style_vars(box_decls, vars)
-        entry = %{content: parse_page_content(resolved["content"]), styles: resolved}
-        Map.put(acc, box_key, entry)
-      end)
-
-    {Map.merge(page_acc, decls), merged_boxes, face_acc}
+    merged_boxes = merge_page_margin_boxes(box_acc, boxes, vars)
+    {Map.merge(page_acc, decls), merged_boxes, variants_acc, face_acc}
   end
 
-  defp collect_page_rule(%{kind: :font_face, decls: decls}, {page_acc, box_acc, face_acc}, vars) do
+  defp collect_page_rule(
+         %{kind: :font_face, decls: decls},
+         {page_acc, box_acc, variants_acc, face_acc},
+         vars
+       ) do
     resolved = resolve_style_vars(decls, vars)
     face = build_font_face(resolved)
-    {page_acc, box_acc, [face | face_acc]}
+    {page_acc, box_acc, variants_acc, [face | face_acc]}
   end
 
-  defp collect_page_rule({selector, decls}, {page_acc, box_acc, face_acc}, _vars)
+  defp collect_page_rule({selector, decls}, {page_acc, box_acc, variants_acc, face_acc}, _vars)
        when is_binary(selector) do
     if String.trim(selector) == "@page",
-      do: {Map.merge(page_acc, decls), box_acc, face_acc},
-      else: {page_acc, box_acc, face_acc}
+      do: {Map.merge(page_acc, decls), box_acc, variants_acc, face_acc},
+      else: {page_acc, box_acc, variants_acc, face_acc}
   end
 
   defp collect_page_rule(_rule, acc, _vars), do: acc
+
+  defp merge_page_margin_boxes(box_acc, boxes, vars) do
+    Enum.reduce(boxes, box_acc, fn {box_key, box_decls}, acc ->
+      resolved = resolve_style_vars(box_decls, vars)
+      entry = %{content: parse_page_content(resolved["content"]), styles: resolved}
+      Map.put(acc, box_key, entry)
+    end)
+  end
+
+  defp build_page_variants(variants_acc, _vars, _px_ratio) when map_size(variants_acc) == 0,
+    do: %{}
+
+  defp build_page_variants(variants_acc, vars, px_ratio) do
+    Map.new(variants_acc, fn {variant, {decls, boxes}} ->
+      resolved = resolve_style_vars(decls, vars)
+
+      variant_map =
+        []
+        |> put_page_size(resolved["size"], px_ratio)
+        |> put_page_margins(resolved, px_ratio)
+        |> put_page_margin_boxes(boxes)
+        |> Map.new()
+
+      {variant, variant_map}
+    end)
+  end
 
   defp build_font_face(decls) do
     %{}
@@ -2576,13 +2752,19 @@ defmodule PaperForge.Import.CSS do
 
   defp parse_page_content(value) do
     trimmed = String.trim(value)
+    down = String.downcase(trimmed)
 
-    if String.downcase(trimmed) in ["none", "normal"] do
-      nil
-    else
-      trimmed
-      |> scan_content_tokens([])
-      |> Enum.reverse()
+    cond do
+      down == "none" ->
+        :none
+
+      down == "normal" ->
+        nil
+
+      true ->
+        trimmed
+        |> scan_content_tokens([])
+        |> Enum.reverse()
     end
   end
 
@@ -2680,6 +2862,9 @@ defmodule PaperForge.Import.CSS do
 
   defp put_page_margin_boxes(options, boxes),
     do: Keyword.put(options, :page_margins_boxes, boxes)
+
+  defp put_page_variants(options, variants) when map_size(variants) == 0, do: options
+  defp put_page_variants(options, variants), do: Keyword.put(options, :page_variants, variants)
 
   defp put_font_faces(options, []), do: options
   defp put_font_faces(options, faces), do: Keyword.put(options, :font_faces, faces)
@@ -2859,66 +3044,274 @@ defmodule PaperForge.Import.CSS do
 
   defp clamp_byte(n), do: n |> round() |> max(0) |> min(255)
 
-  defp cons_box_background(options, nil, nil), do: options
+  defp cons_box_background(options, styles) do
+    background = styles["background"]
+    bg_color = styles["background-color"]
+    bg_image = styles["background-image"]
 
-  defp cons_box_background(options, background, bg_color) do
-    value = background || bg_color
+    options
+    |> cons_bg_image_or_gradient(bg_image, background, bg_color)
+  end
 
-    if is_binary(value) and :binary.match(value, "(") != :nomatch and
-         String.contains?(String.downcase(value), "linear-gradient(") do
-      maybe_cons(options, :background_gradient, parse_linear_gradient(value))
+  defp cons_bg_image_or_gradient(options, nil, nil, nil), do: options
+
+  defp cons_bg_image_or_gradient(options, bg_image, background, bg_color) do
+    image_src = bg_image || background
+    url = extract_bg_url(image_src)
+    gradient = if is_nil(url), do: parse_gradient(image_src), else: nil
+
+    color_src =
+      cond do
+        is_binary(bg_color) -> bg_color
+        is_nil(url) and is_nil(gradient) -> background
+        true -> nil
+      end
+
+    options
+    |> cons_color(:background_color, color_src)
+    |> maybe_cons(:background_image, url)
+    |> maybe_cons(:background_gradient, gradient)
+  end
+
+  defp cons_background_position(options, nil), do: options
+
+  defp cons_background_position(options, value) when is_binary(value) do
+    normalized = value |> String.trim() |> String.downcase() |> String.replace(~r/\s+/, " ")
+    maybe_cons(options, :background_position, Map.get(@background_position_values, normalized))
+  end
+
+  defp extract_bg_url(value) when is_binary(value) do
+    if :binary.match(value, "(") == :nomatch do
+      nil
     else
-      cons_color(options, :background_color, bg_color || background)
+      case Regex.run(~r/url\(\s*(?:"([^"]+)"|'([^']+)'|([^)]+))\s*\)/i, value) do
+        [_, dq] when dq != "" -> dq
+        [_, "", sq] when sq != "" -> sq
+        [_, "", "", uq] -> non_empty_trimmed(uq)
+        _ -> nil
+      end
     end
   end
 
+  defp extract_bg_url(_), do: nil
+
+  defp non_empty_trimmed(str) do
+    trimmed = String.trim(str)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp parse_gradient(value) when is_binary(value) do
+    if :binary.match(value, "(") == :nomatch do
+      nil
+    else
+      down = String.downcase(value)
+
+      cond do
+        String.contains?(down, "linear-gradient(") -> parse_linear_gradient(value)
+        String.contains?(down, "radial-gradient(") -> parse_radial_gradient(value)
+        true -> nil
+      end
+    end
+  end
+
+  defp parse_gradient(_), do: nil
+
   defp parse_linear_gradient(value) do
-    case Regex.run(~r/linear-gradient\((.*)\)/is, value, capture: :all_but_first) do
-      [inner] ->
-        parts = split_top_level_commas(inner)
-        build_gradient_spec(parts)
+    case extract_gradient_inner(value, "linear-gradient(") do
+      {:ok, inner} ->
+        inner
+        |> split_top_level_commas()
+        |> build_linear_gradient_spec()
+
+      :error ->
+        nil
+    end
+  end
+
+  defp parse_radial_gradient(value) do
+    case extract_gradient_inner(value, "radial-gradient(") do
+      {:ok, inner} ->
+        inner
+        |> split_top_level_commas()
+        |> build_radial_gradient_spec()
+
+      :error ->
+        nil
+    end
+  end
+
+  defp extract_gradient_inner(value, prefix) do
+    down = String.downcase(value)
+
+    case :binary.match(down, prefix) do
+      {idx, len} ->
+        rest = binary_part(value, idx + len, byte_size(value) - idx - len)
+
+        case extract_balanced_parens(rest, 1, []) do
+          {:ok, inner, _after} -> {:ok, inner}
+          :error -> :error
+        end
+
+      :nomatch ->
+        :error
+    end
+  end
+
+  defp build_linear_gradient_spec([first | rest] = parts) do
+    case parse_gradient_direction(first) do
+      {:ok, dir_spec} -> finalize_linear_gradient(rest, dir_spec)
+      :none -> finalize_linear_gradient(parts, {:vertical, 180.0, false})
+    end
+  end
+
+  defp build_linear_gradient_spec(_), do: nil
+
+  defp build_radial_gradient_spec([first | rest] = parts) do
+    stop_parts = if is_nil(extract_stop_color(first)), do: rest, else: parts
+
+    case parse_gradient_stops(stop_parts) do
+      [{_, from_c} | [_ | _]] = stops ->
+        {_, to_c} = List.last(stops)
+        %{type: :radial, from: from_c, to: to_c, stops: stops}
 
       _ ->
         nil
     end
   end
 
-  defp build_gradient_spec([first | rest] = parts) do
-    case parse_gradient_direction(first) do
-      {:ok, direction} -> extract_gradient_stops(rest, direction)
-      :none -> extract_gradient_stops(parts, :vertical)
-    end
-  end
+  defp build_radial_gradient_spec(_), do: nil
 
-  defp build_gradient_spec(_), do: nil
+  @gradient_directions %{
+    "to right" => {:horizontal, 90.0, false},
+    "to left" => {:horizontal, 270.0, false},
+    "to bottom" => {:vertical, 180.0, false},
+    "to top" => {:vertical, 0.0, false},
+    "to top right" => {:horizontal, 45.0, true},
+    "to right top" => {:horizontal, 45.0, true},
+    "to bottom right" => {:horizontal, 135.0, true},
+    "to right bottom" => {:horizontal, 135.0, true},
+    "to bottom left" => {:horizontal, 225.0, true},
+    "to left bottom" => {:horizontal, 225.0, true},
+    "to top left" => {:horizontal, 315.0, true},
+    "to left top" => {:horizontal, 315.0, true}
+  }
 
   defp parse_gradient_direction(token) do
-    down = token |> String.trim() |> String.downcase()
+    down = token |> String.trim() |> String.downcase() |> String.replace(~r/\s+/, " ")
 
-    cond do
-      down in ["to right", "to left", "90deg", "270deg", "45deg", "135deg"] ->
-        {:ok, :horizontal}
-
-      down in ["to bottom", "to top", "180deg", "0deg"] ->
-        {:ok, :vertical}
-
-      String.ends_with?(down, "deg") ->
-        {:ok, :vertical}
-
-      true ->
-        :none
+    case Map.fetch(@gradient_directions, down) do
+      {:ok, spec} -> {:ok, spec}
+      :error -> parse_gradient_angle(down)
     end
   end
 
-  defp extract_gradient_stops(stops, direction) do
-    colors =
-      stops
-      |> Enum.map(&extract_stop_color/1)
+  defp parse_gradient_angle(down) do
+    case parse_angle_degrees(down) do
+      nil -> :none
+      deg -> {:ok, classify_gradient_angle(normalize_hue(deg))}
+    end
+  end
+
+  defp classify_gradient_angle(angle) do
+    cond do
+      abs(angle - 90.0) < 0.01 or abs(angle - 270.0) < 0.01 ->
+        {:horizontal, angle, false}
+
+      abs(angle) < 0.01 or abs(angle - 180.0) < 0.01 ->
+        {:vertical, angle, false}
+
+      true ->
+        dir = if angle_near_horizontal?(angle), do: :horizontal, else: :vertical
+        {dir, angle, true}
+    end
+  end
+
+  defp angle_near_horizontal?(angle) do
+    (angle > 45.0 and angle < 135.0) or (angle > 225.0 and angle < 315.0)
+  end
+
+  defp finalize_linear_gradient(stop_parts, {direction, angle, diagonal?}) do
+    case parse_gradient_stops(stop_parts) do
+      [{_, from_c}, {_, to_c}] when not diagonal? ->
+        %{direction: direction, from: from_c, to: to_c}
+
+      [{_, from_c} | [_ | _]] = stops ->
+        {_, to_c} = List.last(stops)
+        %{direction: direction, from: from_c, to: to_c, angle: angle, stops: stops}
+
+      _ ->
+        nil
+    end
+  end
+
+  defp parse_gradient_stops(stop_parts) do
+    raw =
+      stop_parts
+      |> Enum.map(&parse_single_stop/1)
       |> Enum.reject(&is_nil/1)
 
-    case colors do
-      [from_c | [_ | _] = rest] -> [from: from_c, to: List.last(rest), direction: direction]
-      _ -> nil
+    assign_stop_positions(raw)
+  end
+
+  defp parse_single_stop(stop) do
+    tokens = tokenize_css_value(stop)
+    color = Enum.find_value(tokens, &parse_color/1)
+
+    if is_nil(color) do
+      nil
+    else
+      pos = Enum.find_value(tokens, &parse_unit_percent/1)
+      {pos, color}
+    end
+  end
+
+  defp assign_stop_positions([]), do: []
+  defp assign_stop_positions([_single]), do: []
+
+  defp assign_stop_positions(raw_stops) do
+    count = length(raw_stops)
+
+    raw_stops
+    |> Enum.with_index()
+    |> Enum.map(fn
+      {{nil, color}, 0} -> {0.0, color}
+      {{nil, color}, idx} when idx == count - 1 -> {1.0, color}
+      {{pos, color}, _idx} -> {pos, color}
+    end)
+    |> fill_missing_stop_positions()
+  end
+
+  defp fill_missing_stop_positions(stops) do
+    indexed = Enum.with_index(stops)
+
+    Enum.map(indexed, fn
+      {{nil, color}, idx} -> {interpolate_stop_pos(indexed, idx), color}
+      {{pos, color}, _idx} -> {pos, color}
+    end)
+  end
+
+  defp interpolate_stop_pos(indexed, idx) do
+    {prev_idx, prev_pos} = find_prev_stop_pos(indexed, idx)
+    {next_idx, next_pos} = find_next_stop_pos(indexed, idx)
+    prev_pos + (next_pos - prev_pos) * (idx - prev_idx) / (next_idx - prev_idx)
+  end
+
+  defp find_prev_stop_pos(indexed, idx) do
+    indexed
+    |> Enum.filter(fn {{pos, _}, i} -> i < idx and is_number(pos) end)
+    |> List.last()
+    |> case do
+      {{pos, _}, i} -> {i, pos}
+      nil -> {0, 0.0}
+    end
+  end
+
+  defp find_next_stop_pos(indexed, idx) do
+    indexed
+    |> Enum.find(fn {{pos, _}, i} -> i > idx and is_number(pos) end)
+    |> case do
+      {{pos, _}, i} -> {i, pos}
+      nil -> {length(indexed) - 1, 1.0}
     end
   end
 
@@ -2940,18 +3333,81 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
+  defp parse_length_value("min(" <> rest, base_font_size, px_ratio) do
+    evaluate_math_fn(:min, rest, base_font_size, px_ratio)
+  end
+
+  defp parse_length_value("max(" <> rest, base_font_size, px_ratio) do
+    evaluate_math_fn(:max, rest, base_font_size, px_ratio)
+  end
+
+  defp parse_length_value("clamp(" <> rest, base_font_size, px_ratio) do
+    evaluate_math_fn(:clamp, rest, base_font_size, px_ratio)
+  end
+
+  @fixed_length_units [
+    {"pt", 1.0},
+    {"in", 72.0},
+    {"cm", 28.3464567},
+    {"mm", 2.83464567},
+    {"rem", 10.0},
+    {"vw", 5.9528},
+    {"vh", 8.4189}
+  ]
+
   defp parse_length_value(trimmed, base_font_size, px_ratio) do
     cond do
-      String.ends_with?(trimmed, "pt") -> parse_unit(trimmed, "pt", 1.0)
       String.ends_with?(trimmed, "px") -> parse_unit(trimmed, "px", px_ratio * 1.0)
-      String.ends_with?(trimmed, "in") -> parse_unit(trimmed, "in", 72.0)
-      String.ends_with?(trimmed, "cm") -> parse_unit(trimmed, "cm", 28.3464567)
-      String.ends_with?(trimmed, "mm") -> parse_unit(trimmed, "mm", 2.83464567)
-      String.ends_with?(trimmed, "rem") -> parse_unit(trimmed, "rem", 10.0)
       String.ends_with?(trimmed, "em") -> parse_unit(trimmed, "em", base_font_size * 1.0)
-      true -> parse_bare_float(trimmed)
+      String.ends_with?(trimmed, "ch") -> parse_unit(trimmed, "ch", 0.55 * base_font_size)
+      true -> parse_fixed_unit_or_float(trimmed)
     end
   end
+
+  defp parse_fixed_unit_or_float(trimmed) do
+    Enum.find_value(@fixed_length_units, fn {suffix, factor} ->
+      if String.ends_with?(trimmed, suffix), do: parse_unit(trimmed, suffix, factor)
+    end) || parse_bare_float(trimmed)
+  end
+
+  defp evaluate_math_fn(kind, rest, base_font_size, px_ratio) do
+    case extract_balanced_parens(rest, 1, []) do
+      {:ok, inner, ""} ->
+        args = split_top_level_commas(inner)
+        values = Enum.map(args, &evaluate_math_arg(&1, base_font_size, px_ratio))
+
+        if values != [] and Enum.all?(values, &is_number/1) do
+          apply_math_fn(kind, values)
+        else
+          nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp evaluate_math_arg(arg, base_font_size, px_ratio) do
+    down = arg |> String.trim() |> String.downcase()
+
+    case parse_length_value(down, base_font_size, px_ratio) do
+      val when is_number(val) -> val
+      nil -> evaluate_bare_calc(down, base_font_size, px_ratio)
+    end
+  end
+
+  defp evaluate_bare_calc(down, base_font_size, px_ratio) do
+    case evaluate_calc("calc(" <> down <> ")", {base_font_size, px_ratio}) do
+      {:ok, {:dim, pct, pt}} when abs(pct) < 1.0e-9 -> pt
+      {:ok, {:scalar, val}} -> val
+      _ -> nil
+    end
+  end
+
+  defp apply_math_fn(:min, values), do: Enum.min(values)
+  defp apply_math_fn(:max, values), do: Enum.max(values)
+  defp apply_math_fn(:clamp, [min_v, val, max_v]), do: max(min_v, min(val, max_v))
+  defp apply_math_fn(:clamp, _), do: nil
 
   defp evaluate_calc("calc(" <> rest, calc_ctx) do
     case extract_balanced_parens(rest, 1, []) do
@@ -3101,7 +3557,7 @@ defmodule PaperForge.Import.CSS do
   end
 
   defp has_length_unit?(str) do
-    Enum.any?(~w(pt px in cm mm rem em), &String.ends_with?(str, &1))
+    Enum.any?(~w(pt px in cm mm rem em vw vh ch), &String.ends_with?(str, &1))
   end
 
   defp calc_apply(:add, {:dim, p1, l1}, {:dim, p2, l2}), do: {:ok, {:dim, p1 + p2, l1 + l2}}
@@ -3430,6 +3886,34 @@ defmodule PaperForge.Import.CSS do
     end
   end
 
+  defp cons_transform_rotate(options, nil), do: options
+
+  defp cons_transform_rotate(options, value) when is_binary(value) do
+    if :binary.match(value, "(") == :nomatch do
+      options
+    else
+      maybe_cons(options, :rotate, parse_transform_rotate(value))
+    end
+  end
+
+  defp parse_transform_rotate(value) do
+    case Regex.run(~r/rotate\(\s*([^)]+)\s*\)/i, value, capture: :all_but_first) do
+      [angle_str] -> parse_angle_degrees(String.downcase(String.trim(angle_str)))
+      _ -> nil
+    end
+  end
+
+  defp parse_angle_degrees("0"), do: 0.0
+
+  defp parse_angle_degrees(down) do
+    cond do
+      String.ends_with?(down, "deg") -> parse_unit(down, "deg", 1.0)
+      String.ends_with?(down, "rad") -> parse_unit(down, "rad", 180.0 / :math.pi())
+      String.ends_with?(down, "turn") -> parse_unit(down, "turn", 360.0)
+      true -> nil
+    end
+  end
+
   # -- Grid & Flex helpers --
 
   defp expand_grid_repeat(value) do
@@ -3711,8 +4195,6 @@ defmodule PaperForge.Import.CSS do
     maybe_cons(options, key, parse_first_length(value, px_ratio))
   end
 
-  defp parse_first_length(nil, _px_ratio), do: nil
-
   defp parse_first_length(value, px_ratio) do
     first =
       if :binary.match(value, " ") == :nomatch and :binary.match(value, "\t") == :nomatch do
@@ -3725,29 +4207,55 @@ defmodule PaperForge.Import.CSS do
   end
 
   defp cons_border_radius(options, styles, px_ratio) do
-    case styles["border-radius"] do
-      nil -> cons_corner_border_radius(options, styles, px_ratio)
-      value -> cons_first_length(options, :border_radius, value, px_ratio)
+    {base_tl, base_tr, base_br, base_bl} =
+      parse_border_radius_shorthand(styles["border-radius"], px_ratio)
+
+    corners = [
+      corner_radius(styles["border-top-left-radius"], base_tl, px_ratio),
+      corner_radius(styles["border-top-right-radius"], base_tr, px_ratio),
+      corner_radius(styles["border-bottom-right-radius"], base_br, px_ratio),
+      corner_radius(styles["border-bottom-left-radius"], base_bl, px_ratio)
+    ]
+
+    if Enum.all?(corners, &is_nil/1) do
+      options
+    else
+      [tl, tr, br, bl] = Enum.map(corners, &(&1 || 0.0))
+      finalize_border_radius(options, tl, tr, br, bl)
     end
   end
 
-  defp cons_corner_border_radius(options, styles, px_ratio)
-       when is_map_key(styles, "border-top-left-radius") or
-              is_map_key(styles, "border-top-right-radius") or
-              is_map_key(styles, "border-bottom-right-radius") or
-              is_map_key(styles, "border-bottom-left-radius") do
-    radii =
-      @corner_radius_props
-      |> Enum.map(&parse_first_length(styles[&1], px_ratio))
-      |> Enum.filter(&(is_number(&1) and &1 > 0))
+  defp corner_radius(nil, base, _px_ratio), do: base
+  defp corner_radius(value, base, px_ratio), do: parse_first_length(value, px_ratio) || base
 
-    case radii do
-      [] -> options
-      list -> [{:border_radius, Enum.max(list)} | options]
+  defp finalize_border_radius(options, r, r, r, r), do: [{:border_radius, r} | options]
+
+  defp finalize_border_radius(options, tl, tr, br, bl),
+    do: [{:border_radius, {tl, tr, br, bl}} | options]
+
+  defp parse_border_radius_shorthand(nil, _px_ratio), do: {nil, nil, nil, nil}
+
+  defp parse_border_radius_shorthand(value, px_ratio) when is_binary(value) do
+    horizontal =
+      case String.split(value, "/", parts: 2) do
+        [first | _] -> first
+        _ -> value
+      end
+
+    nums =
+      horizontal
+      |> tokenize_css_value()
+      |> Enum.map(&do_parse_length(&1, 10.0, px_ratio))
+      |> Enum.reject(&is_nil/1)
+
+    case nums do
+      [a] -> {a, a, a, a}
+      [a, b] -> {a, b, a, b}
+      [a, b, c] -> {a, b, c, b}
+      [a, b, c, d | _] -> {a, b, c, d}
+      _ -> {nil, nil, nil, nil}
     end
   end
-
-  defp cons_corner_border_radius(options, _styles, _px_ratio), do: options
 
   defp cons_auto_margin_align(options, styles)
        when is_map_key(styles, "margin") or is_map_key(styles, "margin-left") or
@@ -3971,10 +4479,102 @@ defmodule PaperForge.Import.CSS do
   defp cons_grid_col_span(options, nil), do: options
 
   defp cons_grid_col_span(options, value) when is_binary(value) do
-    maybe_cons(options, :grid_col_span, parse_grid_col_span(value))
+    maybe_cons(options, :grid_col_span, parse_grid_span(value))
   end
 
-  defp parse_grid_col_span(value) do
+  defp cons_grid_row_span(options, nil), do: options
+
+  defp cons_grid_row_span(options, value) when is_binary(value) do
+    maybe_cons(options, :grid_row_span, parse_grid_span(value))
+  end
+
+  defp cons_grid_area(options, nil), do: options
+
+  defp cons_grid_area(options, value) when is_binary(value) do
+    trimmed = String.trim(value)
+    down = String.downcase(trimmed)
+
+    if trimmed == "" or down in ["auto", "none"] or String.contains?(trimmed, "/") do
+      options
+    else
+      [{:grid_area, trimmed} | options]
+    end
+  end
+
+  defp cons_grid_row_heights(options, nil, _px_ratio), do: options
+
+  defp cons_grid_row_heights(options, value, px_ratio) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    if trimmed == "" or String.downcase(trimmed) == "none" do
+      options
+    else
+      heights =
+        trimmed
+        |> expand_grid_repeat()
+        |> tokenize_css_value()
+        |> Enum.map(&parse_grid_row_track(&1, px_ratio))
+
+      if heights == [], do: options, else: [{:row_heights, heights} | options]
+    end
+  end
+
+  defp parse_grid_row_track(token, px_ratio) do
+    down = token |> String.trim() |> String.downcase()
+
+    if down in ["auto", "min-content", "max-content"] do
+      :auto
+    else
+      do_parse_length(down, 10.0, px_ratio) || :auto
+    end
+  end
+
+  defp cons_grid_areas(options, nil), do: options
+
+  defp cons_grid_areas(options, value) when is_binary(value) do
+    areas = parse_grid_template_areas(value)
+    if map_size(areas) == 0, do: options, else: [{:grid_areas, areas} | options]
+  end
+
+  defp parse_grid_template_areas(value) do
+    rows =
+      Regex.scan(~r/"([^"]*)"|'([^']*)'/, value)
+      |> Enum.map(fn
+        [_, dq] -> dq
+        [_, "", sq] -> sq
+        _ -> ""
+      end)
+
+    bounds =
+      rows
+      |> Enum.with_index(1)
+      |> Enum.reduce(%{}, &accumulate_grid_area_row/2)
+
+    Map.new(bounds, fn {name, {r1, r2, c1, c2}} ->
+      {name, {r1, c1, r2 - r1 + 1, c2 - c1 + 1}}
+    end)
+  end
+
+  defp accumulate_grid_area_row({row_str, row_idx}, acc) do
+    row_str
+    |> String.split(~r/\s+/, trim: true)
+    |> Enum.with_index(1)
+    |> Enum.reduce(acc, &update_grid_area_cell(&1, row_idx, &2))
+  end
+
+  defp update_grid_area_cell({cell, col_idx}, row_idx, acc) do
+    if dot_placeholder?(cell) do
+      acc
+    else
+      Map.update(acc, cell, {row_idx, row_idx, col_idx, col_idx}, fn {r1, r2, c1, c2} ->
+        {min(r1, row_idx), max(r2, row_idx), min(c1, col_idx), max(c2, col_idx)}
+      end)
+    end
+  end
+
+  defp dot_placeholder?(cell), do: String.match?(cell, ~r/^\.+$/)
+
+  defp parse_grid_span(value) do
     down = String.downcase(String.trim(value))
 
     case Regex.run(~r/\bspan\s+(\d+)\b/, down, capture: :all_but_first) do

@@ -1117,7 +1117,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert clamped_box.options[:max_width] == 180.0
       assert clamped_box.options[:max_height] == 36.0
       assert clamped_box.options[:overflow] == :hidden
-      assert clamped_box.options[:border_radius] == 12.0
+      assert clamped_box.options[:border_radius] == {12.0, 0.0, 8.0, 0.0}
       assert is_nil(clamped_box.options[:breakable])
 
       assert indented_p.options[:text_indent] == 18.0
@@ -1142,6 +1142,404 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert extracted =~ "Indented paragraph content."
       assert extracted =~ "SingleLineNoWrapToken"
       assert extracted =~ "Bottom Aligned"
+    end
+  end
+
+  describe "CSS Paged Media 99% parity" do
+    test "supports @page :first, :left, and :right margin box overrides" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          @page {
+            size: a4;
+            margin: 60pt 40pt;
+            @top-left { content: "RUNNING HEADER"; font-size: 9pt; }
+          }
+          @page :first {
+            @top-left { content: none; }
+            @bottom-center { content: "COVER FOOTER"; font-size: 9pt; }
+          }
+          @page :left {
+            @bottom-left { content: "EVEN PAGE " counter(page); font-size: 9pt; }
+          }
+          @page :right {
+            @bottom-right { content: "ODD PAGE " counter(page); font-size: 9pt; }
+          }
+          .break { page-break-before: always; }
+        </style>
+      </head>
+      <body>
+        <p>Page One Body</p>
+        <p class="break">Page Two Body</p>
+        <p class="break">Page Three Body</p>
+      </body>
+      </html>
+      """
+
+      assert {:ok, _flow, page_opts} = HTML.parse_document(html)
+      refute Keyword.has_key?(page_opts, :page_variants)
+      assert is_function(page_opts[:header], 2)
+      assert is_function(page_opts[:footer], 2)
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      pages = PaperForge.extract_text(pdf)
+      assert length(pages) == 3
+
+      [%{page: 1, text: p1}, %{page: 2, text: p2}, %{page: 3, text: p3}] = pages
+
+      refute p1 =~ "RUNNING HEADER"
+      assert p1 =~ "COVER FOOTER"
+      assert p1 =~ "ODD PAGE 1"
+
+      assert p2 =~ "RUNNING HEADER"
+      assert p2 =~ "EVEN PAGE 2"
+      refute p2 =~ "COVER FOOTER"
+
+      assert p3 =~ "RUNNING HEADER"
+      assert p3 =~ "ODD PAGE 3"
+    end
+
+    test "decodes data URI background-image with cover and center positioning" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          .hero {
+            width: 160px;
+            height: 80px;
+            padding: 10px;
+            background-image: url("data:image/png;base64,#{@tiny_png_b64}");
+            background-size: cover;
+            background-position: center;
+          }
+          .broken {
+            width: 100px;
+            height: 40px;
+            background-image: url("data:image/png;base64,!!!invalid!!!");
+          }
+        </style>
+      </head>
+      <body>
+        <div class="hero"><p>Hero Banner</p></div>
+        <div class="broken"><p>Fallback Box</p></div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [hero_box, broken_box] = Enum.reverse(flow.blocks)
+
+      assert is_binary(hero_box.options[:background_image])
+      assert <<137, 80, 78, 71, _::binary>> = hero_box.options[:background_image]
+      assert hero_box.options[:background_size] == :cover
+      assert hero_box.options[:background_position] == :center
+      assert is_nil(broken_box.options[:background_image])
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      assert pdf =~ "/Subtype /Image"
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Hero Banner"
+      assert extracted =~ "Fallback Box"
+    end
+
+    test "renders per-corner border-radius 4-value shorthand to PDF" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          .tab {
+            padding: 8px 12px;
+            background-color: #e2e8f0;
+            border: 1px solid #64748b;
+            border-radius: 10px 10px 0 0;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="tab"><p>Top Rounded Tab</p></div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [tab_box] = Enum.reverse(flow.blocks)
+      assert tab_box.options[:border_radius] == {10.0, 10.0, 0.0, 0.0}
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Top Rounded Tab"
+    end
+
+    test "truncates with text-overflow: ellipsis and applies word-spacing" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          .ellipsis-box {
+            width: 110px;
+            padding: 4px;
+            overflow: hidden;
+          }
+          .ellipsis-text {
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
+          .spaced {
+            word-spacing: 6px;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="ellipsis-box">
+          <p class="ellipsis-text">This is an extraordinarily long single line that must truncate cleanly</p>
+        </div>
+        <p class="spaced">Wide spaced words</p>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [box, spaced_p] = Enum.reverse(flow.blocks)
+      [inner_p] = box.children
+      assert inner_p.options[:text_overflow] == :ellipsis
+      assert inner_p.options[:white_space] == :nowrap
+      assert spaced_p.options[:word_spacing] == 6.0
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "..."
+      refute extracted =~ "truncate cleanly"
+      assert extracted =~ "Wide"
+    end
+
+    test "renders transform: rotate(-25deg) stamp box to PDF" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          .stamp {
+            width: 140px;
+            padding: 8px;
+            border: 2px solid #dc2626;
+            color: #dc2626;
+            transform: rotate(-25deg);
+          }
+        </style>
+      </head>
+      <body>
+        <div class="stamp"><p>APPROVED</p></div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [stamp_box] = Enum.reverse(flow.blocks)
+      assert stamp_box.options[:rotate] == -25.0
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      assert pdf =~ " cm\n"
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "APPROVED"
+    end
+
+    test "renders 3-stop angled linear-gradient and radial-gradient" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          .angled {
+            padding: 12px;
+            background: linear-gradient(135deg, #0f172a, #1d4ed8, #0ea5e9);
+            color: #ffffff;
+          }
+          .radial {
+            padding: 12px;
+            background: radial-gradient(#0ea5e9, #0f172a);
+            color: #ffffff;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="angled"><p>Angled Multi Stop</p></div>
+        <div class="radial"><p>Radial Glow</p></div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [angled_box, radial_box] = Enum.reverse(flow.blocks)
+
+      assert angled_box.options[:background_gradient][:angle] == 135.0
+      assert length(angled_box.options[:background_gradient][:stops]) == 3
+      assert radial_box.options[:background_gradient][:type] == :radial
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      assert pdf =~ "W n"
+      assert pdf =~ " rg\n"
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Angled Multi Stop"
+      assert extracted =~ "Radial Glow"
+    end
+
+    test "lays out 2D grid with template-areas, grid-area, row span, and rows" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          .shell {
+            display: grid;
+            grid-template-columns: 120px 1fr;
+            grid-template-rows: 36px 80px;
+            grid-template-areas: "hdr hdr" "nav main";
+            gap: 8px;
+          }
+          .hdr { grid-area: hdr; background-color: #0f172a; color: #ffffff; padding: 6px; }
+          .nav { grid-area: nav; background-color: #e2e8f0; padding: 6px; }
+          .main { grid-area: main; background-color: #f8fafc; padding: 6px; }
+          .spanned-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px;
+          }
+          .tall { grid-row: span 2; border: 1px solid #94a3b8; padding: 4px; }
+          .cell { border: 1px solid #cbd5e1; padding: 4px; }
+        </style>
+      </head>
+      <body>
+        <div class="shell">
+          <div class="hdr"><p>Shell Header</p></div>
+          <div class="nav"><p>Sidebar Nav</p></div>
+          <div class="main"><p>Main Content</p></div>
+        </div>
+        <div class="spanned-grid">
+          <div class="tall"><p>Tall Span 2</p></div>
+          <div class="cell"><p>Top Right</p></div>
+          <div class="cell"><p>Bottom Right</p></div>
+        </div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [shell_grid, spanned_grid] = Enum.reverse(flow.blocks)
+
+      assert shell_grid.options[:grid_areas]["hdr"] == {0, 0, 1, 2}
+      assert shell_grid.options[:grid_areas]["nav"] == {1, 0, 1, 1}
+      assert shell_grid.options[:grid_areas]["main"] == {1, 1, 1, 1}
+      assert shell_grid.options[:row_heights] == [36.0, 80.0]
+
+      [tall_child | _] = spanned_grid.children
+      assert tall_child.options[:grid_row_span] == 2
+
+      doc = PaperForge.new()
+      shell_plan = Visual.measure(shell_grid, 400.0, doc)
+      [hdr_item, nav_item, main_item] = shell_plan.items
+      assert_in_delta hdr_item.width, 400.0, 0.5
+      assert nav_item.y > hdr_item.y
+      assert_in_delta nav_item.y, main_item.y, 0.5
+      assert main_item.x > nav_item.x
+
+      assert {:ok, rendered} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(rendered)
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Shell Header"
+      assert extracted =~ "Sidebar Nav"
+      assert extracted =~ "Main Content"
+      assert extracted =~ "Tall Span 2"
+    end
+
+    test "evaluates min(), max(), clamp() and vw, vh, ch units" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          .sized {
+            width: clamp(120px, 50vw, 240px);
+            min-height: max(24px, 4vh);
+            max-width: min(300px, 80vw);
+            padding: 2ch;
+            border: 1px solid #cbd5e1;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="sized"><p>Responsive Math Box</p></div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [sized_box] = Enum.reverse(flow.blocks)
+
+      assert sized_box.options[:width] == 240.0
+      assert_in_delta sized_box.options[:min_height], 33.68, 0.5
+      assert sized_box.options[:max_width] == 300.0
+      assert sized_box.options[:padding] == 11.0
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "Responsive Math Box"
+    end
+
+    test "matches :first-of-type, :last-of-type, :nth-of-type, :nth-last-child and ignores @keyframes/:hover" do
+      html = """
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <style>
+          @keyframes fadeIn {
+            from { opacity: 0; }
+            to { opacity: 1; }
+          }
+          .item:hover { color: #ff00ff; }
+          .wrap p:first-of-type { color: #dc2626; }
+          .wrap p:nth-of-type(even) { font-weight: bold; }
+          .wrap p:last-of-type { font-style: italic; }
+          .wrap :nth-last-child(1) { font-size: 14pt; }
+        </style>
+      </head>
+      <body>
+        <div class="wrap">
+          <div>Leading Div</div>
+          <p class="item">First Para</p>
+          <p class="item">Second Para</p>
+          <p class="item">Third Para</p>
+        </div>
+      </body>
+      </html>
+      """
+
+      assert {:ok, flow, _page_opts} = HTML.parse_document(html)
+      [_div_block, p1, p2, p3] = Enum.reverse(flow.blocks)
+
+      assert p1.options[:color] == Color.rgb255(220, 38, 38)
+      assert p2.options[:weight] == :bold
+      assert p3.options[:style] == :italic
+      assert p3.options[:size] == 14.0
+
+      assert {:ok, doc} = PaperForge.render_html(html, compress: false)
+      pdf = PaperForge.to_binary(doc)
+      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      assert extracted =~ "First Para"
+      assert extracted =~ "Second Para"
+      assert extracted =~ "Third Para"
     end
   end
 end

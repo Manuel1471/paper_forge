@@ -209,6 +209,32 @@ defmodule PaperForge.Page do
     page |> add_operation({:clip_start, segments}) |> fun.() |> add_operation(:clip_end)
   end
 
+  @doc """
+  Rotates drawing operations in the callback clockwise by `degrees` around `(cx, cy)`.
+  """
+  @spec rotate(t(), number(), number(), number(), (t() -> t())) :: t()
+  def rotate(%__MODULE__{} = page, degrees, cx, cy, fun)
+      when is_number(degrees) and is_number(cx) and is_number(cy) and is_function(fun, 1) do
+    if degrees == 0 do
+      fun.(page)
+    else
+      rad = -degrees * :math.pi() / 180.0
+      cos = :math.cos(rad)
+      sin = :math.sin(rad)
+      pdf_cy = Coordinates.point_y(page.height, cy, page.origin)
+      tx = cx - cos * cx + sin * pdf_cy
+      ty = pdf_cy - sin * cx - cos * pdf_cy
+      inv_b = Coordinates.point_y(page.height, sin, page.origin)
+      inv_d = Coordinates.point_y(page.height, cos, page.origin)
+      inv_f = Coordinates.point_y(page.height, ty, page.origin)
+
+      page
+      |> add_operation({:clip_start, [{:curve_to, cos, inv_b, -sin, inv_d, tx, inv_f}]})
+      |> fun.()
+      |> add_operation(:clip_end)
+    end
+  end
+
   @doc "Adds a vector path made of move, line, cubic curve, and close segments."
   @spec path(t(), [PaperForge.Graphics.Path.segment()], keyword()) :: t()
   def path(%__MODULE__{} = page, segments, options \\ [])
