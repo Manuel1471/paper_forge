@@ -18,24 +18,25 @@
 | --- | --- |
 | Current Release | **`v1.8.0`** (stable `1.x` SemVer contract) |
 | Runtime | **100% Pure Elixir / OTP** (`elixir ~> 1.15`) — no Chrome, no `wkhtmltopdf`, no Ghostscript, no NIFs |
-| Verification | Unit + StreamData properties + SHA-256 deterministic golden digests · **0** compiler/ExDoc warnings · **0** `mix credo --strict` issues |
+| Verification | **877** tests + StreamData fuzz properties + SHA-256 golden digests · **0** compiler/ExDoc warnings · **0** `mix credo --strict` issues · **10/10 CI** (`Elixir 1.15–1.20`, `qpdf`, `Poppler`, `pyHanko`, Mozilla `pdf.js` corpus, `pdftoppm` 150 DPI visual regression) |
 | Package & Docs | [Hex.pm](https://hex.pm/packages/paper_forge) · [HexDocs](https://hexdocs.pm/paper_forge) · [Changelog](CHANGELOG.md) |
 
 ---
 
 ## Performance Snapshot (`v1.8.0`)
 
-Measured on Apple Silicon (`Elixir 1.20.2`, `OTP 29`, `10` schedulers, `PaperForge.Cache` enabled with `max_subsets: 256`):
+Measured on Apple Silicon (`Elixir 1.20.2`, `OTP 29`, `10` schedulers, `mix run benchmarks/v1_8_suite.exs`):
 
 | Workload | Output Size | 1 Process | 10 Processes (Total) | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| **Small** (1 page · 25-row table) | **1.8 KB** | **3,103 – 3,271 PDFs/s** *(0.31 ms)* | **16,627 – 18,147 PDFs/s** | Batched table borders + compile-time width tuples |
-| **Unicode Invoice + TrueType** (1 page · `SFNSMono.ttf` subset) | **12.9 KB** *(-82%)* | **1,429 PDFs/s** *(0.70 ms)* | **7,183 – 7,413 PDFs/s** | Pure-Elixir TTF subsetting + ETS `:subset` cache |
-| **Medium** (18 pages · 500-row table) | **21.3 KB** *(-57%)* | **122 PDFs/s** *(8.2 ms)* | **576 PDFs/s** | **~10,368 pages/s** concurrent |
-| **Large** (179 pages · 5,000-row table) | **203.0 KB** *(-59%)* | **8.1 PDFs/s** *(124.2 ms)* | **28.6 PDFs/s** | **~5,119 pages/s** concurrent |
-| **Streaming 10,000 Pages** (`PaperForge.stream_to_file/3`) | **3.39 MB** | **231.5 ms** | — | **43,193 pages/s** in constant O(1) page memory |
+| **Small** (1 page native) | **1.2 KB** | **31,521 PDFs/s** *(0.02 ms)* | **32,733 PDFs/s** *(up to 64,103/s Flow)* | Direct PageCompiler fast-paths |
+| **HTML + CSS Invoice** (1 page, ~99% CSS Paged Media) | **1.7 KB** | **8,082 PDFs/s** *(0.12 ms)* | **23,687 PDFs/s** *(46,455/s simple)* | Pure-Elixir binary `HTMLParser` + supervised ETS CSS cache |
+| **Medium** (18 pages · 500-row table) | **22.5 KB** | **681 PDFs/s** *(1.39 ms)* | **2,031 PDFs/s** | **~36,556 pages/s** concurrent |
+| **Large** (179 pages · 5,000-row table) | **225.3 KB** | **32.2 PDFs/s** *(30.83 ms)* | **83.8 PDFs/s** | **~15,005 pages/s** concurrent |
+| **Streaming 10,000 Pages** (`PaperForge.stream_to_file/3`) | **3.38 MB** | **50.45 ms** *(19.8 PDFs/s)* | **78.4 PDFs/s** | **~783,800 pages/s** in constant O(1) page memory |
+| **Parse / Audit / Extract** (264 pages · 5,000 rows) | **291 KB** | **2.75 ms** parse · **1.43 ms** audit | **6.32 ms** extract *(parallel opt-in)* | **96k–184k pages/s** pure Elixir |
 
-See [`BENCHMARKS.md`](BENCHMARKS.md) for methodology, p95 values, and reproduction commands.
+See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/v1_8_suite.exs`](benchmarks/v1_8_suite.exs) for methodology, p95 values, and reproduction commands.
 
 ---
 
@@ -43,11 +44,12 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for methodology, p95 values, and reproducti
 
 | Goal | Entry Point | Guide |
 | --- | --- | --- |
-| **Build PDFs in Elixir** | `PaperForge.Flow`, `PaperForge.Theme`, `PaperForge.Page`, `PaperForge.Chart` | [`VISUAL_BLOCKS.md`](VISUAL_BLOCKS.md) |
+| **Build PDFs in Elixir** | `PaperForge.Flow`, `PaperForge.Theme`, `PaperForge.Templates`, `PaperForge.Chart` | [`VISUAL_BLOCKS.md`](VISUAL_BLOCKS.md) |
+| **Compile HTML + CSS to PDF** | `PaperForge.render_html/2`, `PaperForge.from_html/2` (~99% CSS Paged Media) | [`VISUAL_BLOCKS.md`](VISUAL_BLOCKS.md) |
 | **Design with `.paperforge`** | `PaperForge.Declarative` + `mix paper_forge.preview` + JSON Schema | [`DECLARATIVE.md`](DECLARATIVE.md) |
-| **Analyze & Extract (AI/RAG)** | `PaperForge.analyze/2`, `extract_text/2`, `extract_tables/2`, `extract_images/2` | [`INTEROPERABILITY.md`](INTEROPERABILITY.md) |
-| **Edit, Optimize & Secure Existing PDFs** | `stamp_pages/3`, `n_up/3`, `optimize/2`, `redact/2`, `Signature`, `LTV` | [`INTEROPERABILITY.md`](INTEROPERABILITY.md) |
-| **Stream 10,000+ Pages** | `PaperForge.stream_to_file/3`, `PaperForge.Cache`, `CircuitBreaker` | [`PRODUCTION.md`](PRODUCTION.md) |
+| **Analyze & Extract (AI/RAG)** | `PaperForge.audit/2`, `fetch_text/2`, `extract_tables/2`, `extract_images/2` | [`INTEROPERABILITY.md`](INTEROPERABILITY.md) |
+| **Edit, Optimize & Secure Existing PDFs** | `stamp_pages/3`, `n_up/3`, `optimize/2`, `redact_safe/2`, `Signature`, `LTV` | [`INTEROPERABILITY.md`](INTEROPERABILITY.md) |
+| **Stream 10,000+ Pages & Workers** | `PaperForge.stream_to_file/3`, `Integrations.Oban`, `Integrations.LiveView` | [`PRODUCTION.md`](PRODUCTION.md) |
 
 ---
 
