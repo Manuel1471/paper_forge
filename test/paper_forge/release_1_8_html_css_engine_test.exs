@@ -831,7 +831,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
     end
   end
 
-  describe "v1.8 HTML/CSS Engine Upgrades: data URI images, table widths, auto-breakable boxes, centering, mixed flex, and modern CSS layout" do
+  describe "HTML/CSS layout upgrades" do
     @tiny_png_b64 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
     test "embeds PNG and SVG data URI images cleanly and skips invalid data URIs gracefully" do
