@@ -2,7 +2,7 @@ defmodule PaperForge.Release18FacadeTest do
   use ExUnit.Case, async: true
 
   alias PaperForge.{AcroForm, Flow, Page, Theme}
-  alias PaperForge.PDF.Graph
+  alias PaperForge.PDF.{Analyzer, Editor, Graph, Inspection}
 
   test "Flow component delegations and sparkline/3 build valid themed PDFs" do
     {:ok, theme} = PaperForge.theme(:editorial)
@@ -58,7 +58,7 @@ defmodule PaperForge.Release18FacadeTest do
     pdf = PaperForge.to_binary(doc)
 
     assert String.starts_with?(pdf, "%PDF-1.7")
-    assert {:ok, matches} = PaperForge.search_text(pdf, "Executive Summary")
+    assert {:ok, matches} = Analyzer.search_text(pdf, "Executive Summary")
     assert matches != []
 
     sparkline_flow =
@@ -70,7 +70,7 @@ defmodule PaperForge.Release18FacadeTest do
     assert sparkline_block.options[:chart_type] == :sparkline
   end
 
-  test "Analyzer facade functions analyze/2, analyze!/2, extract_images/2, extract_links/2, search_text/3" do
+  test "Analyzer APIs audit/2, audit!/2, extract_images/2, extract_links/2, search_text/3" do
     doc =
       PaperForge.new(compress: false)
       |> PaperForge.metadata(title: "Analyzer Facade Doc", author: "PaperForge")
@@ -82,80 +82,80 @@ defmodule PaperForge.Release18FacadeTest do
 
     pdf = PaperForge.to_binary(doc)
 
-    assert {:ok, audit} = PaperForge.analyze(pdf, [])
-    assert audit == PaperForge.analyze!(pdf, [])
+    assert {:ok, audit} = PaperForge.audit(pdf, [])
+    assert audit == PaperForge.audit!(pdf, [])
     assert audit.page_count == 1
     assert hd(audit.pages).paper_size == :letter
     assert audit.security.external_links_count == 1
 
-    assert {:ok, images} = PaperForge.extract_images(pdf)
+    assert {:ok, images} = Analyzer.extract_images(pdf)
     assert is_list(images)
 
-    assert {:ok, links} = PaperForge.extract_links(pdf)
+    assert {:ok, links} = Analyzer.extract_links(pdf)
     assert Enum.any?(links, &(&1.uri == "https://example.com/docs"))
 
-    assert {:ok, hits} = PaperForge.search_text(pdf, "Audit Target")
+    assert {:ok, hits} = Analyzer.search_text(pdf, "Audit Target")
     assert length(hits) == 1
     assert hd(hits).page == 1
   end
 
-  test "Editor facade functions operate end-to-end across geometry, stamps, forms, annotations, security, composition, and outlines" do
+  test "Editor APIs operate end-to-end across geometry, stamps, forms, annotations, security, composition, and outlines" do
     base =
       PaperForge.new(compress: false)
       |> PaperForge.metadata(title: "Editable", author: "QA")
       |> PaperForge.add_page(&Page.text(&1, "Page One", x: 72, y: 700, size: 12))
       |> PaperForge.add_page(&Page.text(&1, "Page Two", x: 72, y: 700, size: 12))
 
-    assert {:ok, cropped} = PaperForge.crop_pages(base, [1], [10, 10, 500, 750])
+    assert {:ok, cropped} = Editor.crop_pages(base, [1], [10, 10, 500, 750])
     {:ok, [p1, _p2]} = Graph.pages(cropped)
     assert p1.dictionary["CropBox"] == [10, 10, 500, 750]
 
-    assert {:ok, resized} = PaperForge.resize_pages(cropped, :all, :a4, fit: :contain)
-    assert {:ok, stamped} = PaperForge.stamp_pages(resized, "CONFIDENTIAL", pages: :all)
-    assert {:ok, numbered} = PaperForge.add_page_numbers(stamped)
+    assert {:ok, resized} = Editor.resize_pages(cropped, :all, :a4, fit: :contain)
+    assert {:ok, stamped} = Editor.stamp_pages(resized, "CONFIDENTIAL", pages: :all)
+    assert {:ok, numbered} = Editor.add_page_numbers(stamped)
 
     assert {:ok, bates} =
-             PaperForge.add_bates_numbers(numbered, "PF-", bates_start: 100, bates_digits: 4)
+             Editor.add_bates_numbers(numbered, "PF-", bates_start: 100, bates_digits: 4)
 
-    assert {:ok, hits} = PaperForge.search_text(PaperForge.to_binary(bates), "PF-0100")
+    assert {:ok, hits} = Analyzer.search_text(PaperForge.to_binary(bates), "PF-0100")
     assert length(hits) == 1
 
     assert {:ok, annotated} =
-             PaperForge.add_annotation(bates, 1, :text,
+             Editor.add_annotation(bates, 1, :text,
                rect: [72, 650, 92, 670],
                contents: "Review note"
              )
 
-    assert {:ok, cleaned_annots} = PaperForge.remove_annotations(annotated, pages: :all)
-    assert {:ok, scrubbed} = PaperForge.scrub_metadata(cleaned_annots)
-    assert {:ok, sanitized} = PaperForge.sanitize(scrubbed)
+    assert {:ok, cleaned_annots} = Editor.remove_annotations(annotated, pages: :all)
+    assert {:ok, scrubbed} = Editor.scrub_metadata(cleaned_annots)
+    assert {:ok, sanitized} = Editor.sanitize(scrubbed)
 
     extra =
       PaperForge.new(compress: false)
       |> PaperForge.add_page(&Page.text(&1, "Inserted Page", x: 72, y: 700, size: 12))
 
-    assert {:ok, inserted} = PaperForge.insert_pages(sanitized, extra, 2)
+    assert {:ok, inserted} = Editor.insert_pages(sanitized, extra, 2)
     assert {:ok, [_, _, _]} = Graph.pages(inserted)
 
-    assert {:ok, replaced} = PaperForge.replace_pages(inserted, extra, [2])
+    assert {:ok, replaced} = Editor.replace_pages(inserted, extra, [2])
     assert {:ok, [_, _, _]} = Graph.pages(replaced)
 
     assert {:ok, outlined} =
-             PaperForge.set_outlines(replaced, [
+             Editor.set_outlines(replaced, [
                %{title: "Cover", page: 1},
                %{title: "Appendix", page: 3}
              ])
 
     assert [%{title: "Cover"}, %{title: "Appendix"}] =
-             PaperForge.outlines(outlined)
+             Inspection.outlines(outlined)
 
     form_doc =
       PaperForge.new(compress: false)
       |> PaperForge.add_page(&Page.text(&1, "Form", x: 50, y: 750, size: 12))
       |> AcroForm.add_field(1, :text, "signer", rect: [50, 680, 220, 705])
 
-    assert {:ok, filled} = PaperForge.fill_form(form_doc, %{"signer" => "Ada Lovelace"})
-    assert {:ok, flattened} = PaperForge.flatten_forms(filled)
+    assert {:ok, filled} = Editor.fill_form(form_doc, %{"signer" => "Ada Lovelace"})
+    assert {:ok, flattened} = Editor.flatten_forms(filled)
     catalog = Graph.resolve!(flattened, flattened.root_reference)
     assert is_nil(catalog["AcroForm"])
   end

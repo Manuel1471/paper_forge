@@ -4,6 +4,7 @@
 
 alias PaperForge.{Color, Declarative, Flow, Signature}
 alias PaperForge.Layout.Hyphenation
+alias PaperForge.PDF.{Analyzer, Editor, Inspection, StreamWriter, Transformation}
 alias PaperForge.Signature.Providers.OTP
 
 IO.puts(
@@ -20,7 +21,7 @@ svg =
 
 {doc, _report} =
   PaperForge.new(theme: :corporate, compress: true)
-  |> PaperForge.update_metadata(title: "Compat Report", author: "PaperForge CI")
+  |> Transformation.update_metadata(title: "Compat Report", author: "PaperForge CI")
   |> PaperForge.layout(
     fn flow ->
       flow
@@ -153,38 +154,38 @@ template = %{
 }
 
 {:ok, decl_doc, _} = Declarative.render(template, %{"amount" => 1250.5, "status" => "paid"})
-decl_text = PaperForge.extract_text(decl_doc) |> Enum.map_join("\n", & &1.text)
+decl_text = Inspection.extract_text(decl_doc) |> Enum.map_join("\n", & &1.text)
 true = decl_text =~ "$1,250.50"
 true = decl_text =~ "PAID"
 
 # 4. Analysis, Extraction, Search, Links, Diff
-audit = PaperForge.analyze!(pdf)
+audit = PaperForge.audit!(pdf)
 true = audit.page_count >= 2
 {:ok, opened_doc} = PaperForge.Interoperability.parse_pdf(pdf)
-spans = PaperForge.extract_text(opened_doc, layout: true)
+spans = Inspection.extract_text(opened_doc, layout: true)
 true = is_list(spans) and spans != []
-tables = PaperForge.extract_tables(opened_doc)
+tables = Inspection.extract_tables(opened_doc)
 true = is_list(tables)
-{:ok, links} = PaperForge.extract_links(pdf)
+{:ok, links} = Analyzer.extract_links(pdf)
 true = Enum.any?(links, &(&1.uri == "https://hexdocs.pm/paper_forge"))
-{:ok, matches} = PaperForge.search_text(pdf, "Solstice")
+{:ok, matches} = Analyzer.search_text(pdf, "Solstice")
 true = matches != []
 {:ok, diff_res} = PaperForge.diff(pdf, pdf)
 true = diff_res.identical?
 
 # 5. Editing: crop, resize, stamp, Bates, watermark, annotations, sanitize, optimize, n_up, redact
-{:ok, edited} = PaperForge.add_bates_numbers(doc, "CI-", pages: :all)
+{:ok, edited} = Editor.add_bates_numbers(doc, "CI-", pages: :all)
 
 {:ok, edited} =
-  PaperForge.add_annotation(edited, 1, :text, rect: [10, 10, 30, 30], contents: "Note")
+  Editor.add_annotation(edited, 1, :text, rect: [10, 10, 30, 30], contents: "Note")
 
-{:ok, edited} = PaperForge.remove_annotations(edited, subtypes: ["Text"])
-{:ok, edited} = PaperForge.set_outlines(edited, [%{title: "Page 1", page: 1}])
-{:ok, optimized, _opt_report} = PaperForge.optimize_with_report(edited)
-{:ok, nup} = PaperForge.n_up(optimized, 2, border: true)
-true = PaperForge.analyze!(PaperForge.to_binary(nup)).page_count >= 1
+{:ok, edited} = Editor.remove_annotations(edited, subtypes: ["Text"])
+{:ok, edited} = Editor.set_outlines(edited, [%{title: "Page 1", page: 1}])
+{:ok, optimized, _opt_report} = Editor.optimize_with_report(edited)
+{:ok, nup} = Editor.n_up(optimized, 2, border: true)
+true = PaperForge.audit!(PaperForge.to_binary(nup)).page_count >= 1
 {:ok, redacted_doc} = PaperForge.redact(pdf, patterns: [:emails], scrub_metadata: true)
-redacted_text = PaperForge.extract_text(redacted_doc) |> Enum.map_join("\n", & &1.text)
+redacted_text = Inspection.extract_text(redacted_doc) |> Enum.map_join("\n", & &1.text)
 refute_email = not (redacted_text =~ "ops@solsticegrid.io")
 true = refute_email
 
@@ -194,7 +195,7 @@ pages =
     PaperForge.Page.new() |> PaperForge.Page.text("P#{n}", x: 72, y: 760, size: 12)
   end)
 
-{:ok, streamed_pdf} = PaperForge.stream_to_binary(pages, compression_level: 1)
+{:ok, streamed_pdf} = StreamWriter.stream_to_binary(pages, compression_level: 1)
 true = String.starts_with?(streamed_pdf, "%PDF-")
 
 # 7. AES-256 Encryption & Decryption
@@ -204,7 +205,7 @@ enc_pdf =
   )
 
 {:ok, reopened} = PaperForge.Interoperability.parse_pdf(enc_pdf, password: "secret")
-true = PaperForge.analyze!(reopened).page_count == audit.page_count
+true = PaperForge.audit!(reopened).page_count == audit.page_count
 
 # 8. Pure-OTP PAdES Signing (unencrypted + encrypted PDFs) + Cryptographic Verification + X.509 Trust Store
 {:ok, signed_pdf} =
@@ -277,7 +278,7 @@ html = """
 
 {:ok, html_flow, html_page_opts} = PaperForge.from_html(html)
 {html_doc, _} = PaperForge.new() |> PaperForge.layout(fn _ -> html_flow end, html_page_opts)
-html_text = PaperForge.extract_text(html_doc) |> Enum.map_join("\n", & &1.text)
+html_text = Inspection.extract_text(html_doc) |> Enum.map_join("\n", & &1.text)
 true = html_text =~ "HTML Engine Invoice"
 true = html_text =~ "$499.00"
 
@@ -350,7 +351,7 @@ true = bang_text == fetched_text
 true = inspection.pages == audit.page_count
 
 {:ok, safe_redacted_doc} =
-  PaperForge.redact_safe(pdf, patterns: [:emails], scrub_metadata: true)
+  PaperForge.redact(pdf, patterns: [:emails], scrub_metadata: true)
 
 safe_redacted_text = PaperForge.extract_text!(safe_redacted_doc, format: :text)
 true = not (safe_redacted_text =~ "ops@solsticegrid.io")
@@ -358,11 +359,11 @@ true = not (safe_redacted_text =~ "ops@solsticegrid.io")
 audited = PaperForge.audit!(pdf)
 true = audited.page_count == audit.page_count
 
-streamed_bang_pdf = PaperForge.stream_to_binary!(pages, compression_level: 1)
-true = streamed_bang_pdf == streamed_pdf
+{:ok, streamed_bin_pdf} = StreamWriter.stream_to_binary(pages, compression_level: 1)
+true = streamed_bin_pdf == streamed_pdf
 
-optimized_bang = PaperForge.optimize!(edited)
-true = String.starts_with?(PaperForge.to_binary(optimized_bang), "%PDF-")
+{:ok, optimized_doc} = Editor.optimize(edited)
+true = String.starts_with?(PaperForge.to_binary(optimized_doc), "%PDF-")
 
 {:ok, parsed_streamed} = PaperForge.Interoperability.parse_pdf(streamed_pdf)
 seq_default_pages = PaperForge.PDF.TextExtractor.extract(parsed_streamed)

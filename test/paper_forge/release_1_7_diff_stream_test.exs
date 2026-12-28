@@ -1,6 +1,8 @@
 defmodule PaperForge.Release17DiffStreamTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.{Object, Page}
   alias PaperForge.PDF.{Diff, StreamWriter}
 
@@ -200,13 +202,13 @@ defmodule PaperForge.Release17DiffStreamTest do
       assert bytes > 0
 
       doc = PaperForge.open!(path)
-      assert PaperForge.page_count(doc) == 500
+      assert Inspection.page_count(doc) == 500
 
-      meta = PaperForge.metadata(doc)
+      meta = Inspection.metadata(doc)
       assert meta["Title"] == "500-Page Ledger"
       assert meta["Author"] == "PaperForge StreamWriter"
 
-      extracted = PaperForge.extract_text(doc, pages: [1, 250, 500])
+      extracted = Inspection.extract_text(doc, pages: [1, 250, 500])
 
       assert extracted == [
                %{page: 1, text: "Ledger Statement Page 1\nAccount Entry #10"},

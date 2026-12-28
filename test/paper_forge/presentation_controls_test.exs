@@ -1,7 +1,8 @@
 defmodule PaperForge.PresentationControlsTest do
   use ExUnit.Case, async: true
+
   alias PaperForge.{Chart, Declarative, Page, Stream}
-  alias PaperForge.PDF.Graph
+  alias PaperForge.PDF.{Graph, Inspection}
 
   defp template(blocks, styles \\ %{}, forms \\ []) do
     %{
@@ -46,7 +47,7 @@ defmodule PaperForge.PresentationControlsTest do
     assert form.options[:font_size] == 10
     assert form.options[:padding] == 4
     assert {:ok, doc, _} = Declarative.render(source)
-    [field] = PaperForge.forms(doc)
+    [field] = Inspection.forms(doc)
     %Stream{data: data} = Graph.resolve!(doc, field.dictionary["AP"]["N"])
     content = IO.iodata_to_binary(data)
     refute content =~ " B "

@@ -14,17 +14,13 @@ Welcome to PaperForge v1.8.0. This guide provides practical rules and patterns f
 ### Facade Return-Contract Convention
 
 - Every fallible `PaperForge` facade operation exposes `{:ok, result} | {:error, reason}` (or `:ok | {:error, reason}`) paired with a bang `!` variant that raises `ArgumentError`.
-- For `1.x` backwards compatibility, `extract_text/2`, `extract_tables/2`, and `extract_attachments/1` retain their direct return values and `redact/2` remains unchanged; use `fetch_text/2` / `extract_text!/2` and `redact_safe/2` / `redact!/2` for explicit uniform tuple/bang contracts.
-- Prefer `audit/2` / `audit!/2` for deep PDF analysis and `inspect_document/1` / `fetch_inspection/2` for structural inventory instead of the legacy `analyze/1` vs `analyze/2` arity split.
-- All read, extract, audit, redact, split, and `extract_pages` facade functions accept either `%PaperForge.Document{}` or a raw PDF binary.
+- Use `PaperForge.audit/2` / `audit!/2` for deep PDF analysis, `PaperForge.inspect_document/1` / `fetch_inspection/2` for structural inventory, `PaperForge.fetch_text/2` / `extract_text!/2` for text extraction, and `PaperForge.redact/2` / `redact!/2` for content redaction.
+- Call specialized operations directly on their canonical modules: `PaperForge.PDF.Editor`, `PaperForge.PDF.Transformation`, `PaperForge.PDF.Inspection`, `PaperForge.PDF.Analyzer`, `PaperForge.PDF.StreamWriter`, `PaperForge.PDF.IncrementalWriter`, and `PaperForge.Interoperability`.
 
-## 2. Deprecation Warnings
+## 2. Removed Legacy Functions
 
 > [!CAUTION]
-> **Never** use deprecated functions:
-> - `PaperForge.add_flow/4` (use `PaperForge.flow/2` and document flows instead)
-> - `PaperForge.layout_flow/4`
-> - `PaperForge.add_table/4` (use block definitions or declarative tables)
+> Legacy `add_flow/4`, `layout_flow/4`, and `add_table/4` (and `PaperForge.Legacy.*`) have been removed in v2.0. Always use `PaperForge.layout/3` with `PaperForge.Flow`.
 
 ## 3. Phoenix, LiveView & Oban Production Patterns
 
@@ -45,12 +41,12 @@ end
 - **`PaperForge.Integrations.Oban`**: Background PDF generation workers with structured telemetry, retry-safe deterministic rendering, and bounded memory usage.
 
 ### Constant-Memory Streaming for Large PDFs (10,000+ Pages)
-For large reports, use `PaperForge.stream_to_file/3` (or `PaperForge.stream_to_binary/2` for in-memory streaming) with tunable `compression_level: 0..9` to keep memory flat:
+For large reports, use `PaperForge.PDF.StreamWriter.stream_to_file/3` (or `PaperForge.PDF.StreamWriter.stream_to_binary/2` for in-memory streaming) with tunable `compression_level: 0..9` to keep memory flat:
 ```elixir
 path = Path.join(System.tmp_dir!(), "report-#{Ecto.UUID.generate()}.pdf")
 
 try do
-  PaperForge.stream_to_file(document, path, compression_level: 6)
+  PaperForge.PDF.StreamWriter.stream_to_file(pages, path, compression_level: 6)
 
   conn
   |> put_resp_content_type("application/pdf")
@@ -87,9 +83,9 @@ Expose runtime health and Telemetry metrics with `PaperForge.Runtime.LiveDashboa
 - **Themes, Components & Templates**: `PaperForge.Theme` (`:minimal`, `:corporate`, `:editorial`, `:modern`, `:dark` via `PaperForge.theme/1` / `PaperForge.Theme.extend/2`), `PaperForge.Layout.Components`, and `PaperForge.Templates` (`invoice/2`, `receipt/2`, `statement/2`, `report/2`); Box Model upgrades (per-side padding/borders, percentage/`:fill` widths, `justify:`, `shadow`, `opacity`, `background_gradient`), rich inline spans (`background`, `underline`, `strikethrough`, `superscript`, `subscript`), and `striped: true` tables.
 - **Charts v2 & Native QR**: `:stacked_bar`, `:stacked_horizontal_bar`, `:sparkline`, threshold `annotations:`, `value_formatter:` (`:currency | :percent | :compact`), and native pure-Elixir QR code generation (versions 1–40).
 - **Unified Inspection, Audit & Editing**:
-  - Open any PDF with `PaperForge.open/2` and run comprehensive preflight/security/compliance checks with `PaperForge.audit/2` or `PaperForge.analyze/2` (page geometry, fonts, images with effective DPI preflight, security threat flags, size bloat breakdown).
-  - Binary-or-Document extraction: `PaperForge.extract_text/2` (`layout: true`), `PaperForge.extract_tables/2`, `PaperForge.extract_attachments/1`, `PaperForge.extract_images/2`, `PaperForge.extract_links/2`, and `PaperForge.search_text/3` accept either a PDF binary or an opened `%PaperForge.Document{}`.
-  - `PaperForge.PDF.Editor` & top-level helpers: `optimize/2` / `optimize_with_report/2`, `n_up/3`, `merge/2`, `split/2`, `extract_pages/2`, `overlay/3`, `crop_pages/4`, `resize_pages/4`, `stamp_pages/3`, `add_page_numbers/2`, `add_bates_numbers/3`, `fill_form/3`, `flatten_forms/2`, `add_annotation/4`, `remove_annotations/2`, `scrub_metadata/2`, `sanitize/2`, `insert_pages/4`, `replace_pages/4`, `set_outlines/3`, diagonal/tiled `add_watermark/3`, and incremental updates via `PaperForge.write_incremental/3`.
+  - Open any PDF with `PaperForge.open/2` and run comprehensive preflight/security/compliance checks with `PaperForge.audit/2` (page geometry, fonts, images with effective DPI preflight, security threat flags, size bloat breakdown).
+  - Binary-or-Document extraction: `PaperForge.fetch_text/2` (`layout: true`), `PaperForge.PDF.Inspection.extract_tables/2`, `PaperForge.PDF.Inspection.extract_attachments/1`, `PaperForge.PDF.Analyzer.extract_images/2`, `PaperForge.PDF.Analyzer.extract_links/2`, and `PaperForge.PDF.Analyzer.search_text/3` accept either a PDF binary or an opened `%PaperForge.Document{}`.
+  - `PaperForge.PDF.Editor`, `PaperForge.PDF.Transformation`, and `PaperForge.PDF.IncrementalWriter`: `Editor.optimize/2` / `optimize_with_report/2`, `Editor.n_up/3`, `PaperForge.merge/2`, `PaperForge.split/2`, `PaperForge.Interoperability.import_pages/2`, `PaperForge.overlay/3`, `Editor.crop_pages/4`, `Editor.resize_pages/4`, `Editor.stamp_pages/3`, `Editor.add_page_numbers/2`, `Editor.add_bates_numbers/3`, `Editor.fill_form/3`, `Editor.flatten_forms/2`, `Editor.add_annotation/4`, `Editor.remove_annotations/2`, `Editor.scrub_metadata/2`, `Editor.sanitize/2`, `Editor.insert_pages/4`, `Editor.replace_pages/4`, `Editor.set_outlines/3`, diagonal/tiled `Transformation.add_watermark/3`, and incremental updates via `PaperForge.PDF.IncrementalWriter.write/3`.
 - **Real PII Redaction & PDF Diff**: Permanently remove sensitive content with `PaperForge.redact/2` (presets `:emails`, `:credit_cards`, `:ssn`, `:curp`, `:rfc`, `:phones`, plus `scrub_metadata: true`) and compare documents with `PaperForge.diff/3`.
 - **Enterprise Compliance & Accessibility**:
   - **CFDI 4.0 (SAT Mexico)**: Generate compliant CFDI invoices with native QR verification codes via `PaperForge.Compliance.CFDI` (`PaperForge.cfdi_invoice/2`).

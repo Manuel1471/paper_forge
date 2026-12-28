@@ -22,7 +22,7 @@ defmodule PaperForge.Templates do
   alias PaperForge.Flow
   alias PaperForge.Theme
 
-  @allowed_options [:theme, :compress, :auto_tag]
+  @allowed_options [:theme, :compress, :auto_tag, :fonts]
 
   @trend_allowlist %{
     :up => :up,
@@ -210,6 +210,7 @@ defmodule PaperForge.Templates do
   defp build_document(title, config, flow_fun) do
     doc =
       PaperForge.new(theme: config.theme, compress: config.compress)
+      |> register_template_fonts(config.fonts)
       |> PaperForge.metadata(title: title, creator: "PaperForge")
       |> PaperForge.flow(flow_fun)
 
@@ -218,6 +219,14 @@ defmodule PaperForge.Templates do
     else
       doc
     end
+  end
+
+  defp register_template_fonts(doc, []), do: doc
+
+  defp register_template_fonts(doc, fonts) do
+    Enum.reduce(fonts, doc, fn {font_key, font_opts}, current ->
+      Document.register_font(current, font_key, font_opts)
+    end)
   end
 
   defp resolve_options!(opts) do
@@ -237,8 +246,24 @@ defmodule PaperForge.Templates do
 
     compress = validate_boolean!(Keyword.get(opts, :compress, true), :compress)
     auto_tag = validate_boolean!(Keyword.get(opts, :auto_tag, false), :auto_tag)
+    fonts = validate_fonts!(Keyword.get(opts, :fonts, []))
 
-    %{theme: theme, compress: compress, auto_tag: auto_tag}
+    %{theme: theme, compress: compress, auto_tag: auto_tag, fonts: fonts}
+  end
+
+  defp validate_fonts!(fonts) when is_list(fonts) do
+    if Enum.all?(fonts, fn
+         {key, opts} when is_atom(key) and is_list(opts) -> true
+         _ -> false
+       end) do
+      fonts
+    else
+      raise ArgumentError, "invalid :fonts option: expected keyword list of font options"
+    end
+  end
+
+  defp validate_fonts!(other) do
+    raise ArgumentError, "invalid :fonts option: #{inspect(other)}"
   end
 
   defp validate_boolean!(val, _key) when is_boolean(val), do: val

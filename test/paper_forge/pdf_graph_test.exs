@@ -1,7 +1,8 @@
 defmodule PaperForge.PDF.GraphTest do
   use ExUnit.Case, async: true
+
   alias PaperForge.{Interoperability, Reference}
-  alias PaperForge.PDF.Graph
+  alias PaperForge.PDF.{Graph, Transformation}
   alias PaperForge.Test.PDFFixture, as: Fixture
 
   def nested do
@@ -78,7 +79,7 @@ defmodule PaperForge.PDF.GraphTest do
       )
 
     assert {:ok, document} = Interoperability.parse_pdf(pdf)
-    document = PaperForge.rotate_pages(document, [1], 90)
+    document = Transformation.rotate_pages(document, [1], 90)
     assert {:ok, reopened} = document |> PaperForge.to_binary() |> Interoperability.parse_pdf()
     assert reopened.objects[3].generation == 7
     assert reopened.objects[3].value["Rotate"] == 90

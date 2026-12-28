@@ -1,6 +1,8 @@
 defmodule PaperForge.Release17PolishTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.{AcroForm, Chart, Declarative, Page}
 
   describe "declarative .paperforge literal dollar signs" do
@@ -40,7 +42,7 @@ defmodule PaperForge.Release17PolishTest do
       assert chart_block.options[:color] == PaperForge.Color.rgb255(0x1B, 0x36, 0x5D)
 
       assert {:ok, document, _report} = Declarative.render(source)
-      [%{text: text}] = PaperForge.extract_text(document)
+      [%{text: text}] = Inspection.extract_text(document)
       assert text =~ "$842M"
       assert text =~ "$colors.navy"
 
@@ -85,7 +87,7 @@ defmodule PaperForge.Release17PolishTest do
           )
         end)
 
-      [%{text: text}] = PaperForge.extract_text(document)
+      [%{text: text}] = Inspection.extract_text(document)
       assert text =~ "Gulf Storage Hub"
       assert text =~ "Andean High-Alt"
       assert text =~ "Nordic Grid"
@@ -114,7 +116,7 @@ defmodule PaperForge.Release17PolishTest do
           value: "stable"
         )
 
-      [%{text: text}] = PaperForge.extract_text(document)
+      [%{text: text}] = Inspection.extract_text(document)
 
       assert text =~ "Preferences"
       assert text =~ "Accept terms"
@@ -138,7 +140,7 @@ defmodule PaperForge.Release17PolishTest do
           value: "a"
         )
 
-      [%{text: text}] = PaperForge.extract_text(document)
+      [%{text: text}] = Inspection.extract_text(document)
       assert String.trim(text) == ""
     end
   end
@@ -177,7 +179,7 @@ defmodule PaperForge.Release17PolishTest do
       assert String.starts_with?(pdf, "%PDF-")
       assert String.ends_with?(pdf, "%%EOF\n")
 
-      [%{text: text}] = PaperForge.extract_text(document)
+      [%{text: text}] = Inspection.extract_text(document)
       assert text =~ "tipografica"
     end
   end

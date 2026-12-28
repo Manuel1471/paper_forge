@@ -1,6 +1,8 @@
 defmodule PaperForge.PDF.InspectionTest do
   use ExUnit.Case, async: false
+
   alias Mix.Tasks.PaperForge.Inspect
+  alias PaperForge.PDF.Inspection
   alias PaperForge.Test.PDFFixture, as: Fixture
 
   @tag :tmp_dir
@@ -28,14 +30,14 @@ defmodule PaperForge.PDF.InspectionTest do
     File.write!(path, Fixture.classic(objects, %{"Info" => PaperForge.Reference.new(6)}))
     assert {:ok, document} = PaperForge.open(path)
     assert PaperForge.open!(path) == document
-    assert PaperForge.page_count(document) == 1
-    assert PaperForge.metadata(document)["Title"] == "Agreement"
-    assert [%{name: "Client"}] = PaperForge.forms(document)
-    assert [%{page: 1}] = PaperForge.annotations(document)
-    assert [%{name: "terms.txt"}] = PaperForge.attachments(document)
-    assert [%{title: "Introduction", children: []}] = PaperForge.outlines(document)
-    assert [%{verification: :not_performed}] = PaperForge.signatures(document)
-    assert {:ok, report} = PaperForge.analyze(document)
+    assert Inspection.page_count(document) == 1
+    assert Inspection.metadata(document)["Title"] == "Agreement"
+    assert [%{name: "Client"}] = Inspection.forms(document)
+    assert [%{page: 1}] = Inspection.annotations(document)
+    assert [%{name: "terms.txt"}] = Inspection.attachments(document)
+    assert [%{title: "Introduction", children: []}] = Inspection.outlines(document)
+    assert [%{verification: :not_performed}] = Inspection.signatures(document)
+    assert {:ok, report} = Inspection.analyze(document)
     assert report.page_count == 1
     assert report.object_count == 15
     assert length(report.duplicate_resources) == 1
@@ -65,7 +67,7 @@ defmodule PaperForge.PDF.InspectionTest do
         |> Map.put("MarkInfo", missing)
       end)
 
-    assert {:ok, report} = PaperForge.analyze(document)
+    assert {:ok, report} = Inspection.analyze(document)
     assert :invalid_acroform in report.issues
     assert :invalid_names_dictionary in report.issues
     assert {:broken_reference, 99, 0} in report.issues
@@ -88,7 +90,7 @@ defmodule PaperForge.PDF.InspectionTest do
         &Map.put(&1, "Outlines", PaperForge.Reference.new(4))
       )
 
-    assert {:ok, report} = PaperForge.analyze(document)
+    assert {:ok, report} = Inspection.analyze(document)
     assert :cyclic_outline_tree in report.issues
   end
 end

@@ -1,6 +1,8 @@
 defmodule PaperForge.Release18CFDITest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.Compliance.CFDI
 
   @uuid "550E8400-E29B-41D4-A716-446655440000"
@@ -231,7 +233,9 @@ defmodule PaperForge.Release18CFDITest do
       assert pdf1 == pdf2
 
       parsed = PaperForge.open!(pdf1)
-      extracted = parsed |> PaperForge.extract_text() |> Enum.map_join("\n", & &1.text)
+
+      extracted =
+        parsed |> Inspection.extract_text() |> Enum.map_join("\n", & &1.text)
 
       assert extracted =~ @uuid
       assert extracted =~ "EKU9003173C9"

@@ -371,11 +371,13 @@ jobs:
               assert vera_exceptions == 0, f"{pdf_path}: veraPDF veraExceptions={vera_exceptions}"
               assert failed_jobs == 0, f"{pdf_path}: veraPDF failedJobs={failed_jobs}"
               assert job_status == "normal", f"{pdf_path}: unexpected jobEndStatus={job_status}"
+              assert is_compliant, f"{pdf_path}: veraPDF isCompliant={is_compliant} (failedRules={failed_rules})"
+              assert failed_rules == 0, f"{pdf_path}: veraPDF failedRules={failed_rules} (expected 0)"
               assert passed_rules >= min_passed_rules, (
                   f"{pdf_path}: passedRules={passed_rules} dropped below baseline floor {min_passed_rules}"
               )
 
-          print("\nALL VERAPDF STRUCTURAL & BASELINE CHECKS PASSED")
+          print("\nALL VERAPDF ZERO-FAILURE COMPLIANCE CHECKS PASSED")
           PY
 
       - name: Validate Factur-X hybrid invoice with Mustang
@@ -422,16 +424,20 @@ jobs:
           assert pdf_batch is not None, "Missing embedded veraPDF batchSummary in Mustang report"
           failed_to_parse = int(pdf_batch.attrib.get("failedToParse", "1"))
           vera_exceptions = int(pdf_batch.attrib.get("veraExceptions", "1"))
-          pdf_details = root.find(".//pdf/report//validationReport/details")
+          pdf_report = root.find(".//pdf/report//validationReport")
+          assert pdf_report is not None, "Missing embedded veraPDF validationReport in Mustang report"
+          pdf_is_compliant = pdf_report.attrib.get("isCompliant") == "true"
+          pdf_details = pdf_report.find("details")
           pdf_passed = int(pdf_details.attrib.get("passedRules", "0"))
           pdf_failed = int(pdf_details.attrib.get("failedRules", "0"))
 
           print(
               f"Mustang Summary: overall={overall_status} | xml={xml_status} "
               f"(profile={profile}, schematron={fired_rules} fired / {failed_rules} failed) | "
-              f"pdf/a-3b={pdf_passed} passed / {pdf_failed} failed"
+              f"pdf/a-3b={pdf_passed} passed / {pdf_failed} failed (compliant={pdf_is_compliant})"
           )
 
+          assert overall_status == "valid", f"Mustang overall validation failed: status={overall_status}"
           assert xml_status == "valid", f"Factur-X XML validation failed: status={xml_status}"
           assert profile == "urn:factur-x.eu:1p0:minimum", f"Unexpected profile: {profile}"
           assert fired_rules > 0 and failed_rules == 0, (
@@ -440,6 +446,8 @@ jobs:
           assert failed_to_parse == 0 and vera_exceptions == 0, (
               f"Mustang PDF parse error: failedToParse={failed_to_parse}, veraExceptions={vera_exceptions}"
           )
+          assert pdf_is_compliant, f"Mustang PDF/A-3b isCompliant={pdf_is_compliant} (failedRules={pdf_failed})"
+          assert pdf_failed == 0, f"Mustang PDF/A-3b failedRules={pdf_failed} (expected 0)"
           assert pdf_passed >= 140, f"PDF/A-3b passedRules={pdf_passed} dropped below floor 140"
 
           print("ALL MUSTANG FACTUR-X CHECKS PASSED")

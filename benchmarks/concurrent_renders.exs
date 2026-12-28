@@ -118,7 +118,7 @@ end
 reference = renderer.(0)
 reference_pdf = if is_map(reference), do: reference.pdf, else: reference
 {:ok, reference_doc} = PaperForge.PDF.Parser.parse(reference_pdf)
-^expected_pages = PaperForge.page_count(reference_doc)
+^expected_pages = PaperForge.PDF.Inspection.page_count(reference_doc)
 ^reference = renderer.(0)
 reference_validation = validate.(reference)
 if path = System.get_env("REFERENCE_PDF"), do: File.write!(path, reference_pdf)

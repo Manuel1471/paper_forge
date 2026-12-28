@@ -80,7 +80,7 @@ defmodule PaperForge.Release18OptimizeNupTest do
     test "compresses streams, deduplicates identical streams, and removes orphan objects" do
       doc = build_bloated_doc()
 
-      assert {:ok, optimized, report} = PaperForge.optimize_with_report(doc)
+      assert {:ok, optimized, report} = Editor.optimize_with_report(doc)
       assert report.bytes_after < report.bytes_before
       assert report.deduplicated_streams >= 2
       assert report.compressed_streams > 0
@@ -88,9 +88,9 @@ defmodule PaperForge.Release18OptimizeNupTest do
 
       pdf_bytes = PaperForge.to_binary(optimized)
       assert {:ok, parsed} = Parser.parse(pdf_bytes)
-      assert PaperForge.page_count(parsed) == 3
+      assert Inspection.page_count(parsed) == 3
 
-      pages_text = PaperForge.extract_text(parsed, format: :pages)
+      pages_text = Inspection.extract_text(parsed, format: :pages)
       assert Enum.at(pages_text, 0).text =~ "Bloated Page 1"
       assert Enum.at(pages_text, 1).text =~ "Bloated Page 2"
       assert Enum.at(pages_text, 2).text =~ "Bloated Page 3"
@@ -99,13 +99,13 @@ defmodule PaperForge.Release18OptimizeNupTest do
     test "optimize/2 accepts raw PDF binary and returns {:ok, document}" do
       raw_pdf = build_bloated_doc() |> PaperForge.to_binary()
 
-      assert {:ok, optimized} = PaperForge.optimize(raw_pdf, compression_level: 9)
+      assert {:ok, optimized} = Editor.optimize(raw_pdf, compression_level: 9)
       assert %Document{} = optimized
 
       optimized_pdf = PaperForge.to_binary(optimized)
       assert byte_size(optimized_pdf) < byte_size(raw_pdf)
       assert {:ok, parsed} = Parser.parse(optimized_pdf)
-      assert PaperForge.page_count(parsed) == 3
+      assert Inspection.page_count(parsed) == 3
     end
 
     test "respects feature toggle options" do
@@ -155,11 +155,11 @@ defmodule PaperForge.Release18OptimizeNupTest do
   describe "n_up/3" do
     test "2-up reduces 4 pages to 2 landscape pages and preserves all text" do
       doc = build_four_page_doc()
-      assert {:ok, imposed} = PaperForge.n_up(doc, 2, border: true)
+      assert {:ok, imposed} = Editor.n_up(doc, 2, border: true)
 
       pdf_bytes = PaperForge.to_binary(imposed)
       assert {:ok, parsed} = Parser.parse(pdf_bytes)
-      assert PaperForge.page_count(parsed) == 2
+      assert Inspection.page_count(parsed) == 2
 
       pages = Graph.pages!(parsed)
       [bx0, by0, bx1, by1] = pages |> hd() |> Map.fetch!(:dictionary) |> Map.fetch!("MediaBox")
@@ -175,11 +175,13 @@ defmodule PaperForge.Release18OptimizeNupTest do
 
     test "4-up reduces 4 pages to 1 portrait page and preserves all text" do
       raw_pdf = build_four_page_doc() |> PaperForge.to_binary()
-      assert {:ok, imposed} = PaperForge.n_up(raw_pdf, 4, page_size: :letter, border: true)
+
+      assert {:ok, imposed} =
+               Editor.n_up(raw_pdf, 4, page_size: :letter, border: true)
 
       pdf_bytes = PaperForge.to_binary(imposed)
       assert {:ok, parsed} = Parser.parse(pdf_bytes)
-      assert PaperForge.page_count(parsed) == 1
+      assert Inspection.page_count(parsed) == 1
 
       pages = Graph.pages!(parsed)
       [bx0, by0, bx1, by1] = pages |> hd() |> Map.fetch!(:dictionary) |> Map.fetch!("MediaBox")
@@ -197,11 +199,15 @@ defmodule PaperForge.Release18OptimizeNupTest do
       doc = build_four_page_doc()
 
       assert {:ok, imposed} =
-               PaperForge.n_up(doc, {2, 1}, orientation: :landscape, margin: 16, gap: 8)
+               Editor.n_up(doc, {2, 1},
+                 orientation: :landscape,
+                 margin: 16,
+                 gap: 8
+               )
 
       pdf_bytes = PaperForge.to_binary(imposed)
       assert {:ok, parsed} = Parser.parse(pdf_bytes)
-      assert PaperForge.page_count(parsed) == 2
+      assert Inspection.page_count(parsed) == 2
 
       text = Inspection.extract_text(parsed, format: :text)
 

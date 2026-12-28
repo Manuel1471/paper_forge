@@ -48,14 +48,14 @@ Zero external binaries (`openssl` is never required):
 
 `PaperForge` exposes consistent tagged-tuple and bang `!` pairs accepting either a `%PaperForge.Document{}` or a raw PDF binary/path:
 
-- **Open, Audit & Extract**: `open/2`, `audit/2` (`audit!/2`), `analyze/2`, `fetch_text/2` (`extract_text!/2`, `layout: true` for positioned AI/RAG spans), `extract_tables/2`, `extract_images/2`, `extract_links/2`, `extract_attachments/1`, `search_text/3`, and `diff/3`.
-- **Safe Redaction**: `redact_safe/2` (`redact/2`) physically removes matched PII (`:emails`, `:credit_cards`, `:ssn`, `:curp`, `:rfc`, `:phones`, custom regex, `scrub_metadata: true`) from content streams and Form XObjects.
-- **Editing, Imposition & Optimization (`PaperForge.PDF.Editor` & `Composer`)**: `optimize/2`, `optimize_with_report/2`, `n_up/3`, `crop_pages/4`, `resize_pages/4`, `stamp_pages/3`, `add_page_numbers/2`, `add_bates_numbers/3`, `fill_form/3`, `flatten_forms/2`, `add_annotation/4`, `remove_annotations/2`, `scrub_metadata/2`, `sanitize/2`, `insert_pages/4`, `replace_pages/4`, `set_outlines/3`, `merge/2`, `split/2`, `extract_pages/2`, and `overlay/3` (plus `!` variants).
+- **Open, Audit & Extract**: `PaperForge.open/2`, `PaperForge.audit/2` (`audit!/2`), `PaperForge.inspect_document/1` (`fetch_inspection/2`), `PaperForge.fetch_text/2` (`extract_text!/2`, `layout: true` for positioned AI/RAG spans), `PaperForge.diff/3`; and on specialized modules: `PaperForge.PDF.Inspection.extract_tables/2`, `extract_attachments/1`, `PaperForge.PDF.Analyzer.extract_images/2`, `extract_links/2`, and `search_text/3`.
+- **Safe Redaction**: `PaperForge.redact/2` (`redact!/2`) physically removes matched PII (`:emails`, `:credit_cards`, `:ssn`, `:curp`, `:rfc`, `:phones`, custom regex, `scrub_metadata: true`) from content streams and Form XObjects.
+- **Editing, Imposition & Optimization**: `PaperForge.merge/2`, `PaperForge.split/2`, `PaperForge.overlay/3` (plus `!` variants), `PaperForge.Interoperability.import_pages/2`, `PaperForge.PDF.Transformation` (`delete_pages/2`, `reorder_pages/2`, `rotate_pages/3`, `update_metadata/2`, `normalize/1`, `add_watermark/3`), and `PaperForge.PDF.Editor` (`optimize/2`, `optimize_with_report/2`, `n_up/3`, `crop_pages/4`, `resize_pages/4`, `stamp_pages/3`, `add_page_numbers/2`, `add_bates_numbers/3`, `fill_form/3`, `flatten_forms/2`, `add_annotation/4`, `remove_annotations/2`, `scrub_metadata/2`, `sanitize/2`, `insert_pages/4`, `replace_pages/4`, `set_outlines/3`).
 
 ## 5. Production Integrations, Streaming & Observability
 
 - **Background Jobs & LiveView**: use zero-dependency `PaperForge.Integrations.Oban` for async job rendering and `PaperForge.Integrations.LiveView` for non-blocking LiveView PDF downloads; use `send_download(conn, {:binary, pdf})` in Phoenix controllers.
-- **Constant-Memory Streaming**: stream 10,000+ page documents in O(1) page memory with `PaperForge.stream_to_file/3` or `PaperForge.stream_to_binary/2` (`compression_level: 0..9`).
+- **Constant-Memory Streaming**: stream 10,000+ page documents in O(1) page memory with `PaperForge.PDF.StreamWriter.stream_to_file/3` or `PaperForge.PDF.StreamWriter.stream_to_binary/2` (`compression_level: 0..9`).
 - **Supervision & Telemetry**: supervise `{PaperForge.Cache, max_templates: 128, max_fonts: 64, max_subsets: 256}` and `PaperForge.Runtime.CircuitBreaker`; observe metrics with `PaperForge.Runtime.LiveDashboard` (`snapshot/0`, `metric_definitions/0`, `format_report/0`).
 
 ## 6. Built-in MCP Server (`mix paper_forge.mcp`)
@@ -91,7 +91,7 @@ Add to Claude Code, Cursor, Antigravity, or Gemini CLI MCP config:
 
 ## 7. Prohibitions & Invariants
 
-- Never recommend deprecated functions (`add_flow/4`, `layout_flow/4`, `add_table/4`).
+- Never recommend removed legacy functions (`add_flow/4`, `layout_flow/4`, `add_table/4`).
 - Never embed passwords, private keys, or secrets inside `.paperforge` declarative JSON templates.
 - Never dynamically create atoms from untrusted input; validate keys and enum values against explicit allowlists.
 - Preserve pure-Elixir/OTP design (zero external binaries or native dependencies) and deterministic PDF output.

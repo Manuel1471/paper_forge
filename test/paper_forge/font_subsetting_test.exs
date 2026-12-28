@@ -1,6 +1,8 @@
 defmodule PaperForge.FontSubsettingTest do
   use ExUnit.Case, async: false
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.Cache
   alias PaperForge.Compression
   alias PaperForge.Fonts.Subsetter
@@ -23,7 +25,7 @@ defmodule PaperForge.FontSubsettingTest do
   test "preserves composite, accented, and multilingual glyphs and extracts text accurately" do
     pdf = build_sample_pdf(subset: true)
     assert {:ok, parsed} = Interoperability.parse_pdf(pdf)
-    assert [%{page: 1, text: extracted}] = PaperForge.extract_text(parsed)
+    assert [%{page: 1, text: extracted}] = Inspection.extract_text(parsed)
 
     assert extracted =~ "España & México"
     assert extracted =~ "Привет"
@@ -212,7 +214,7 @@ defmodule PaperForge.FontSubsettingTest do
 
     for pdf <- [pdf_level_1, pdf_level_9] do
       assert {:ok, parsed} = Interoperability.parse_pdf(pdf)
-      assert [%{page: 1, text: extracted}] = PaperForge.extract_text(parsed)
+      assert [%{page: 1, text: extracted}] = Inspection.extract_text(parsed)
       assert extracted =~ "Factura Unicode"
       assert extracted =~ "España"
       assert extracted =~ "€"

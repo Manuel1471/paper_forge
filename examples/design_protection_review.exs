@@ -8,7 +8,7 @@ for theme <- ["compact", "comfortable"] do
   File.mkdir_p!(Path.dirname(path))
   PaperForge.write!(document, path)
   reopened = PaperForge.open!(path)
-  1 = PaperForge.page_count(reopened)
+  1 = PaperForge.PDF.Inspection.page_count(reopened)
   :ok = PaperForge.Protection.verify_fingerprint(reopened)
   IO.puts("#{theme}: #{report.pages} page; fingerprint verified after reopening: #{path}")
 end

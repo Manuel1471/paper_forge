@@ -217,7 +217,7 @@ defmodule PaperForge.Benchmarks.V18Suite do
 
     try do
       {:ok, %{pages: count, bytes: bytes}} =
-        PaperForge.stream_to_file(pages, path, compress: true)
+        PaperForge.PDF.StreamWriter.stream_to_file(pages, path, compress: true)
 
       {count, bytes}
     after

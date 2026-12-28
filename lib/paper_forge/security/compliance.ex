@@ -247,8 +247,7 @@ defmodule PaperForge.Compliance do
         "Type" => {:name, "StructTreeRoot"},
         "K" => [],
         "ParentTree" => parent_tree_ref,
-        "ParentTreeNextKey" => length(pages),
-        "RoleMap" => %{"Document" => {:name, "Document"}, "P" => {:name, "P"}}
+        "ParentTreeNextKey" => length(pages)
       })
 
     {document, document_element_ref} =
@@ -350,8 +349,7 @@ defmodule PaperForge.Compliance do
         "Type" => {:name, "StructTreeRoot"},
         "K" => [],
         "ParentTree" => parent_tree_ref,
-        "ParentTreeNextKey" => length(pages),
-        "RoleMap" => %{"Document" => {:name, "Document"}, "P" => {:name, "P"}}
+        "ParentTreeNextKey" => length(pages)
       })
 
     {document, document_element_ref} =
@@ -568,13 +566,18 @@ defmodule PaperForge.Compliance do
   defp tag_placement(document, _placement, _parent_ref, _ctx), do: {document, []}
 
   defp tag_table_row(document, row, table_ref, page_ref) do
-    cell_tag = if Map.get(row, :header?, false), do: "TH", else: "TD"
+    header? = Map.get(row, :header?, false)
+    cell_tag = if header?, do: "TH", else: "TD"
     cells = Map.get(row, :cells, [])
     {document, [tr_ref]} = add_struct_elem(document, "TR", table_ref, page_ref, %{})
 
     {document, rev_cell_refs} =
       Enum.reduce(cells, {document, []}, fn cell, {current, acc} ->
-        attrs = maybe_put_actual_text(%{}, extract_table_cell_text(cell))
+        attrs =
+          %{}
+          |> maybe_put_actual_text(extract_table_cell_text(cell))
+          |> maybe_put_th_scope(header?)
+
         {next_doc, [cell_ref]} = add_struct_elem(current, cell_tag, tr_ref, page_ref, attrs)
         {next_doc, [cell_ref | acc]}
       end)
@@ -584,6 +587,12 @@ defmodule PaperForge.Compliance do
 
     {document, tr_ref}
   end
+
+  defp maybe_put_th_scope(attrs, true) do
+    Map.put(attrs, "A", %{"O" => {:name, "Table"}, "Scope" => {:name, "Column"}})
+  end
+
+  defp maybe_put_th_scope(attrs, false), do: attrs
 
   defp add_struct_elem(document, role, parent_ref, page_ref, extra_attrs) do
     dict =
@@ -1023,8 +1032,7 @@ defmodule PaperForge.Compliance do
         "Type" => {:name, "StructTreeRoot"},
         "K" => [],
         "ParentTree" => parent_tree_ref,
-        "ParentTreeNextKey" => length(pages),
-        "RoleMap" => %{"Document" => {:name, "Document"}, "P" => {:name, "P"}}
+        "ParentTreeNextKey" => length(pages)
       })
 
     {document, document_element_ref} =

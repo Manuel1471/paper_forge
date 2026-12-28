@@ -1,5 +1,5 @@
 # Exports compliance & signature artifacts for external validation (qpdf, poppler, pyHanko, veraPDF)
-alias PaperForge.{Color, Compliance, Flow, Page, Signature}
+alias PaperForge.{Color, Compliance, Flow, Page, Signature, Theme}
 alias PaperForge.Signature.Providers.OTP
 
 out_dir =
@@ -13,11 +13,17 @@ File.mkdir_p!(out_dir)
 fixture_dir = Path.expand("../fixtures", __DIR__)
 key_path = Path.join(fixture_dir, "signing_key.pem")
 cert_path = Path.join(fixture_dir, "signing_cert.pem")
+font_path = Path.join([fixture_dir, "fonts", "SFNSMono.ttf"])
 File.cp!(cert_path, Path.join(out_dir, "signing_cert.pem"))
 
-# 1. PDF/A-3b with sRGB ICC profile, XMP metadata, and /AF attachment
+embedded_theme =
+  Theme.extend(:corporate, typography: %{body_font: :embedded, heading_font: :embedded})
+
+# 1. PDF/A-3b with sRGB ICC profile, XMP metadata, embedded TTF font, and /AF attachment
 pdf_a_doc =
   PaperForge.new(compress: true)
+  |> PaperForge.register_font(:embedded, path: font_path)
+  |> PaperForge.default_font(:embedded)
   |> PaperForge.metadata(
     title: "PaperForge PDF/A-3b External Validation",
     author: "PaperForge CI",
@@ -46,17 +52,26 @@ pdf_a_doc =
 {:ok, _} = Compliance.validate(pdf_a_doc, profile: :pdf_a_3b)
 File.write!(Path.join(out_dir, "pdf_a_3b.pdf"), PaperForge.to_binary(pdf_a_doc))
 
-# 2. PDF/UA-1 with automatic Flow tagging (auto_tag: true)
+# 2. PDF/UA-1 with automatic Flow tagging (auto_tag: true) and embedded TTF font
 {pdf_ua_doc, _report} =
-  PaperForge.new(compress: true)
+  PaperForge.new(compress: true, theme: embedded_theme)
+  |> PaperForge.register_font(:embedded, path: font_path)
+  |> PaperForge.default_font(:embedded)
   |> PaperForge.metadata(title: "PaperForge PDF/UA-1 External Validation")
   |> PaperForge.layout(
     fn flow ->
       flow
-      |> Flow.heading("Accessible Report", level: 1, size: 18)
-      |> Flow.paragraph("Automatically tagged from PaperForge.Flow with auto_tag: true.")
-      |> Flow.list(["Semantic headings", "Tagged lists", "Accessible tables"])
-      |> Flow.table(["Check", "Result"], [["Structure Tree", "Present"], ["Language", "en-US"]])
+      |> Flow.heading("Accessible Report", level: 1, size: 18, font: :embedded)
+      |> Flow.paragraph("Automatically tagged from PaperForge.Flow with auto_tag: true.",
+        font: :embedded
+      )
+      |> Flow.list(["Semantic headings", "Tagged lists", "Accessible tables"], font: :embedded)
+      |> Flow.table(
+        ["Check", "Result"],
+        [["Structure Tree", "Present"], ["Language", "en-US"]],
+        font: :embedded,
+        header_font: :embedded
+      )
     end,
     auto_tag: true
   )
@@ -118,16 +133,20 @@ factur_x_xml = """
 """
 
 factur_x_doc =
-  PaperForge.Templates.invoice(%{
-    invoice_number: "FX-CI-2026-001",
-    date: "2026-12-25",
-    due_date: "2027-01-24",
-    currency: "EUR",
-    seller: %{name: "PaperForge GmbH", address: "Berlin, DE"},
-    buyer: %{name: "Acme Europe SAS", address: "Paris, FR"},
-    items: [%{description: "Enterprise License", quantity: 1, unit_price: 1200.0}],
-    tax_rate: 0.19
-  })
+  PaperForge.Templates.invoice(
+    %{
+      invoice_number: "FX-CI-2026-001",
+      date: "2026-12-25",
+      due_date: "2027-01-24",
+      currency: "EUR",
+      seller: %{name: "PaperForge GmbH", address: "Berlin, DE"},
+      buyer: %{name: "Acme Europe SAS", address: "Paris, FR"},
+      items: [%{description: "Enterprise License", quantity: 1, unit_price: 1200.0}],
+      tax_rate: 0.19
+    },
+    theme: embedded_theme,
+    fonts: [embedded: [path: font_path]]
+  )
   |> Compliance.factur_x(factur_x_xml,
     title: "Factur-X CI Invoice",
     author: "PaperForge CI",

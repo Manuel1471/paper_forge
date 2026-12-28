@@ -1,5 +1,12 @@
 defmodule PaperForge.PDF.Transformation do
-  @moduledoc false
+  @moduledoc """
+  Applies page-level and metadata transformations to `%PaperForge.Document{}` graphs.
+
+  Supports deleting, reordering, and rotating pages, updating Info dictionary
+  metadata, normalizing inherited page attributes and unreachable objects, and
+  adding text watermarks.
+  """
+
   alias PaperForge.{Color, Document, Metadata, Reference, Serializer, Stream, StringEncoding}
   alias PaperForge.PDF.Graph
 

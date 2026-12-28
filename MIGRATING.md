@@ -21,27 +21,40 @@
 - `PaperForge.open/2` (and `PaperForge.open!/2`) now accept a file path, a raw PDF
   binary (`<<"%PDF-", _::binary>>`), or `{:binary, pdf}` in addition to existing
   file-path behavior.
-- `PaperForge.extract_text/2`, `PaperForge.extract_tables/2`, and
-  `PaperForge.extract_attachments/1` now accept either an opened `%PaperForge.Document{}`
-  or a raw PDF `binary()`.
+- `PaperForge.PDF.Inspection.extract_text/2`, `PaperForge.PDF.Inspection.extract_tables/2`,
+  and `PaperForge.PDF.Inspection.extract_attachments/1` accept either an opened
+  `%PaperForge.Document{}` or a raw PDF `binary()`.
 - `PaperForge.audit/2` and `PaperForge.audit!/2` provide the unambiguous entry point for
-  deep PDF auditing of a document or binary. Existing `PaperForge.analyze/1`
-  and `PaperForge.analyze/2` remain intact for backward compatibility.
+  deep PDF auditing of a document or binary (replacing the older `analyze/1` and
+  `analyze/2` arity split).
 
-### Facade Return-Contract Convention
+### Facade Return-Contract Convention (v2.0 Slimmed Root Facade)
 
 - Every fallible `PaperForge` facade operation exposes a tagged tuple contract
   (`{:ok, result} | {:error, reason}` or `:ok | {:error, reason}`) paired with a
   bang `!` variant that unwraps the result or raises `ArgumentError`.
-- For `1.x` backwards compatibility, `extract_text/2`, `extract_tables/2`, and
-  `extract_attachments/1` retain their direct return values, and `redact/2` remains
-  unchanged; use `fetch_text/2` / `extract_text!/2` and `redact_safe/2` / `redact!/2`
-  for explicit uniform tuple/bang contracts.
-- Prefer `audit/2` / `audit!/2` for deep PDF analysis and `inspect_document/1` /
-  `fetch_inspection/2` for structural inventory instead of the legacy `analyze/1` vs
-  `analyze/2` arity split.
-- All read, extract, audit, redact, split, and `extract_pages` facade functions
-  accept either an opened `%PaperForge.Document{}` or a raw PDF `binary()`.
+- In v2.0, the `PaperForge` root facade has been streamlined to ~54 core functions:
+  - Removed deprecated legacy modules (`PaperForge.Legacy.*`) and `add_flow/4`,
+    `layout_flow/4`, `add_table/4` (use `PaperForge.layout/3` with `PaperForge.Flow`).
+  - Removed ambiguous duplicates (`analyze/1`, `analyze/2`, `analyze!/2`, `redact_safe/2`,
+    `extract_text/2`) in favor of `PaperForge.audit/2`, `PaperForge.audit!/2`,
+    `PaperForge.redact/2`, `PaperForge.fetch_text/2`, and `PaperForge.extract_text!/2`.
+  - Specialized editing, transformation, inspection, analysis, streaming, and incremental
+    writing functions are called directly on their canonical modules:
+    - `PaperForge.PDF.Editor` (`crop_pages/4`, `resize_pages/4`, `stamp_pages/3`,
+      `add_page_numbers/2`, `add_bates_numbers/3`, `fill_form/3`, `flatten_forms/2`,
+      `add_annotation/4`, `remove_annotations/2`, `scrub_metadata/2`, `sanitize/2`,
+      `insert_pages/4`, `replace_pages/4`, `set_outlines/3`, `optimize/2`,
+      `optimize_with_report/2`, `n_up/3`)
+    - `PaperForge.PDF.Transformation` (`delete_pages/2`, `reorder_pages/2`,
+      `rotate_pages/3`, `update_metadata/2`, `normalize/1`, `add_watermark/3`)
+    - `PaperForge.Interoperability.import_pages/2` (formerly `extract_pages/2`)
+    - `PaperForge.PDF.Inspection` (`page_count/1`, `metadata/1`, `forms/1`,
+      `annotations/1`, `attachments/1`, `outlines/1`, `signatures/1`,
+      `extract_text/2`, `extract_tables/2`, `extract_attachments/1`, `analyze/1`)
+    - `PaperForge.PDF.Analyzer` (`extract_images/2`, `extract_links/2`, `search_text/3`)
+    - `PaperForge.PDF.StreamWriter` (`stream_to_file/3`, `stream_to_binary/2`)
+    - `PaperForge.PDF.IncrementalWriter` (`write/3`, `write!/3`, `write_file/4`)
 
 ## Migrating from 1.4 to 1.5
 

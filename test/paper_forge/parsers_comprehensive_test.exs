@@ -1,5 +1,10 @@
 defmodule PaperForge.ParsersComprehensiveTest do
   use ExUnit.Case, async: true
+
+  alias PaperForge.PDF.Editor
+  alias PaperForge.PDF.IncrementalWriter
+  alias PaperForge.PDF.Inspection
+  alias PaperForge.PDF.Transformation
   use ExUnitProperties
 
   alias PaperForge.Import.HTMLParser
@@ -128,7 +133,7 @@ defmodule PaperForge.ParsersComprehensiveTest do
       assert doc.objects[1].value["Type"] == {:name, "Catalog"}
       assert doc.objects[2].value["Count"] == 1
       assert doc.objects[3].value["Type"] == {:name, "Page"}
-      assert PaperForge.page_count(doc) == 1
+      assert Inspection.page_count(doc) == 1
     end
 
     test "parses incremental updates and preserves latest revision objects" do
@@ -140,15 +145,17 @@ defmodule PaperForge.ParsersComprehensiveTest do
         |> PaperForge.to_binary()
 
       assert {:ok, base_doc} = PaperForge.open(base_pdf)
-      updated_doc = PaperForge.update_metadata(base_doc, title: "Updated Title Rev 2")
+
+      updated_doc =
+        Transformation.update_metadata(base_doc, title: "Updated Title Rev 2")
 
       assert {:ok, inc_pdf} =
-               PaperForge.write_incremental(base_pdf, updated_doc, base_document: base_doc)
+               IncrementalWriter.write(base_pdf, updated_doc, base_document: base_doc)
 
       assert String.starts_with?(inc_pdf, base_pdf)
       assert {:ok, parsed} = PaperForge.open(inc_pdf)
-      assert PaperForge.metadata(parsed)["Title"] == "Updated Title Rev 2"
-      assert PaperForge.extract_text(parsed, format: :text) =~ "Revision 1"
+      assert Inspection.metadata(parsed)["Title"] == "Updated Title Rev 2"
+      assert Inspection.extract_text(parsed, format: :text) =~ "Revision 1"
     end
   end
 
@@ -262,7 +269,7 @@ defmodule PaperForge.ParsersComprehensiveTest do
         |> PaperForge.to_binary()
 
       assert {:ok, with_link_doc} =
-               PaperForge.add_annotation(pdf, 1, :link,
+               Editor.add_annotation(pdf, 1, :link,
                  rect: [72, 695, 220, 715],
                  uri: "https://paperforge.example.com"
                )
@@ -275,9 +282,9 @@ defmodule PaperForge.ParsersComprehensiveTest do
       assert {:ok, doc_bin} = PaperForge.open(with_link)
       assert {:ok, doc_tagged} = PaperForge.open({:binary, with_link})
       assert {:ok, doc_file} = PaperForge.open(path)
-      assert PaperForge.page_count(doc_bin) == 1
-      assert PaperForge.page_count(doc_tagged) == 1
-      assert PaperForge.page_count(doc_file) == 1
+      assert Inspection.page_count(doc_bin) == 1
+      assert Inspection.page_count(doc_tagged) == 1
+      assert Inspection.page_count(doc_file) == 1
       assert %PaperForge.Document{} = PaperForge.open!(path)
       assert {:error, :enoent} = PaperForge.open("not a pdf")
       assert {:error, :invalid_pdf_header} = PaperForge.open({:binary, "not a pdf"})

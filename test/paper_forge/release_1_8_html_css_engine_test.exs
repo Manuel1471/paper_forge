@@ -1,6 +1,8 @@
 defmodule PaperForge.Release18HtmlCssEngineTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.{Color, Flow}
   alias PaperForge.Import.{CSS, HTML}
   alias PaperForge.Layout.Visual
@@ -62,7 +64,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       box_opts = CSS.to_box_options(card_styles)
       assert box_opts[:border_style] == :dashed
-      assert box_opts[:border_width] == 1.0
+      assert box_opts[:border_width] == 0.75
       assert box_opts[:border_color] == Color.rgb255(203, 213, 225)
       assert box_opts[:background_gradient][:direction] == :horizontal
       assert box_opts[:background_gradient][:from] == Color.rgb255(15, 23, 42)
@@ -106,7 +108,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert_in_delta p2, 66.6667, 0.01
 
       assert CSS.parse_grid_columns("30% 70%") == {2, [{:percent, 30.0}, {:percent, 70.0}]}
-      assert CSS.parse_grid_columns("120px 1fr") == {2, [120.0, :fill]}
+      assert CSS.parse_grid_columns("120px 1fr") == {2, [90.0, :fill]}
     end
 
     test "rejects unsupported properties in strict mode without dynamic atoms" do
@@ -175,17 +177,17 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert row_block.options[:flex_wrap] == true
       assert row_block.options[:justify] == :space_between
       assert row_block.options[:valign] == :middle
-      assert row_block.options[:gap] == 10.0
-      assert row_block.options[:row_gap] == 8.0
+      assert row_block.options[:gap] == 7.5
+      assert row_block.options[:row_gap] == 6.0
 
       [card_a | _] = row_block.children
       assert card_a.type == :visual and card_a.content == :box
-      assert card_a.options[:padding] == {10.0, 14.0}
-      assert card_a.options[:border_radius] == 6.0
+      assert card_a.options[:padding] == {7.5, 10.5}
+      assert card_a.options[:border_radius] == 4.5
       assert card_a.options[:opacity] == 0.95
       assert card_a.options[:keep_together] == true
-      assert card_a.options[:shadow][:dy] == 2.0
-      assert card_a.options[:border_top][:width] == 3.0
+      assert card_a.options[:shadow][:dy] == 1.5
+      assert card_a.options[:border_top][:width] == 2.25
 
       col_block = Enum.find(blocks, &(&1.type == :visual and &1.content == :column))
       [rich_block] = col_block.children
@@ -229,7 +231,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       grid_block = Enum.find(blocks, &(&1.type == :visual and &1.content == :block_grid))
       assert grid_block.options[:columns] == 3
-      assert grid_block.options[:gap] == 12.0
+      assert grid_block.options[:gap] == 9.0
       assert length(grid_block.children) == 3
 
       assert Enum.any?(blocks, &(&1.type == :page_break))
@@ -401,7 +403,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert String.starts_with?(pdf_a, "%PDF-")
       assert pdf_a == pdf_b
 
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf_a)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf_a)
 
       assert extracted =~ "PaperForge Cloud Invoice"
       assert extracted =~ "Statement #INV-2026-042"
@@ -456,7 +458,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       pdf = PaperForge.to_binary(doc)
 
       assert String.starts_with?(pdf, "%PDF-")
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Left Top"
       assert extracted =~ "By"
       assert extracted =~ "Elena"
@@ -537,7 +539,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       {doc, _report} = PaperForge.new() |> PaperForge.layout(fn _ -> flow end, page_options)
       pdf = PaperForge.to_binary(doc)
 
-      pages = PaperForge.extract_text(pdf)
+      pages = Inspection.extract_text(pdf)
       assert length(pages) == 2
 
       [%{page: 1, text: p1}, %{page: 2, text: p2}] = pages
@@ -608,7 +610,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert {:ok, audit} = PaperForge.audit(pdf)
       assert Enum.any?(audit.fonts, &(&1.embedded and String.contains?(&1.base_font, "SFNSMono")))
 
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Custom Embedded Font Heading"
       assert extracted =~ "Fallback Text"
 
@@ -619,24 +621,25 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert length(registered) == 1
     end
 
-    test "supports css_px_ratio: 0.75 for exact W3C px -> pt while preserving 1.0 default" do
-      assert CSS.parse_length("16px") == 16.0
-      assert CSS.parse_length("16px", css_px_ratio: 0.75) == 12.0
-      assert CSS.parse_length("calc(16px + 4pt)", css_px_ratio: 0.75) == 16.0
+    test "defaults to W3C 0.75 px -> pt ratio while supporting explicit css_px_ratio: 1.0 opt-in" do
+      assert CSS.parse_length("16px") == 12.0
+      assert CSS.parse_length("16px", css_px_ratio: 1.0) == 16.0
+      assert CSS.parse_length("calc(16px + 4pt)") == 16.0
+      assert CSS.parse_length("calc(16px + 4pt)", css_px_ratio: 1.0) == 20.0
 
       styles = %{"font-size" => "16px", "padding" => "16px 24px", "gap" => "8px"}
-      assert CSS.to_options(styles)[:size] == 16.0
-      assert CSS.to_options(styles, css_px_ratio: 0.75)[:size] == 12.0
+      assert CSS.to_options(styles)[:size] == 12.0
+      assert CSS.to_options(styles, css_px_ratio: 1.0)[:size] == 16.0
 
       box_default = CSS.to_box_options(styles)
-      assert box_default[:size] == 16.0
-      assert box_default[:padding] == {16.0, 24.0}
-      assert box_default[:gap] == 8.0
+      assert box_default[:size] == 12.0
+      assert box_default[:padding] == {12.0, 18.0}
+      assert box_default[:gap] == 6.0
 
-      box_w3c = CSS.to_box_options(styles, css_px_ratio: 0.75)
-      assert box_w3c[:size] == 12.0
-      assert box_w3c[:padding] == {12.0, 18.0}
-      assert box_w3c[:gap] == 6.0
+      box_1_to_1 = CSS.to_box_options(styles, css_px_ratio: 1.0)
+      assert box_1_to_1[:size] == 16.0
+      assert box_1_to_1[:padding] == {16.0, 24.0}
+      assert box_1_to_1[:gap] == 8.0
 
       html = """
       <style>
@@ -646,18 +649,21 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       """
 
       assert {:ok, flow_default, _} = PaperForge.from_html(html)
-      assert {:ok, flow_w3c, _} = PaperForge.from_html(html, css_px_ratio: 0.75)
-      assert {:ok, flow_parse} = HTML.parse(html, css_px_ratio: 0.75)
+      assert {:ok, flow_1_to_1, _} = PaperForge.from_html(html, css_px_ratio: 1.0)
+      assert {:ok, flow_parse_default} = HTML.parse(html)
+      assert {:ok, flow_parse_1_to_1} = HTML.parse(html, css_px_ratio: 1.0)
 
       [p_default] = Enum.reverse(flow_default.blocks)
-      [p_w3c] = Enum.reverse(flow_w3c.blocks)
-      [p_parse] = Enum.reverse(flow_parse.blocks)
+      [p_1_to_1] = Enum.reverse(flow_1_to_1.blocks)
+      [p_parse_default] = Enum.reverse(flow_parse_default.blocks)
+      [p_parse_1_to_1] = Enum.reverse(flow_parse_1_to_1.blocks)
 
-      assert p_default.options[:size] == 16.0
-      assert p_default.options[:space_after] == 12.0
-      assert p_w3c.options[:size] == 12.0
-      assert p_w3c.options[:space_after] == 9.0
-      assert p_parse.options[:size] == 12.0
+      assert p_default.options[:size] == 12.0
+      assert p_default.options[:space_after] == 9.0
+      assert p_1_to_1.options[:size] == 16.0
+      assert p_1_to_1.options[:space_after] == 12.0
+      assert p_parse_default.options[:size] == 12.0
+      assert p_parse_1_to_1.options[:size] == 16.0
     end
 
     test "supports grid-column: span N in CSS and block_grid layout with wrapping" do
@@ -702,37 +708,40 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert c4.options[:grid_col_span] == 2
       assert c7.options[:grid_col_span] == 2
 
-      # Measure in a 320pt wide container -> 3 columns of 100pt + two 10pt gaps
+      # Measure in a 320pt wide container -> 3 columns of 101.6667pt + two 7.5pt gaps (10px * 0.75)
       doc = PaperForge.new()
       plan = Visual.measure(grid_block, 320.0, doc)
       [i1, i2, i3, i4, i5, i6, i7] = plan.items
 
-      # Row 1: [span 2 = 210pt @ x=0] [span 1 = 100pt @ x=220]
+      col_w = (320.0 - 15.0) / 3
+      span2_w = col_w * 2 + 7.5
+
+      # Row 1: [span 2 @ x=0] [span 1 @ x=span2_w + 7.5]
       assert_in_delta i1.x, 0.0, 0.01
-      assert_in_delta i1.width, 210.0, 0.01
-      assert_in_delta i2.x, 220.0, 0.01
-      assert_in_delta i2.width, 100.0, 0.01
+      assert_in_delta i1.width, span2_w, 0.01
+      assert_in_delta i2.x, span2_w + 7.5, 0.01
+      assert_in_delta i2.width, col_w, 0.01
       assert_in_delta i1.y, i2.y, 0.01
 
-      # Row 2: [span 1 = 100pt @ x=0] [span 2 = 210pt @ x=110]
+      # Row 2: [span 1 @ x=0] [span 2 @ x=col_w + 7.5]
       assert_in_delta i3.x, 0.0, 0.01
-      assert_in_delta i3.width, 100.0, 0.01
-      assert_in_delta i4.x, 110.0, 0.01
-      assert_in_delta i4.width, 210.0, 0.01
+      assert_in_delta i3.width, col_w, 0.01
+      assert_in_delta i4.x, col_w + 7.5, 0.01
+      assert_in_delta i4.width, span2_w, 0.01
       assert i3.y > i1.y
 
       # Row 3 has 2 single cells (cols 0 and 1); c7 (span 2) doesn't fit in col 2 -> wraps to Row 4!
       assert_in_delta i5.x, 0.0, 0.01
-      assert_in_delta i6.x, 110.0, 0.01
+      assert_in_delta i6.x, col_w + 7.5, 0.01
       assert_in_delta i5.y, i6.y, 0.01
       assert_in_delta i7.x, 0.0, 0.01
-      assert_in_delta i7.width, 210.0, 0.01
+      assert_in_delta i7.width, span2_w, 0.01
       assert i7.y > i5.y
 
       # End-to-end PDF render succeeds and extracts all text
       assert {:ok, rendered_doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(rendered_doc)
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Wide Header Span 2"
       assert extracted =~ "Row 4 Wrapped Span 2"
     end
@@ -818,7 +827,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       pdf = PaperForge.to_binary(rendered_doc)
       assert String.starts_with?(pdf, "%PDF-")
 
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       normalized = String.replace(extracted, ~r/\s+/, " ")
 
       assert normalized =~ "Article I. Definitions"
@@ -868,7 +877,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert String.starts_with?(pdf, "%PDF-")
       assert pdf =~ "/Subtype /Image"
 
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Inline Assets"
     end
 
@@ -923,7 +932,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       assert {:ok, doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(doc)
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Primary colgroup row"
       assert extracted =~ "Sub-millisecond layout"
     end
@@ -965,7 +974,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       assert {:ok, doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(doc)
-      pages = PaperForge.extract_text(pdf)
+      pages = Inspection.extract_text(pdf)
 
       assert length(pages) >= 2
       assert hd(pages).text =~ "Section paragraph 1"
@@ -992,12 +1001,12 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       assert badge_block.options[:width] == :intrinsic
       assert badge_block.options[:align] == :center
-      assert auto_box.options[:width] == 200.0
+      assert auto_box.options[:width] == 150.0
       assert auto_box.options[:align] == :center
 
       assert {:ok, doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(doc)
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "CENTERED BADGE"
       assert extracted =~ "CENTERED BOX"
     end
@@ -1047,11 +1056,11 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       assert badge_item.width < 80.0
       assert path_item.width > 300.0
-      assert_in_delta badge_item.width + 10.0 + path_item.width, 400.0, 0.5
+      assert_in_delta badge_item.width + 7.5 + path_item.width, 400.0, 0.5
 
       assert {:ok, rendered_doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(rendered_doc)
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "POST"
       assert extracted =~ "/v2/documents"
       assert extracted =~ "GET"
@@ -1114,13 +1123,13 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert {:ok, flow, _page_opts} = HTML.parse_document(html)
       [clamped_box, indented_p, nowrap_p, flex_row] = Enum.reverse(flow.blocks)
 
-      assert clamped_box.options[:max_width] == 180.0
-      assert clamped_box.options[:max_height] == 36.0
+      assert clamped_box.options[:max_width] == 135.0
+      assert clamped_box.options[:max_height] == 27.0
       assert clamped_box.options[:overflow] == :hidden
-      assert clamped_box.options[:border_radius] == {12.0, 0.0, 8.0, 0.0}
+      assert clamped_box.options[:border_radius] == {9.0, 0.0, 6.0, 0.0}
       assert is_nil(clamped_box.options[:breakable])
 
-      assert indented_p.options[:text_indent] == 18.0
+      assert indented_p.options[:text_indent] == 13.5
       assert nowrap_p.options[:white_space] == :nowrap
 
       [_tall_child, self_end_child] = flex_row.children
@@ -1128,8 +1137,8 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       doc = PaperForge.new()
       clamped_plan = Visual.measure(clamped_box, 400.0, doc)
-      assert clamped_plan.width <= 180.01
-      assert clamped_plan.height <= 36.01
+      assert clamped_plan.width <= 135.01
+      assert clamped_plan.height <= 27.01
 
       flex_plan = Visual.measure(flex_row, 300.0, doc)
       [tall_item, self_end_item] = flex_plan.items
@@ -1137,7 +1146,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       assert {:ok, rendered_doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(rendered_doc)
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Clamped box header"
       assert extracted =~ "Indented paragraph content."
       assert extracted =~ "SingleLineNoWrapToken"
@@ -1185,7 +1194,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       assert {:ok, doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(doc)
-      pages = PaperForge.extract_text(pdf)
+      pages = Inspection.extract_text(pdf)
       assert length(pages) == 3
 
       [%{page: 1, text: p1}, %{page: 2, text: p2}, %{page: 3, text: p3}] = pages
@@ -1242,7 +1251,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert {:ok, doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(doc)
       assert pdf =~ "/Subtype /Image"
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Hero Banner"
       assert extracted =~ "Fallback Box"
     end
@@ -1269,11 +1278,11 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       assert {:ok, flow, _page_opts} = HTML.parse_document(html)
       [tab_box] = Enum.reverse(flow.blocks)
-      assert tab_box.options[:border_radius] == {10.0, 10.0, 0.0, 0.0}
+      assert tab_box.options[:border_radius] == {7.5, 7.5, 0.0, 0.0}
 
       assert {:ok, doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(doc)
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Top Rounded Tab"
     end
 
@@ -1312,11 +1321,11 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       [inner_p] = box.children
       assert inner_p.options[:text_overflow] == :ellipsis
       assert inner_p.options[:white_space] == :nowrap
-      assert spaced_p.options[:word_spacing] == 6.0
+      assert spaced_p.options[:word_spacing] == 4.5
 
       assert {:ok, doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(doc)
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "..."
       refute extracted =~ "truncate cleanly"
       assert extracted =~ "Wide"
@@ -1350,7 +1359,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert {:ok, doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(doc)
       assert pdf =~ " cm\n"
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "APPROVED"
     end
 
@@ -1390,7 +1399,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       pdf = PaperForge.to_binary(doc)
       assert pdf =~ "W n"
       assert pdf =~ " rg\n"
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Angled Multi Stop"
       assert extracted =~ "Radial Glow"
     end
@@ -1441,7 +1450,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert shell_grid.options[:grid_areas]["hdr"] == {0, 0, 1, 2}
       assert shell_grid.options[:grid_areas]["nav"] == {1, 0, 1, 1}
       assert shell_grid.options[:grid_areas]["main"] == {1, 1, 1, 1}
-      assert shell_grid.options[:row_heights] == [36.0, 80.0]
+      assert shell_grid.options[:row_heights] == [27.0, 60.0]
 
       [tall_child | _] = spanned_grid.children
       assert tall_child.options[:grid_row_span] == 2
@@ -1456,7 +1465,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       assert {:ok, rendered} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(rendered)
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Shell Header"
       assert extracted =~ "Sidebar Nav"
       assert extracted =~ "Main Content"
@@ -1487,14 +1496,14 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
       assert {:ok, flow, _page_opts} = HTML.parse_document(html)
       [sized_box] = Enum.reverse(flow.blocks)
 
-      assert sized_box.options[:width] == 240.0
+      assert sized_box.options[:width] == 180.0
       assert_in_delta sized_box.options[:min_height], 33.68, 0.5
-      assert sized_box.options[:max_width] == 300.0
+      assert sized_box.options[:max_width] == 225.0
       assert sized_box.options[:padding] == 11.0
 
       assert {:ok, doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(doc)
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "Responsive Math Box"
     end
 
@@ -1536,7 +1545,7 @@ defmodule PaperForge.Release18HtmlCssEngineTest do
 
       assert {:ok, doc} = PaperForge.render_html(html, compress: false)
       pdf = PaperForge.to_binary(doc)
-      [%{page: 1, text: extracted}] = PaperForge.extract_text(pdf)
+      [%{page: 1, text: extracted}] = Inspection.extract_text(pdf)
       assert extracted =~ "First Para"
       assert extracted =~ "Second Para"
       assert extracted =~ "Third Para"

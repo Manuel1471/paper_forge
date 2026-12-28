@@ -192,7 +192,7 @@ defmodule PaperForge.Benchmarks.BencheeSuite do
     {html_pages, html_bytes} = verify_render(fn -> render_html_css_invoice() end)
     {med_pages, med_bytes} = verify_render(fn -> render_table_report(medium_rows) end)
     {large_pages, large_bytes} = verify_render(fn -> render_table_report(large_rows) end)
-    parsed_264_pages = PaperForge.page_count(doc_264p)
+    parsed_264_pages = PaperForge.PDF.Inspection.page_count(doc_264p)
     {:ok, extracted_264} = PaperForge.fetch_text(doc_264p)
 
     inventory = [
@@ -337,7 +337,7 @@ defmodule PaperForge.Benchmarks.BencheeSuite do
   defp verify_render(fun) do
     pdf = fun.()
     {:ok, doc} = PaperForge.open(pdf)
-    pages = PaperForge.page_count(doc)
+    pages = PaperForge.PDF.Inspection.page_count(doc)
     {pages, byte_size(pdf)}
   end
 

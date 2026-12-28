@@ -193,8 +193,8 @@ defmodule PaperForge.Import.CSS do
   `calc(...)`, or `0`).
 
   The optional second argument may be a numeric `base_font_size` (default `10.0`)
-  or a keyword list with `:base_font_size` and `:css_px_ratio` (default `1.0`;
-  pass `0.75` for exact W3C 96 DPI `px -> pt` conversion).
+  or a keyword list with `:base_font_size` and `:css_px_ratio` (default `0.75`
+  for exact W3C 96 DPI `px -> pt` conversion; pass `1.0` for 1:1 scaling).
   """
   @spec parse_length(binary() | nil, number() | keyword()) :: float() | nil
   defdelegate parse_length(value, opts_or_base \\ 10.0), to: Values

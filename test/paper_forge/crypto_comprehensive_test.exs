@@ -1,5 +1,7 @@
 defmodule PaperForge.CryptoComprehensiveTest do
   use ExUnit.Case, async: true
+
+  alias PaperForge.PDF.Inspection
   use ExUnitProperties
 
   import Bitwise
@@ -282,11 +284,11 @@ defmodule PaperForge.CryptoComprehensiveTest do
 
       assert {:ok, udoc} = PaperForge.open(pdf, password: "user-256")
       assert udoc.source_info.encryption.authentication == :user
-      assert PaperForge.extract_text(udoc, format: :text) =~ "Top Secret AES-256"
+      assert Inspection.extract_text(udoc, format: :text) =~ "Top Secret AES-256"
 
       assert {:ok, odoc} = PaperForge.open(pdf, password: "owner-256")
       assert odoc.source_info.encryption.authentication == :owner
-      assert PaperForge.extract_text(odoc, format: :text) =~ "Top Secret AES-256"
+      assert Inspection.extract_text(odoc, format: :text) =~ "Top Secret AES-256"
 
       # Verify permission bit flags directly
       {:ok, _, enc_all} =
@@ -321,12 +323,12 @@ defmodule PaperForge.CryptoComprehensiveTest do
       assert {:ok, udoc} = PaperForge.open(pdf, password: "user-128")
       assert udoc.source_info.encryption.authentication == :user
       assert udoc.source_info.encryption.revision == 4
-      assert PaperForge.extract_text(udoc, format: :text) =~ "AES-128 Secret Body"
-      assert PaperForge.metadata(udoc)["Title"] == {:hex_string, "AES-128 Title"}
+      assert Inspection.extract_text(udoc, format: :text) =~ "AES-128 Secret Body"
+      assert Inspection.metadata(udoc)["Title"] == {:hex_string, "AES-128 Title"}
 
       assert {:ok, odoc} = PaperForge.open(pdf, password: "owner-128")
       assert odoc.source_info.encryption.authentication == :owner
-      assert PaperForge.extract_text(odoc, format: :text) =~ "AES-128 Secret Body"
+      assert Inspection.extract_text(odoc, format: :text) =~ "AES-128 Secret Body"
     end
 
     test "decrypts legacy RC4-128 (V=2, R=3) and RC4-40 (V=1, R=2) PDFs and rejects bad passwords" do
@@ -338,11 +340,11 @@ defmodule PaperForge.CryptoComprehensiveTest do
 
         assert {:ok, udoc} = PaperForge.open(pdf, password: "u-#{bits}")
         assert udoc.source_info.encryption.authentication == :user
-        assert PaperForge.extract_text(udoc, format: :text) =~ "RC4-#{bits} Text"
+        assert Inspection.extract_text(udoc, format: :text) =~ "RC4-#{bits} Text"
 
         assert {:ok, odoc} = PaperForge.open(pdf, password: "o-#{bits}")
         assert odoc.source_info.encryption.authentication == :owner
-        assert PaperForge.extract_text(odoc, format: :text) =~ "RC4-#{bits} Text"
+        assert Inspection.extract_text(odoc, format: :text) =~ "RC4-#{bits} Text"
       end
     end
 

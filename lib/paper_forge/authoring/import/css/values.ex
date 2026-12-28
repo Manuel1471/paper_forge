@@ -43,9 +43,9 @@ defmodule PaperForge.Import.CSS.Values do
 
   @spec extract_px_ratio(keyword()) :: float()
   def extract_px_ratio(options) do
-    case Keyword.get(options, :css_px_ratio, 1.0) do
+    case Keyword.get(options, :css_px_ratio, 0.75) do
       ratio when is_number(ratio) and ratio > 0 -> ratio * 1.0
-      _ -> 1.0
+      _ -> 0.75
     end
   end
 
@@ -60,7 +60,7 @@ defmodule PaperForge.Import.CSS.Values do
 
   def parse_length(value, base_font_size)
       when is_binary(value) and is_number(base_font_size) do
-    do_parse_length(value, base_font_size, 1.0)
+    do_parse_length(value, base_font_size, 0.75)
   end
 
   def parse_length(value, options) when is_binary(value) and is_list(options) do

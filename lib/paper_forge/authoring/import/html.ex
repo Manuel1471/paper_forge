@@ -95,8 +95,8 @@ defmodule PaperForge.Import.HTML do
 
   - `:font_base_dir` — base directory for resolving relative `@font-face` `src`
     paths (rejects `..` path traversal and paths outside `:font_base_dir`).
-  - `:css_px_ratio` — `px -> pt` conversion ratio (defaults to `1.0`; pass
-    `0.75` for exact W3C 96 DPI browser sizing).
+  - `:css_px_ratio` — `px -> pt` conversion ratio (defaults to `0.75` for exact
+    W3C 96 DPI browser sizing; pass `1.0` for 1:1 `px -> pt` scaling).
   - `:css` — external stylesheet string to append after embedded `<style>` tags.
   - `:strict_css` — whether to reject unknown CSS properties (defaults to `true`).
   - Document options supported by `PaperForge.new/1` (e.g. `:compress`).
@@ -223,10 +223,10 @@ defmodule PaperForge.Import.HTML do
   end
 
   defp build_css_opts(options, custom_fonts) do
-    px_ratio = Keyword.get(options, :css_px_ratio, 1.0)
+    px_ratio = Keyword.get(options, :css_px_ratio, 0.75)
 
     []
-    |> maybe_put_css_opt(:css_px_ratio, if(px_ratio == 1.0, do: nil, else: px_ratio))
+    |> maybe_put_css_opt(:css_px_ratio, if(px_ratio == 0.75, do: nil, else: px_ratio))
     |> maybe_put_css_opt(
       :custom_fonts,
       if(map_size(custom_fonts) == 0, do: nil, else: custom_fonts)
@@ -468,7 +468,7 @@ defmodule PaperForge.Import.HTML do
 
     CSS.parse_and_index_cached(combined,
       strict: Keyword.get(options, :strict_css, true),
-      css_px_ratio: Keyword.get(options, :css_px_ratio, 1.0)
+      css_px_ratio: Keyword.get(options, :css_px_ratio, 0.75)
     )
   end
 

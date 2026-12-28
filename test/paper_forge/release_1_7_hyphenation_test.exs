@@ -1,6 +1,8 @@
 defmodule PaperForge.Release17HyphenationTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.Declarative
   alias PaperForge.Layout.Hyphenation
   alias PaperForge.Layout.KnuthPlass
@@ -276,7 +278,7 @@ defmodule PaperForge.Release17HyphenationTest do
       assert String.starts_with?(pdf, "%PDF-")
       assert String.ends_with?(pdf, "%%EOF\n")
 
-      [%{text: text}] = PaperForge.extract_text(document)
+      [%{text: text}] = Inspection.extract_text(document)
       assert text =~ "Entwicklung"
     end
   end

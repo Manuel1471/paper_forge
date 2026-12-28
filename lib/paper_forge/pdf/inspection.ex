@@ -1,5 +1,12 @@
 defmodule PaperForge.PDF.Inspection do
-  @moduledoc false
+  @moduledoc """
+  Inspects parsed `%PaperForge.Document{}` graphs and raw PDF binaries.
+
+  Provides page counts, Info dictionary metadata, AcroForm fields, annotations,
+  attachments, outlines, signature inventories, structural graph analysis, and
+  text, table, and attachment extraction.
+  """
+
   alias PaperForge.{Document, Reference, Stream}
   alias PaperForge.PDF.{Filters, Graph, Parser, Syntax, TextExtractor}
 

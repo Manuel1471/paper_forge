@@ -229,7 +229,7 @@ end
 # --- Build the 3-Page Report ---
 {document, _report} =
   PaperForge.new(theme: :corporate, compress: true)
-  |> PaperForge.update_metadata(
+  |> PaperForge.PDF.Transformation.update_metadata(
     title: "Solstice Grid Technologies — FY2026 Investor & Operations Report",
     author: "Solstice Grid Technologies, Inc.",
     subject: "FY2026 Financial Performance, Regional Revenue & Grid Operations",
@@ -603,7 +603,7 @@ nup_path = "tmp/v1_8_showcase_2up.pdf"
 # Post-processing with PaperForge.PDF.Editor:
 # 1) Add navigable PDF bookmarks/outlines
 {:ok, outlined_doc} =
-  PaperForge.set_outlines(document, [
+  PaperForge.PDF.Editor.set_outlines(document, [
     %{title: "1. Executive Summary & FY2026 Pulse", page: 1},
     %{title: "2. Revenue Architecture & Regional Mix", page: 2},
     %{title: "3. Strategic Milestones & Dispatch Model", page: 3}
@@ -611,7 +611,7 @@ nup_path = "tmp/v1_8_showcase_2up.pdf"
 
 # 2) Stamp Bates control numbers on pages 2-3
 {:ok, stamped_doc} =
-  PaperForge.add_bates_numbers(outlined_doc, "SGT-2026-",
+  PaperForge.PDF.Editor.add_bates_numbers(outlined_doc, "SGT-2026-",
     position: :top_right,
     margin: 18,
     size: 7.5,
@@ -620,22 +620,22 @@ nup_path = "tmp/v1_8_showcase_2up.pdf"
   )
 
 # 3) Optimize streams & objects
-{:ok, optimized_doc, opt_report} = PaperForge.optimize_with_report(stamped_doc)
+{:ok, optimized_doc, opt_report} = PaperForge.PDF.Editor.optimize_with_report(stamped_doc)
 pdf = PaperForge.to_binary(optimized_doc)
 File.write!(output_path, pdf)
 
 # 4) Generate a 2-up executive handout sheet
-{:ok, nup_doc} = PaperForge.n_up(optimized_doc, 2, border: true)
+{:ok, nup_doc} = PaperForge.PDF.Editor.n_up(optimized_doc, 2, border: true)
 nup_pdf = PaperForge.to_binary(nup_doc)
 File.write!(nup_path, nup_pdf)
 
-audit = PaperForge.analyze!(pdf)
-{:ok, links} = PaperForge.extract_links(pdf)
+audit = PaperForge.audit!(pdf)
+{:ok, links} = PaperForge.PDF.Analyzer.extract_links(pdf)
 
 IO.puts("Generated: #{output_path} (#{byte_size(pdf)} bytes, #{audit.page_count} pages)")
 
 IO.puts(
-  "Generated 2-up handout: #{nup_path} (#{byte_size(nup_pdf)} bytes, #{PaperForge.analyze!(nup_pdf).page_count} pages)"
+  "Generated 2-up handout: #{nup_path} (#{byte_size(nup_pdf)} bytes, #{PaperForge.audit!(nup_pdf).page_count} pages)"
 )
 
 IO.puts(

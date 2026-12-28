@@ -67,9 +67,11 @@ defmodule PaperForge.Release18AutoPdfUaTest do
       assert pdf =~ "/S /Table"
       assert pdf =~ "/S /TR"
       assert pdf =~ "/S /TH"
+      assert pdf =~ "/Scope /Column"
       assert pdf =~ "/S /TD"
       assert pdf =~ "/S /Figure"
       assert pdf =~ "/Alt (Quarterly Accessibility Score)"
+      refute pdf =~ "/RoleMap"
 
       assert {:ok, %Document{} = parsed} = Parser.parse(pdf)
       catalog = Document.fetch_object!(parsed, parsed.root_reference).value

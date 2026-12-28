@@ -7,7 +7,7 @@ defmodule PaperForge.PDF.Diff do
 
   - page count;
   - Info dictionary metadata (added, removed, and changed keys);
-  - per-page extracted text lines (via `PaperForge.extract_text/2`
+  - per-page extracted text lines (via `PaperForge.PDF.Inspection.extract_text/2`
     and Myers line diffing);
   - embedded `/EmbeddedFiles` attachments (added, removed, and content-changed);
   - digital signature counts.

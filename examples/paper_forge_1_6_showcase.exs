@@ -15,11 +15,11 @@ File.mkdir_p!(Path.dirname(output_path))
 :ok = PaperForge.write(document, output_path)
 
 reopened = PaperForge.open!(output_path)
-pages = PaperForge.page_count(reopened)
+pages = PaperForge.PDF.Inspection.page_count(reopened)
 
 extracted =
   reopened
-  |> PaperForge.extract_text()
+  |> PaperForge.PDF.Inspection.extract_text()
   |> Enum.map_join("\n", & &1.text)
 
 bytes = File.stat!(output_path).size

@@ -2,7 +2,8 @@ defmodule PaperForge.Release18ApiConsistencyTest do
   use ExUnit.Case, async: true
 
   alias PaperForge.Document
-  alias PaperForge.PDF.Inspection
+  alias PaperForge.Interoperability
+  alias PaperForge.PDF.{Analyzer, Editor, Inspection, StreamWriter}
 
   defp sample_pdf_binary(options \\ []) do
     doc =
@@ -41,9 +42,9 @@ defmodule PaperForge.Release18ApiConsistencyTest do
       assert {:ok, %Document{} = from_raw} = PaperForge.open(pdf)
       assert {:ok, %Document{} = from_tuple} = PaperForge.open({:binary, pdf})
 
-      assert PaperForge.page_count(from_path) == 1
-      assert PaperForge.page_count(from_raw) == 1
-      assert PaperForge.page_count(from_tuple) == 1
+      assert Inspection.page_count(from_path) == 1
+      assert Inspection.page_count(from_raw) == 1
+      assert Inspection.page_count(from_tuple) == 1
 
       assert %Document{} = PaperForge.open!(tmp_path)
       assert %Document{} = PaperForge.open!(pdf)
@@ -76,9 +77,9 @@ defmodule PaperForge.Release18ApiConsistencyTest do
       assert {:ok, %Document{} = doc_tuple} =
                PaperForge.open({:binary, encrypted_pdf}, password: "secret")
 
-      assert PaperForge.page_count(doc_path) == 1
-      assert PaperForge.page_count(doc_raw) == 1
-      assert PaperForge.page_count(doc_tuple) == 1
+      assert Inspection.page_count(doc_path) == 1
+      assert Inspection.page_count(doc_raw) == 1
+      assert Inspection.page_count(doc_tuple) == 1
 
       assert %Document{} = PaperForge.open!(encrypted_pdf, password: "secret")
       assert %Document{} = PaperForge.open!({:binary, encrypted_pdf}, password: "secret")
@@ -94,13 +95,13 @@ defmodule PaperForge.Release18ApiConsistencyTest do
     end
   end
 
-  describe "extract_text/2, extract_tables/2, extract_attachments/1 binary-or-Document" do
+  describe "Inspection extract_text/2, extract_tables/2, extract_attachments/1 binary-or-Document" do
     test "extract_text/2 returns identical shape for %Document{} and raw PDF binary" do
       pdf = sample_pdf_binary()
       {:ok, doc} = PaperForge.open(pdf)
 
-      from_doc = PaperForge.extract_text(doc)
-      from_bin = PaperForge.extract_text(pdf)
+      from_doc = Inspection.extract_text(doc)
+      from_bin = Inspection.extract_text(pdf)
 
       assert from_doc == from_bin
       assert [%{page: 1, text: text}] = from_bin
@@ -116,11 +117,11 @@ defmodule PaperForge.Release18ApiConsistencyTest do
           security: [user_password: "secret", owner_password: "owner", algorithm: :aes_256]
         )
 
-      assert [%{page: 1, text: text}] = PaperForge.extract_text(encrypted_pdf, password: "secret")
+      assert [%{page: 1, text: text}] = Inspection.extract_text(encrypted_pdf, password: "secret")
       assert text =~ "Hello Consistency"
 
       assert_raise ArgumentError, ~r/cannot parse PDF/, fn ->
-        PaperForge.extract_text(encrypted_pdf)
+        Inspection.extract_text(encrypted_pdf)
       end
     end
 
@@ -128,28 +129,25 @@ defmodule PaperForge.Release18ApiConsistencyTest do
       pdf = sample_pdf_binary()
       {:ok, doc} = PaperForge.open(pdf)
 
-      from_doc = PaperForge.extract_tables(doc)
-      from_bin = PaperForge.extract_tables(pdf)
+      from_doc = Inspection.extract_tables(doc)
+      from_bin = Inspection.extract_tables(pdf)
 
       assert from_doc == from_bin
       assert [%{page: 1, rows: rows}] = from_bin
       assert rows == [["ColA", "ColB"], ["Val1", "Val2"]]
-      assert Inspection.extract_tables(doc) == Inspection.extract_tables(pdf)
     end
 
     test "extract_attachments/1 returns identical shape for %Document{} and raw PDF binary" do
       pdf = sample_pdf_binary()
       {:ok, doc} = PaperForge.open(pdf)
 
-      from_doc = PaperForge.extract_attachments(doc)
-      from_bin = PaperForge.extract_attachments(pdf)
+      from_doc = Inspection.extract_attachments(doc)
+      from_bin = Inspection.extract_attachments(pdf)
 
       assert from_doc == from_bin
 
       assert [%{name: "note.txt", data: "attachment-payload", relationship: "Supplement"}] =
                from_bin
-
-      assert Inspection.extract_attachments(doc) == Inspection.extract_attachments(pdf)
     end
   end
 
@@ -166,7 +164,7 @@ defmodule PaperForge.Release18ApiConsistencyTest do
       assert report_bin == PaperForge.audit!(doc)
     end
 
-    test "raises ArgumentError on audit!/2 for invalid PDF and preserves analyze/1 and analyze/2" do
+    test "raises ArgumentError on audit!/2 for invalid PDF and supports Inspection/Analyzer analyze" do
       pdf = sample_pdf_binary()
       {:ok, doc} = PaperForge.open(pdf)
 
@@ -176,14 +174,14 @@ defmodule PaperForge.Release18ApiConsistencyTest do
         PaperForge.audit!("not a pdf")
       end
 
-      assert {:ok, %{object_count: _}} = PaperForge.analyze(doc)
-      assert {:ok, report} = PaperForge.analyze(pdf, [])
+      assert {:ok, %{object_count: _}} = Inspection.analyze(doc)
+      assert {:ok, report} = Analyzer.analyze(pdf, [])
       assert report == PaperForge.audit!(pdf)
     end
   end
 
   defp multi_page_pdf_binary do
-    base =
+    {:ok, base} =
       PaperForge.new()
       |> PaperForge.metadata(title: "Consistency Sample", author: "PaperForge")
       |> PaperForge.add_page(fn page ->
@@ -194,7 +192,7 @@ defmodule PaperForge.Release18ApiConsistencyTest do
         page
         |> PaperForge.Page.text("Page Two Summary", x: 72, y: 720, size: 12)
       end)
-      |> PaperForge.add_annotation!(1, :link,
+      |> Editor.add_annotation(1, :link,
         rect: [72, 700, 220, 735],
         uri: "https://paperforge.dev"
       )
@@ -259,98 +257,53 @@ defmodule PaperForge.Release18ApiConsistencyTest do
     end
   end
 
-  describe "extraction and search bang variants for %Document{} and PDF binary" do
-    test "extract_tables!/2 works on %Document{} and binary and raises on invalid binary" do
-      pdf = sample_pdf_binary()
-      {:ok, doc} = PaperForge.open(pdf)
-
-      assert PaperForge.extract_tables!(doc) == PaperForge.extract_tables!(pdf)
-
-      assert [%{page: 1, rows: [["ColA", "ColB"], ["Val1", "Val2"]]}] =
-               PaperForge.extract_tables!(pdf)
-
-      assert_raise ArgumentError, ~r/PaperForge\.extract_tables! failed/, fn ->
-        PaperForge.extract_tables!("not a pdf")
-      end
-    end
-
-    test "extract_links/2 and extract_links!/2 work on %Document{} and binary and fail on invalid binary" do
+  describe "Analyzer extraction and search for %Document{} and PDF binary" do
+    test "Analyzer.extract_links/2 works on %Document{} and binary and fails on invalid binary" do
       pdf = multi_page_pdf_binary()
       {:ok, doc} = PaperForge.open(pdf)
 
-      assert {:ok, links_doc} = PaperForge.extract_links(doc)
-      assert {:ok, links_bin} = PaperForge.extract_links(pdf)
+      assert {:ok, links_doc} = Analyzer.extract_links(doc)
+      assert {:ok, links_bin} = Analyzer.extract_links(pdf)
       assert links_doc == links_bin
       assert Enum.any?(links_bin, &(&1.uri == "https://paperforge.dev"))
 
-      assert PaperForge.extract_links!(doc) == links_doc
-      assert PaperForge.extract_links!(pdf) == links_bin
-
-      assert {:error, _} = PaperForge.extract_links("not a pdf")
-
-      assert_raise ArgumentError, ~r/PaperForge\.extract_links! failed/, fn ->
-        PaperForge.extract_links!("not a pdf")
-      end
+      assert {:error, _} = Analyzer.extract_links("not a pdf")
     end
 
-    test "extract_attachments/1 and extract_attachments!/1 work on %Document{} and binary and raise on invalid binary" do
+    test "Analyzer.extract_images/2 works on %Document{} and binary and fails on invalid binary" do
       pdf = sample_pdf_binary()
       {:ok, doc} = PaperForge.open(pdf)
 
-      assert PaperForge.extract_attachments!(doc) == PaperForge.extract_attachments(doc)
-      assert PaperForge.extract_attachments!(pdf) == PaperForge.extract_attachments(pdf)
-
-      assert [%{name: "note.txt", data: "attachment-payload"}] =
-               Enum.map(PaperForge.extract_attachments!(pdf), &Map.take(&1, [:name, :data]))
-
-      assert_raise ArgumentError, ~r/PaperForge\.extract_attachments! failed/, fn ->
-        PaperForge.extract_attachments!("not a pdf")
-      end
-    end
-
-    test "extract_images!/2 works on %Document{} and binary and raises on invalid binary" do
-      pdf = sample_pdf_binary()
-      {:ok, doc} = PaperForge.open(pdf)
-
-      assert {:ok, images_doc} = PaperForge.extract_images(doc)
-      assert {:ok, images_bin} = PaperForge.extract_images(pdf)
+      assert {:ok, images_doc} = Analyzer.extract_images(doc)
+      assert {:ok, images_bin} = Analyzer.extract_images(pdf)
       assert images_doc == images_bin
-      assert PaperForge.extract_images!(doc) == images_doc
-      assert PaperForge.extract_images!(pdf) == images_bin
 
-      assert_raise ArgumentError, ~r/PaperForge\.extract_images! failed/, fn ->
-        PaperForge.extract_images!("not a pdf")
-      end
+      assert {:error, _} = Analyzer.extract_images("not a pdf")
     end
 
-    test "search_text!/3 works on %Document{} and binary and raises on invalid binary" do
+    test "Analyzer.search_text/3 works on %Document{} and binary and fails on invalid binary" do
       pdf = sample_pdf_binary()
       {:ok, doc} = PaperForge.open(pdf)
 
-      assert {:ok, matches_doc} = PaperForge.search_text(doc, "Consistency")
-      assert {:ok, matches_bin} = PaperForge.search_text(pdf, "Consistency")
+      assert {:ok, matches_doc} = Analyzer.search_text(doc, "Consistency")
+      assert {:ok, matches_bin} = Analyzer.search_text(pdf, "Consistency")
       assert matches_doc == matches_bin
       assert matches_bin != []
 
-      assert PaperForge.search_text!(doc, "Consistency") == matches_doc
-      assert PaperForge.search_text!(pdf, "Consistency") == matches_bin
-
-      assert_raise ArgumentError, ~r/PaperForge\.search_text! failed/, fn ->
-        PaperForge.search_text!("not a pdf", "Consistency")
-      end
+      assert {:error, _} = Analyzer.search_text("not a pdf", "Consistency")
     end
   end
 
-  describe "PaperForge.redact_safe/2 and PaperForge.redact!/2" do
+  describe "PaperForge.redact/2 and PaperForge.redact!/2" do
     test "redacts both %Document{} and PDF binary and fails cleanly on invalid binary" do
       pdf = multi_page_pdf_binary()
       {:ok, doc} = PaperForge.open(pdf)
 
       assert {:ok, %Document{} = redacted_doc} =
-               PaperForge.redact_safe(doc, patterns: [:emails])
+               PaperForge.redact(doc, patterns: [:emails])
 
       assert {:ok, %Document{} = redacted_bin} =
-               PaperForge.redact_safe(pdf, patterns: [:emails])
+               PaperForge.redact(pdf, patterns: [:emails])
 
       refute PaperForge.extract_text!(redacted_doc, format: :text) =~ "alice@example.com"
       refute PaperForge.extract_text!(redacted_bin, format: :text) =~ "alice@example.com"
@@ -360,7 +313,7 @@ defmodule PaperForge.Release18ApiConsistencyTest do
       refute PaperForge.extract_text!(bang_doc, format: :text) =~ "alice@example.com"
       refute PaperForge.extract_text!(bang_bin, format: :text) =~ "alice@example.com"
 
-      assert {:error, _} = PaperForge.redact_safe("not a pdf", patterns: [:emails])
+      assert {:error, _} = PaperForge.redact("not a pdf", patterns: [:emails])
 
       assert_raise ArgumentError, ~r/could not redact PDF/, fn ->
         PaperForge.redact!("not a pdf", patterns: [:emails])
@@ -368,7 +321,7 @@ defmodule PaperForge.Release18ApiConsistencyTest do
     end
   end
 
-  describe "HTML, render, composition, and streaming bang variants" do
+  describe "HTML, render, composition, and streaming APIs" do
     test "from_html!/2 and render_html!/2 return results on valid HTML and raise on invalid CSS" do
       html = "<style>p { color: #222; }</style><p>Hello HTML</p>"
       invalid_html = "<style>p { unknown-css-prop: 123; }</style><p>Bad</p>"
@@ -377,7 +330,7 @@ defmodule PaperForge.Release18ApiConsistencyTest do
       assert is_list(page_opts)
 
       assert %Document{} = rendered = PaperForge.render_html!(html)
-      assert PaperForge.page_count(rendered) == 1
+      assert Inspection.page_count(rendered) == 1
 
       assert_raise ArgumentError, ~r/PaperForge\.from_html! failed/, fn ->
         PaperForge.from_html!(invalid_html)
@@ -406,22 +359,22 @@ defmodule PaperForge.Release18ApiConsistencyTest do
       end
     end
 
-    test "merge!/2, split!/2, and extract_pages!/2 return documents and raise ArgumentError on invalid inputs" do
+    test "merge!/2, split!/2, and Interoperability.import_pages/2 work across inputs" do
       pdf = multi_page_pdf_binary()
       {:ok, doc} = PaperForge.open(pdf)
 
       assert %Document{} = merged = PaperForge.merge!([pdf, doc])
-      assert PaperForge.page_count(merged) == 4
+      assert Inspection.page_count(merged) == 4
 
       assert [%Document{} = p1, %Document{} = p2] = PaperForge.split!(pdf)
-      assert PaperForge.page_count(p1) == 1
-      assert PaperForge.page_count(p2) == 1
+      assert Inspection.page_count(p1) == 1
+      assert Inspection.page_count(p2) == 1
       assert length(PaperForge.split!(doc)) == 2
 
-      assert %Document{} = extracted_bin = PaperForge.extract_pages!(pdf, [2])
-      assert %Document{} = extracted_doc = PaperForge.extract_pages!(doc, [2])
-      assert PaperForge.page_count(extracted_bin) == 1
-      assert PaperForge.page_count(extracted_doc) == 1
+      assert {:ok, %Document{} = extracted_bin} = Interoperability.import_pages(pdf, [2])
+      assert {:ok, %Document{} = extracted_doc} = Interoperability.import_pages(doc, [2])
+      assert Inspection.page_count(extracted_bin) == 1
+      assert Inspection.page_count(extracted_doc) == 1
 
       assert_raise ArgumentError, ~r/PaperForge\.merge! failed/, fn ->
         PaperForge.merge!(["not a pdf"])
@@ -431,19 +384,16 @@ defmodule PaperForge.Release18ApiConsistencyTest do
         PaperForge.split!("not a pdf")
       end
 
-      assert_raise ArgumentError, ~r/PaperForge\.extract_pages! failed/, fn ->
-        PaperForge.extract_pages!("not a pdf", [1])
-      end
+      assert {:error, _} = Interoperability.import_pages("not a pdf", [1])
     end
 
-    test "stream_to_binary!/2 and stream_to_file!/3 succeed on valid input and raise ArgumentError on invalid input" do
+    test "StreamWriter.stream_to_binary/2 and stream_to_file/3 succeed and fail cleanly" do
       pages = [
         PaperForge.Page.new(size: :a4, origin: :top_left)
         |> PaperForge.Page.text("Streamed Page", x: 72, y: 72, size: 12)
       ]
 
-      pdf = PaperForge.stream_to_binary!(pages)
-      assert <<"%PDF-", _::binary>> = pdf
+      assert {:ok, <<"%PDF-", _::binary>>} = StreamWriter.stream_to_binary(pages)
 
       tmp_path =
         Path.join(
@@ -453,56 +403,40 @@ defmodule PaperForge.Release18ApiConsistencyTest do
 
       on_exit(fn -> File.rm(tmp_path) end)
 
-      assert %{pages: 1, bytes: bytes} = PaperForge.stream_to_file!(pages, tmp_path)
+      assert {:ok, %{pages: 1, bytes: bytes}} = StreamWriter.stream_to_file(pages, tmp_path)
       assert bytes > 0
       assert File.exists?(tmp_path)
 
-      assert_raise ArgumentError, ~r/PaperForge\.stream_to_binary! failed/, fn ->
-        PaperForge.stream_to_binary!(pages, compression_level: 99)
-      end
-
-      assert_raise ArgumentError, ~r/PaperForge\.stream_to_file! failed/, fn ->
-        PaperForge.stream_to_file!(pages, "")
-      end
+      assert {:error, _} = StreamWriter.stream_to_binary(pages, compression_level: 99)
+      assert {:error, _} = StreamWriter.stream_to_file(pages, "")
     end
   end
 
-  describe "editor bang variants" do
-    test "scrub_metadata!/2, optimize!/2, add_page_numbers!/2, and n_up!/3 succeed and raise on invalid binary" do
+  describe "PaperForge.PDF.Editor operations" do
+    test "scrub_metadata/2, optimize/2, add_page_numbers/2, and n_up/3 succeed and fail cleanly" do
       pdf = multi_page_pdf_binary()
       {:ok, doc} = PaperForge.open(pdf)
 
-      assert %Document{} = scrubbed = PaperForge.scrub_metadata!(pdf)
-      assert PaperForge.metadata(scrubbed) == %{}
-      assert %Document{} = PaperForge.scrub_metadata!(doc)
+      assert {:ok, %Document{} = scrubbed} = Editor.scrub_metadata(pdf)
+      assert Inspection.metadata(scrubbed) == %{}
+      assert {:ok, %Document{}} = Editor.scrub_metadata(doc)
 
-      assert %Document{} = optimized = PaperForge.optimize!(pdf)
-      assert PaperForge.page_count(optimized) == 2
-      assert %Document{} = PaperForge.optimize!(doc)
+      assert {:ok, %Document{} = optimized} = Editor.optimize(pdf)
+      assert Inspection.page_count(optimized) == 2
+      assert {:ok, %Document{}} = Editor.optimize(doc)
 
-      assert %Document{} = numbered = PaperForge.add_page_numbers!(pdf)
-      assert PaperForge.page_count(numbered) == 2
-      assert %Document{} = PaperForge.add_page_numbers!(doc)
+      assert {:ok, %Document{} = numbered} = Editor.add_page_numbers(pdf)
+      assert Inspection.page_count(numbered) == 2
+      assert {:ok, %Document{}} = Editor.add_page_numbers(doc)
 
-      assert %Document{} = imposed = PaperForge.n_up!(pdf, 2)
-      assert PaperForge.page_count(imposed) == 1
-      assert %Document{} = PaperForge.n_up!(doc, 2)
+      assert {:ok, %Document{} = imposed} = Editor.n_up(pdf, 2)
+      assert Inspection.page_count(imposed) == 1
+      assert {:ok, %Document{}} = Editor.n_up(doc, 2)
 
-      assert_raise ArgumentError, ~r/PaperForge\.scrub_metadata! failed/, fn ->
-        PaperForge.scrub_metadata!("not a pdf")
-      end
-
-      assert_raise ArgumentError, ~r/PaperForge\.optimize! failed/, fn ->
-        PaperForge.optimize!("not a pdf")
-      end
-
-      assert_raise ArgumentError, ~r/PaperForge\.add_page_numbers! failed/, fn ->
-        PaperForge.add_page_numbers!("not a pdf")
-      end
-
-      assert_raise ArgumentError, ~r/PaperForge\.n_up! failed/, fn ->
-        PaperForge.n_up!("not a pdf", 2)
-      end
+      assert {:error, _} = Editor.scrub_metadata("not a pdf")
+      assert {:error, _} = Editor.optimize("not a pdf")
+      assert {:error, _} = Editor.add_page_numbers("not a pdf")
+      assert {:error, _} = Editor.n_up("not a pdf", 2)
     end
   end
 end

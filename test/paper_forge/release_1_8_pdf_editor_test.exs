@@ -237,7 +237,7 @@ defmodule PaperForge.Release18PdfEditorTest do
     {:ok, [san_page]} = Graph.pages(sanitized)
     assert is_nil(san_page.dictionary["AA"])
 
-    {:ok, report} = PaperForge.analyze(sanitized)
+    {:ok, report} = Inspection.analyze(sanitized)
     assert report.broken_references == []
     assert report.orphaned_objects == []
   end

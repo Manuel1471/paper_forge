@@ -105,7 +105,7 @@ File.mkdir_p!(Path.dirname(output_path))
 
 reopened = PaperForge.open!(output_path)
 
-[attachment] = PaperForge.extract_attachments(reopened)
+[attachment] = PaperForge.PDF.Inspection.extract_attachments(reopened)
 
 unless attachment.filename == "factur-x.xml" and
          attachment.mime_type == "text/xml" and

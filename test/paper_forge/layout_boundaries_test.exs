@@ -85,47 +85,52 @@ defmodule PaperForge.LayoutBoundariesTest do
     assert_raise ArgumentError, fn -> Margins.new(%Margins{top: "20"}) end
   end
 
-  test "legacy flow moves a line when only a fraction of its height remains" do
+  test "flow moves a paragraph to the next page when insufficient vertical space remains" do
     {_, report} =
-      PaperForge.layout_flow(
+      PaperForge.layout(
         PaperForge.new(),
-        ["First", "Second"],
-        [size: {100, 100}, margins: 20],
-        line_height: 40,
-        gap: 0
+        fn flow ->
+          flow
+          |> Flow.paragraph("First", line_height: 40, space_after: 0)
+          |> Flow.paragraph("Second", line_height: 40, space_after: 0)
+        end,
+        page_options: [size: {100, 100}, margins: 20]
       )
 
-    assert report.pages_added == 2
+    assert report.pages == 2
   end
 
-  test "legacy flow rejects a line taller than the content area" do
-    assert_raise ArgumentError, fn ->
-      PaperForge.layout_flow(PaperForge.new(), ["Text"], [size: {100, 100}, margins: 20],
-        line_height: 70
+  test "flow rejects a line taller than the content area" do
+    assert_raise PaperForge.LayoutError, fn ->
+      PaperForge.layout(
+        PaperForge.new(),
+        fn flow -> Flow.paragraph(flow, "Text", line_height: 70) end,
+        page_options: [size: {100, 100}, margins: 20]
       )
     end
   end
 
-  test "legacy tables retain header-only data" do
-    document =
-      PaperForge.add_table(
+  test "Flow.table retains header and single body row" do
+    {document, _report} =
+      PaperForge.layout(
         PaperForge.new(compress: false),
-        [["Header"]],
-        [size: {100, 100}, margins: 20],
-        repeat_header: true
+        fn flow -> Flow.table(flow, ["Header"], [["Cell"]], repeat_header: true) end,
+        page_options: [size: {100, 100}, margins: 20]
       )
 
-    assert PaperForge.to_binary(document) =~ "(Header)"
+    pdf = PaperForge.to_binary(document)
+    assert pdf =~ "(Header)"
+    assert pdf =~ "(Cell)"
   end
 
-  test "legacy tables reject a header and row that cannot fit together" do
-    assert_raise ArgumentError, fn ->
-      PaperForge.add_table(
+  test "Flow.table rejects a header and row that cannot fit together" do
+    assert_raise PaperForge.TableError, fn ->
+      PaperForge.layout(
         PaperForge.new(),
-        [["Header"], ["Body"]],
-        [size: {100, 100}, margins: 20],
-        repeat_header: true,
-        row_height: 40
+        fn flow ->
+          Flow.table(flow, ["Header"], [["Body"]], repeat_header: true, row_height: 40)
+        end,
+        page_options: [size: {100, 100}, margins: 20]
       )
     end
   end

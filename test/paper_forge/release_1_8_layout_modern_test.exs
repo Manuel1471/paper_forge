@@ -1,6 +1,8 @@
 defmodule PaperForge.Release18LayoutModernTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.Color
   alias PaperForge.Document
   alias PaperForge.Flow
@@ -67,7 +69,7 @@ defmodule PaperForge.Release18LayoutModernTest do
 
       pdf = PaperForge.to_binary(rendered_doc)
       assert {:ok, parsed} = Interoperability.parse_pdf(pdf)
-      assert [%{text: text}] = PaperForge.extract_text(parsed)
+      assert [%{text: text}] = Inspection.extract_text(parsed)
       assert text =~ "Executive Summary"
       assert text =~ "Themed body text."
     end
@@ -130,7 +132,7 @@ defmodule PaperForge.Release18LayoutModernTest do
 
       pdf = PaperForge.to_binary(rendered_doc)
       assert {:ok, parsed} = Interoperability.parse_pdf(pdf)
-      pages_text = PaperForge.extract_text(parsed)
+      pages_text = Inspection.extract_text(parsed)
       assert length(pages_text) >= 2
 
       all_text = Enum.map_join(pages_text, "\n", & &1.text)
@@ -218,7 +220,7 @@ defmodule PaperForge.Release18LayoutModernTest do
 
       pdf = PaperForge.to_binary(rendered_doc)
       assert {:ok, parsed} = Interoperability.parse_pdf(pdf)
-      [p1, p2, p3] = PaperForge.extract_text(parsed)
+      [p1, p2, p3] = Inspection.extract_text(parsed)
 
       refute p1.text =~ "HDR"
       assert p1.text =~ "Footer 1/3"
@@ -268,7 +270,7 @@ defmodule PaperForge.Release18LayoutModernTest do
 
       pdf = PaperForge.to_binary(rendered_doc)
       assert {:ok, parsed} = Interoperability.parse_pdf(pdf)
-      pages_text = PaperForge.extract_text(parsed)
+      pages_text = Inspection.extract_text(parsed)
       assert Enum.all?(pages_text, &(&1.text =~ "Sidebar Nav"))
     end
 
@@ -307,7 +309,7 @@ defmodule PaperForge.Release18LayoutModernTest do
 
       pdf = PaperForge.to_binary(rendered_doc)
       assert {:ok, parsed} = Interoperability.parse_pdf(pdf)
-      [p1, p2] = PaperForge.extract_text(parsed)
+      [p1, p2] = Inspection.extract_text(parsed)
       assert p1.text =~ "Custom Sidebar"
       refute p2.text =~ "Custom Sidebar"
     end

@@ -33,7 +33,7 @@ Measured on Apple Silicon (`Elixir 1.20.2`, `OTP 29`, `10` schedulers, `mix run 
 | **HTML + CSS Invoice** (1 page, ~99% CSS Paged Media) | **1.7 KB** | **8,082 PDFs/s** *(0.12 ms)* | **23,687 PDFs/s** *(46,455/s simple)* | Pure-Elixir binary `HTMLParser` + supervised ETS CSS cache |
 | **Medium** (18 pages · 500-row table) | **22.5 KB** | **681 PDFs/s** *(1.39 ms)* | **2,031 PDFs/s** | **~36,556 pages/s** concurrent |
 | **Large** (179 pages · 5,000-row table) | **225.3 KB** | **32.2 PDFs/s** *(30.83 ms)* | **83.8 PDFs/s** | **~15,005 pages/s** concurrent |
-| **Streaming 10,000 Pages** (`PaperForge.stream_to_file/3`) | **3.38 MB** | **50.45 ms** *(19.8 PDFs/s)* | **78.4 PDFs/s** | **~783,800 pages/s** in constant O(1) page memory |
+| **Streaming 10,000 Pages** (`PaperForge.PDF.StreamWriter.stream_to_file/3`) | **3.38 MB** | **50.45 ms** *(19.8 PDFs/s)* | **78.4 PDFs/s** | **~783,800 pages/s** in constant O(1) page memory |
 | **Parse / Audit / Extract** (264 pages · 5,000 rows) | **291 KB** | **2.75 ms** parse · **1.43 ms** audit | **6.32 ms** extract *(parallel opt-in)* | **96k–184k pages/s** pure Elixir |
 
 See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/v1_8_suite.exs`](benchmarks/v1_8_suite.exs) for methodology, p95 values, and reproduction commands.
@@ -47,9 +47,9 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/v1_8_suite.exs`](benchmark
 | **Build PDFs in Elixir** | `PaperForge.Flow`, `PaperForge.Theme`, `PaperForge.Templates`, `PaperForge.Chart` | [`VISUAL_BLOCKS.md`](VISUAL_BLOCKS.md) |
 | **Compile HTML + CSS to PDF** | `PaperForge.render_html/2`, `PaperForge.from_html/2` (~99% CSS Paged Media) | [`VISUAL_BLOCKS.md`](VISUAL_BLOCKS.md) |
 | **Design with `.paperforge`** | `PaperForge.Declarative` + `mix paper_forge.preview` + JSON Schema | [`DECLARATIVE.md`](DECLARATIVE.md) |
-| **Analyze & Extract (AI/RAG)** | `PaperForge.audit/2`, `fetch_text/2`, `extract_tables/2`, `extract_images/2` | [`INTEROPERABILITY.md`](INTEROPERABILITY.md) |
-| **Edit, Optimize & Secure Existing PDFs** | `stamp_pages/3`, `n_up/3`, `optimize/2`, `redact_safe/2`, `Signature`, `LTV` | [`INTEROPERABILITY.md`](INTEROPERABILITY.md) |
-| **Stream 10,000+ Pages & Workers** | `PaperForge.stream_to_file/3`, `Integrations.Oban`, `Integrations.LiveView` | [`PRODUCTION.md`](PRODUCTION.md) |
+| **Analyze & Extract (AI/RAG)** | `PaperForge.audit/2`, `PaperForge.fetch_text/2`, `PaperForge.PDF.Inspection`, `PaperForge.PDF.Analyzer` | [`INTEROPERABILITY.md`](INTEROPERABILITY.md) |
+| **Edit, Optimize & Secure Existing PDFs** | `PaperForge.PDF.Editor`, `PaperForge.redact/2`, `PaperForge.Signature`, `PaperForge.Security.LTV` | [`INTEROPERABILITY.md`](INTEROPERABILITY.md) |
+| **Stream 10,000+ Pages & Workers** | `PaperForge.PDF.StreamWriter`, `Integrations.Oban`, `Integrations.LiveView` | [`PRODUCTION.md`](PRODUCTION.md) |
 
 ---
 
@@ -142,16 +142,18 @@ send_download(conn, {:binary, pdf_binary},
 ### 3. Open, Analyze, Edit & Optimize an Existing PDF
 
 ```elixir
+alias PaperForge.PDF.{Editor, Inspection}
+
 {:ok, pdf} = PaperForge.open("statement.pdf", password: "secret")
 
 # Audit geometry, fonts, image effective DPI preflight, threats & bloat
-{:ok, report} = PaperForge.analyze(pdf)
-tables = PaperForge.extract_tables(pdf)
+{:ok, report} = PaperForge.audit(pdf)
+tables = Inspection.extract_tables(pdf)
 
 # Stamp, impose 2-up booklet/handout, and optimize streams/objects
-{:ok, stamped} = PaperForge.stamp_pages(pdf, "CONFIDENTIAL", angle: 45, opacity: 0.2)
-{:ok, handout} = PaperForge.n_up(stamped, 2, size: :a4, border: true)
-{:ok, compact} = PaperForge.optimize(handout, level: :standard)
+{:ok, stamped} = Editor.stamp_pages(pdf, "CONFIDENTIAL", angle: 45, opacity: 0.2)
+{:ok, handout} = Editor.n_up(stamped, 2, size: :a4, border: true)
+{:ok, compact} = Editor.optimize(handout, level: :standard)
 
 # Cryptographically verify PAdES /ByteRange + PKCS#7 signatures with X.509 trust store
 {:ok, [%{valid?: true, trusted?: true}]} =

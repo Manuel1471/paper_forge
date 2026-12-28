@@ -27,8 +27,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Charts v2 (`PaperForge.Chart`)**: `:stacked_bar`, `:stacked_horizontal_bar`, compact inline `:sparkline` charts (optional `fill:`, `endpoint_dot:`, `smooth:`), reference/threshold `annotations:`, `value_formatter:` (`:currency | :percent | :compact` or custom function), and `theme:` palette inheritance.
 - **Safe Declarative Formatters & Schema v1.8.0**: pure-Elixir pipe filters in `.paperforge` (`currency`, `number`, `percent`, `upper`, `lower`, `capitalize`, `default`) with zero dynamic atoms, top-level `"theme"` resolution, new component blocks, and updated `priv/paperforge.schema.json`.
 - **Deep PDF Analysis & Extraction (`PaperForge.PDF.Analyzer`)**:
-  - `PaperForge.analyze/2` / `analyze!/2`: comprehensive audit report covering page geometry & standard paper sizes, embedded/subsetted font inventory, image XObject inventory with **effective DPI preflight** checks, security & threat flags (encryption, JavaScript, `/OpenAction`, `/AA`, `/Launch`, external links, embedded files, signatures), structural/size bloat breakdown, orphan object count, and optimization hints.
-  - `PaperForge.extract_images/2` (JPEG + decoded RGB/Gray/CMYK + `/SMask` alpha), `PaperForge.extract_links/2` (URI & internal GoTo links with bounding rects), and `PaperForge.search_text/3` (literal or `Regex` positioned search across pages).
+  - `PaperForge.PDF.Analyzer.analyze/2` / `analyze!/2` (and `PaperForge.audit/2`): comprehensive audit report covering page geometry & standard paper sizes, embedded/subsetted font inventory, image XObject inventory with **effective DPI preflight** checks, security & threat flags (encryption, JavaScript, `/OpenAction`, `/AA`, `/Launch`, external links, embedded files, signatures), structural/size bloat breakdown, orphan object count, and optimization hints.
+  - `PaperForge.PDF.Analyzer.extract_images/2` (JPEG + decoded RGB/Gray/CMYK + `/SMask` alpha), `PaperForge.PDF.Analyzer.extract_links/2` (URI & internal GoTo links with bounding rects), and `PaperForge.PDF.Analyzer.search_text/3` (literal or `Regex` positioned search across pages).
 - **Advanced PDF Editing, Imposition & Optimization (`PaperForge.PDF.Editor` & upgraded Watermarks)**:
   - `optimize/2` and `optimize_with_report/2` (stream recompression, orphan/duplicate object pruning, and before/after size reporting), `n_up/3` (N-up page imposition for handouts/booklets), `crop_pages/4`, `resize_pages/4` (`:contain | :stretch | :center`), `stamp_pages/3`, `add_page_numbers/2`, `add_bates_numbers/3`, `fill_form/3`, `flatten_forms/2`, `add_annotation/4` (`:text`, `:highlight`, `:link`, `:free_text`), `remove_annotations/2`, `scrub_metadata/2`, `sanitize/2` (strips active threats + metadata + orphan objects), `insert_pages/4`, `replace_pages/4`, and `set_outlines/3`.
   - Upgraded `add_watermark/3` with `angle:` (diagonal watermarks), `color:`, `pages:` selection, `position:` (`:center | :tiled | :top | :bottom`), and `layer:` (`:foreground | :background`).
@@ -46,7 +46,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - **Live hot-reload preview CLI (`mix paper_forge.preview`)**: zero-dependency pure-OTP `:gen_tcp` preview server for `.paperforge` templates with automatic browser reload on save (`--port`, `--host`, `--data`, `--root`, `--theme`).
-- **Positioned text & table extraction (AI/RAG)**: `PaperForge.extract_text(pdf, layout: true)` returns positioned text spans (`%{text, x, y, font_size}`), and `PaperForge.extract_tables/2` clusters positioned spans into structured rows and aligned columns (`[%{page: n, rows: [[cell]]}]`).
+- **Positioned text & table extraction (AI/RAG)**: `PaperForge.PDF.Inspection.extract_text/2` (`layout: true`) returns positioned text spans (`%{text, x, y, font_size}`), and `PaperForge.PDF.Inspection.extract_tables/2` clusters positioned spans into structured rows and aligned columns (`[%{page: n, rows: [[cell]]}]`).
 - **PDF Composer (`PaperForge.PDF.Composer`)**: pure-Elixir `merge/2`, `split/2`, `split!/2`, `extract_pages/3`, and `overlay/3` (`overlay!/3` for foreground/background Form XObject stamping) with deterministic indirect-object remapping and bookmark preservation, exposed via `PaperForge.split/2`, `PaperForge.split!/2`, `PaperForge.overlay/3`, and `PaperForge.overlay!/3`.
 - **OpenType CFF (`.otf`), TrueType Collections (`.ttc`), `kern`/`GPOS` `TJ` kerning, & `GSUB` ligatures**: `PaperForge.Fonts.TrueType` parses OpenType CFF (`OTTO` / `CFF `) fonts (embedding as `/CIDFontType0` + `/FontFile3`), TrueType Collection containers (`"ttcf"` via `font_index:`), Format-0 `kern` + OpenType `GPOS` (LookupType 2 Format 1/2 + Extension Type 9) kerning tables, and OpenType `GSUB` ligature tables (`PaperForge.Fonts.OpenTypeTables`, LookupType 4 `liga`/`clig`). `PaperForge.Graphics.Text` emits direct `TJ` kerning adjustments (`kerning: true`) and applies `GSUB` ligature substitution (`ligatures: true`).
 - **Editorial Typography — Knuth-Plass Line Breaking & TeX/Liang Hyphenation**: opt-in global optimal paragraph breaking (`line_breaking: :knuth_plass` in `PaperForge.TextWrapper` / `PaperForge.Layout.KnuthPlass`) paired with Frank Liang's TeX hyphenation (`PaperForge.Layout.Hyphenation`, built-in `:en`, `:es`, `:fr`, `:de` [1996 reform], and `:pt` pattern sets plus `compile_patterns/1` for custom TeX dictionaries, exposed in `.paperforge` and `priv/paperforge.schema.json`).
@@ -60,7 +60,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **PAdES-LTV (`PaperForge.Security.LTV`)**: pure-Elixir DER ASN.1 RFC 3161 `TimeStampReq` builder (`build_timestamp_request/2`), `/DSS` (Document Security Store: `/Certs`, `/OCSPs`, `/CRLs`, `/VRI`) incremental appender (`add_dss/3` preserving existing PAdES signatures), and `inspect_dss/1`.
 - **Real PII Content Redaction (`PaperForge.redact/2`)**: physically removes/replaces matched emails, credit cards, SSN, CURP, RFC, phones, or custom regex/literal patterns directly inside PDF page content streams and Form XObjects (with optional `scrub_metadata: true`), ensuring zero sensitive text remains extractable.
 - **PDF Structural & Text Diff (`PaperForge.diff/3`)**: deterministic comparison of page counts, metadata, page-by-page line diffs, attachments, and signature counts between two PDFs.
-- **Constant-Memory Streaming Writer (`PaperForge.stream_to_file/3`, `PaperForge.stream_to_binary/2`)**: streams lazy `Enumerable` / `Stream` page sequences directly to disk one page at a time for 10,000+ page documents with O(1) page memory.
+- **Constant-Memory Streaming Writer (`PaperForge.PDF.StreamWriter.stream_to_file/3`, `PaperForge.PDF.StreamWriter.stream_to_binary/2`)**: streams lazy `Enumerable` / `Stream` page sequences directly to disk one page at a time for 10,000+ page documents with O(1) page memory.
 - **Phoenix LiveDashboard & Telemetry Observability (`PaperForge.Runtime.LiveDashboard`)**: zero-dependency `snapshot/0`, `metric_definitions/0` (ready for `Telemetry.Metrics` / LiveDashboard / Prometheus), and `format_report/0`.
 
 ### Performance
@@ -71,8 +71,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- **Incremental (`append-only` / `/Prev`) PDF writing**: `PaperForge.write_incremental/3`, `PaperForge.write_incremental!/3`, `PaperForge.write_incremental_file/4`, and `PaperForge.PDF.IncrementalWriter`, preserving the exact original PDF byte prefix and existing digital signatures.
-- **Text and attachment extraction**: `PaperForge.extract_text/2` (decoding `/ToUnicode` CMaps, `WinAnsi`, and standard PDF text operators) and `PaperForge.extract_attachments/1` (extracting decoded `/EmbeddedFiles` payloads with metadata and `/AFRelationship`).
+- **Incremental (`append-only` / `/Prev`) PDF writing**: `PaperForge.PDF.IncrementalWriter.write/3`, `PaperForge.PDF.IncrementalWriter.write!/3`, and `PaperForge.PDF.IncrementalWriter.write_file/4`, preserving the exact original PDF byte prefix and existing digital signatures.
+- **Text and attachment extraction**: `PaperForge.PDF.Inspection.extract_text/2` (decoding `/ToUnicode` CMaps, `WinAnsi`, and standard PDF text operators) and `PaperForge.PDF.Inspection.extract_attachments/1` (extracting decoded `/EmbeddedFiles` payloads with metadata and `/AFRelationship`).
 - **Standard AES-128 (`V=4, R=4`) decryption**: `PaperForge.open/2` now decrypts AES-128 encrypted PDFs (both user and owner passwords) alongside AES-256 (`R=5/6`).
 - **PDF/A-3b readiness**: packaged MIT-licensed sRGB ICC v2.1 profile (`priv/icc/srgb.icc`, selectable via `icc_profile: :srgb` and `PaperForge.Compliance.default_srgb_icc/0`), `:relationship` option (`/AFRelationship` + catalog `/AF`) in `PaperForge.attach/4`, and PDF/A-3b `/AFRelationship` validation.
 - **Declarative CLI & Schema**: new `mix paper_forge.render` CLI task (`--output`, `--data`, `--root`, `--theme`, `--cache`) and complete typed JSON Schema (`priv/paperforge.schema.json`) for text, chart, image, QR, barcode, visual container, and table blocks.
@@ -124,7 +124,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Deprecated
 
-- `PaperForge.add_flow/4`, `PaperForge.layout_flow/4`, and `PaperForge.add_table/4` are deprecated in favor of `PaperForge.layout/3` and `PaperForge.Flow`.
+- Legacy `add_flow/4`, `layout_flow/4`, and `add_table/4` are deprecated in favor of `PaperForge.layout/3` and `PaperForge.Flow`.
 
 ### Performance
 
@@ -1062,11 +1062,11 @@ establishes the public API and Semantic Versioning contract for 1.x.
 
 #### Advanced layout
 
-- Added `PaperForge.layout_flow/4` for flow layout with a report.
+- Added `layout_flow/4` for flow layout with a report.
 - Added flow reports with `:pages_added`, `:blocks`, and `:overflow?`.
 - Added `:keep_together` support for flowed blocks.
 - Added `:header` and `:footer` support for flowed pages.
-- Added `PaperForge.add_table/4` for paginated tables.
+- Added `add_table/4` for paginated tables.
 - Added repeating table headers across generated pages.
 - Added `row_split: :keep` validation for table row splitting policy.
 - Added `PaperForge.Page.list/3` for ordered and unordered lists.
@@ -1202,7 +1202,7 @@ establishes the public API and Semantic Versioning contract for 1.x.
 
 #### Document layout
 
-- Added `PaperForge.add_flow/4` for vertical content flow.
+- Added `add_flow/4` for vertical content flow.
 - Added automatic page breaks for flowed text blocks.
 - Added `PaperForge.Page.paragraph/3` as a paragraph-oriented text-box alias.
 - Added `PaperForge.Page.table/3` for basic table rendering.

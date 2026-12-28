@@ -72,12 +72,20 @@ defmodule PaperForge.Writer do
     cross_reference =
       encode_cross_reference(entries)
 
+    file_id =
+      if security do
+        security.file_id
+      else
+        deterministic_file_id([header, object_section])
+      end
+
     trailer =
       encode_trailer(
         document,
         maximum_object_id + 1,
         next_offset,
-        security
+        security,
+        file_id
       )
 
     [
@@ -169,16 +177,27 @@ defmodule PaperForge.Writer do
     {objects, security} = prepare_objects(objects, options)
     maximum_object_id = maximum_object_id(objects)
 
+    initial_hash =
+      if security, do: nil, else: :crypto.hash_update(:crypto.hash_init(:sha256), header)
+
     with :ok <- :file.write(io, header),
-         {:ok, entries, next_offset} <-
-           write_objects(io, objects, byte_size(header), security) do
+         {:ok, entries, next_offset, hash_state} <-
+           write_objects(io, objects, byte_size(header), security, initial_hash) do
+      file_id =
+        if security do
+          security.file_id
+        else
+          hash_state |> :crypto.hash_final() |> binary_part(0, 16)
+        end
+
       write_cross_reference_and_trailer(
         io,
         document,
         maximum_object_id,
         entries,
         next_offset,
-        security
+        security,
+        file_id
       )
     end
   end
@@ -189,32 +208,34 @@ defmodule PaperForge.Writer do
          maximum_object_id,
          entries,
          next_offset,
-         security
+         security,
+         file_id
        ) do
     :file.write(io, [
       encode_cross_reference(entries),
-      encode_trailer(document, maximum_object_id + 1, next_offset, security)
+      encode_trailer(document, maximum_object_id + 1, next_offset, security, file_id)
     ])
   end
 
-  defp write_objects(io, objects, initial_offset, security) do
+  defp write_objects(io, objects, initial_offset, security, initial_hash) do
     result =
       Enum.reduce_while(
         objects,
-        {:ok, [], initial_offset, 0, true, [], 0},
-        fn object, {:ok, entries, current_offset, prev_id, sorted?, buf, buf_size} ->
+        {:ok, [], initial_offset, 0, true, [], 0, initial_hash},
+        fn object, {:ok, entries, current_offset, prev_id, sorted?, buf, buf_size, hash_state} ->
           encoded_object = encode_object(object, security)
           object_size = IO.iodata_length(encoded_object)
           next_entries = [{object.id, current_offset, object.generation} | entries]
           next_sorted? = sorted? and object.id > prev_id
           next_buf = [encoded_object | buf]
           next_buf_size = buf_size + object_size
+          next_hash = maybe_update_hash(hash_state, encoded_object)
 
           case maybe_flush_buffer(io, next_buf, next_buf_size) do
             {:ok, flushed_buf, flushed_size} ->
               {:cont,
                {:ok, next_entries, current_offset + object_size, object.id, next_sorted?,
-                flushed_buf, flushed_size}}
+                flushed_buf, flushed_size, next_hash}}
 
             {:error, reason} ->
               {:halt, {:error, reason}}
@@ -223,6 +244,13 @@ defmodule PaperForge.Writer do
       )
 
     finalize_write_objects(io, result)
+  end
+
+  defp maybe_update_hash(nil, _iodata), do: nil
+  defp maybe_update_hash(hash_state, iodata), do: :crypto.hash_update(hash_state, iodata)
+
+  defp deterministic_file_id(iodata) do
+    :crypto.hash(:sha256, iodata) |> binary_part(0, 16)
   end
 
   defp maybe_flush_buffer(io, buf, buf_size) when buf_size >= @write_buffer_bytes do
@@ -236,9 +264,12 @@ defmodule PaperForge.Writer do
 
   defp finalize_write_objects(_io, {:error, reason}), do: {:error, reason}
 
-  defp finalize_write_objects(io, {:ok, entries, next_offset, _prev_id, sorted?, buf, _buf_size}) do
+  defp finalize_write_objects(
+         io,
+         {:ok, entries, next_offset, _prev_id, sorted?, buf, _buf_size, hash_state}
+       ) do
     case flush_file_buffer(io, buf) do
-      :ok -> {:ok, finalize_entries(entries, sorted?), next_offset}
+      :ok -> {:ok, finalize_entries(entries, sorted?), next_offset, hash_state}
       {:error, reason} -> {:error, reason}
     end
   end
@@ -352,12 +383,14 @@ defmodule PaperForge.Writer do
          %Document{} = document,
          size,
          cross_reference_offset,
-         security
+         security,
+         file_id
        ) do
     trailer_dictionary =
       %{
         "Size" => size,
-        "Root" => document.root_reference
+        "Root" => document.root_reference,
+        "ID" => [{:hex_string, file_id}, {:hex_string, file_id}]
       }
       |> maybe_put_info(document.info_reference)
       |> maybe_put_security(security)
@@ -394,9 +427,7 @@ defmodule PaperForge.Writer do
   defp maybe_put_security(dictionary, nil), do: dictionary
 
   defp maybe_put_security(dictionary, security) do
-    dictionary
-    |> Map.put("Encrypt", Reference.new(security.object_id))
-    |> Map.put("ID", [{:hex_string, security.file_id}, {:hex_string, security.file_id}])
+    Map.put(dictionary, "Encrypt", Reference.new(security.object_id))
   end
 
   defp apply_compression_level(objects, 6), do: objects

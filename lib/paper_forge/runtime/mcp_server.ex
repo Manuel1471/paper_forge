@@ -24,6 +24,11 @@ defmodule PaperForge.MCP.Server do
   alias PaperForge.Compliance
   alias PaperForge.Compliance.CFDI
   alias PaperForge.Declarative
+  alias PaperForge.Interoperability
+  alias PaperForge.PDF.Analyzer
+  alias PaperForge.PDF.Editor
+  alias PaperForge.PDF.Inspection
+  alias PaperForge.PDF.Transformation
   alias PaperForge.Signature
   alias PaperForge.Signature.Providers.OTP
   alias PaperForge.Templates
@@ -389,7 +394,7 @@ defmodule PaperForge.MCP.Server do
          %{
            path: output_path,
            bytes: bytes,
-           pages: PaperForge.page_count(doc),
+           pages: Inspection.page_count(doc),
            render_ms: render_ms
          }}
       end
@@ -412,7 +417,7 @@ defmodule PaperForge.MCP.Server do
          template: template_name,
          theme: theme_name,
          bytes: bytes,
-         pages: PaperForge.page_count(doc)
+         pages: Inspection.page_count(doc)
        }}
     end
   end
@@ -428,7 +433,7 @@ defmodule PaperForge.MCP.Server do
        %{
          path: output_path,
          bytes: bytes,
-         pages: Map.get(report, :pages, PaperForge.page_count(doc)),
+         pages: Map.get(report, :pages, Inspection.page_count(doc)),
          template_hash: Map.get(report, :template_hash)
        }}
     end
@@ -449,7 +454,7 @@ defmodule PaperForge.MCP.Server do
          sat_qr_url: CFDI.sat_qr_url(cfdi),
          path: output_path,
          bytes: bytes,
-         pages: PaperForge.page_count(doc)
+         pages: Inspection.page_count(doc)
        }}
     end
   end
@@ -514,7 +519,7 @@ defmodule PaperForge.MCP.Server do
          profile: profile,
          path: output_path,
          bytes: bytes,
-         pages: PaperForge.page_count(prepared)
+         pages: Inspection.page_count(prepared)
        }}
     end
   end
@@ -627,28 +632,28 @@ defmodule PaperForge.MCP.Server do
   end
 
   defp run_extraction("text", doc, _args, concurrency_opts) do
-    {:ok, PaperForge.extract_text(doc, concurrency_opts)}
+    {:ok, Inspection.extract_text(doc, concurrency_opts)}
   end
 
   defp run_extraction("layout", doc, _args, concurrency_opts) do
-    {:ok, PaperForge.extract_text(doc, [{:layout, true} | concurrency_opts])}
+    {:ok, Inspection.extract_text(doc, [{:layout, true} | concurrency_opts])}
   end
 
   defp run_extraction("tables", doc, _args, concurrency_opts) do
-    {:ok, PaperForge.extract_tables(doc, concurrency_opts)}
+    {:ok, Inspection.extract_tables(doc, concurrency_opts)}
   end
 
   defp run_extraction("links", doc, _args, _concurrency_opts) do
-    PaperForge.extract_links(doc)
+    Analyzer.extract_links(doc)
   end
 
   defp run_extraction("attachments", doc, _args, _concurrency_opts) do
-    {:ok, PaperForge.extract_attachments(doc)}
+    {:ok, Inspection.extract_attachments(doc)}
   end
 
   defp run_extraction("search", doc, args, _concurrency_opts) do
     with {:ok, query} <- require_string(args, "query") do
-      PaperForge.search_text(doc, query)
+      Analyzer.search_text(doc, query)
     end
   end
 
@@ -669,7 +674,7 @@ defmodule PaperForge.MCP.Server do
          operation: "merge",
          path: output_path,
          bytes: bytes,
-         pages: PaperForge.page_count(merged)
+         pages: Inspection.page_count(merged)
        }}
     end
   end
@@ -690,14 +695,14 @@ defmodule PaperForge.MCP.Server do
          {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
          {:ok, pages} <- parse_required_pages(args),
          {:ok, doc} <- PaperForge.open(input_path, maybe_password_opt(args)),
-         {:ok, extracted} <- PaperForge.extract_pages(doc, pages),
+         {:ok, extracted} <- Interoperability.import_pages(doc, pages),
          {:ok, bytes} <- write_document(extracted, output_path) do
       {:ok,
        %{
          operation: "extract_pages",
          path: output_path,
          bytes: bytes,
-         pages: PaperForge.page_count(extracted)
+         pages: Inspection.page_count(extracted)
        }}
     end
   end
@@ -718,7 +723,7 @@ defmodule PaperForge.MCP.Server do
          {:ok, text} <- require_string(args, "text"),
          {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
          {:ok, opts} <- build_stamp_options(args),
-         {:ok, doc} <- PaperForge.stamp_pages(input_path, text, opts),
+         {:ok, doc} <- Editor.stamp_pages(input_path, text, opts),
          {:ok, bytes} <- write_document(doc, output_path) do
       {:ok, %{operation: "stamp", path: output_path, bytes: bytes}}
     end
@@ -730,7 +735,7 @@ defmodule PaperForge.MCP.Server do
          {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
          {:ok, opts} <- build_watermark_options(args),
          {:ok, doc} <- PaperForge.open(input_path, maybe_password_opt(args)),
-         watermarked = PaperForge.add_watermark(doc, text, opts),
+         watermarked = Transformation.add_watermark(doc, text, opts),
          {:ok, bytes} <- write_document(watermarked, output_path) do
       {:ok, %{operation: "watermark", path: output_path, bytes: bytes}}
     end
@@ -740,7 +745,7 @@ defmodule PaperForge.MCP.Server do
     with {:ok, input_path} <- resolve_required_path(args, "input_path", ctx),
          {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
          {:ok, opts} <- build_stamp_options(args),
-         {:ok, doc} <- PaperForge.add_page_numbers(input_path, opts),
+         {:ok, doc} <- Editor.add_page_numbers(input_path, opts),
          {:ok, bytes} <- write_document(doc, output_path) do
       {:ok, %{operation: "page_numbers", path: output_path, bytes: bytes}}
     end
@@ -751,7 +756,7 @@ defmodule PaperForge.MCP.Server do
          {:ok, prefix} <- require_string(args, "prefix"),
          {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
          {:ok, opts} <- build_bates_options(args),
-         {:ok, doc} <- PaperForge.add_bates_numbers(input_path, prefix, opts),
+         {:ok, doc} <- Editor.add_bates_numbers(input_path, prefix, opts),
          {:ok, bytes} <- write_document(doc, output_path) do
       {:ok, %{operation: "bates_numbers", path: output_path, bytes: bytes}}
     end
@@ -762,14 +767,14 @@ defmodule PaperForge.MCP.Server do
          {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
          {:ok, n} <- parse_nup_layout(Map.get(args, "n", 2)),
          {:ok, opts} <- build_nup_options(args),
-         {:ok, doc} <- PaperForge.n_up(input_path, n, opts),
+         {:ok, doc} <- Editor.n_up(input_path, n, opts),
          {:ok, bytes} <- write_document(doc, output_path) do
       {:ok,
        %{
          operation: "n_up",
          path: output_path,
          bytes: bytes,
-         pages: PaperForge.page_count(doc)
+         pages: Inspection.page_count(doc)
        }}
     end
   end
@@ -778,7 +783,7 @@ defmodule PaperForge.MCP.Server do
     with {:ok, input_path} <- resolve_required_path(args, "input_path", ctx),
          {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
          opts = build_optimize_options(args),
-         {:ok, doc, report} <- PaperForge.optimize_with_report(input_path, opts),
+         {:ok, doc, report} <- Editor.optimize_with_report(input_path, opts),
          {:ok, bytes} <- write_document(doc, output_path) do
       {:ok, %{operation: "optimize", path: output_path, bytes: bytes, report: report}}
     end
@@ -787,7 +792,7 @@ defmodule PaperForge.MCP.Server do
   defp dispatch_edit("scrub_metadata", args, ctx) do
     with {:ok, input_path} <- resolve_required_path(args, "input_path", ctx),
          {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
-         {:ok, doc} <- PaperForge.scrub_metadata(input_path),
+         {:ok, doc} <- Editor.scrub_metadata(input_path),
          {:ok, bytes} <- write_document(doc, output_path) do
       {:ok, %{operation: "scrub_metadata", path: output_path, bytes: bytes}}
     end
@@ -797,7 +802,7 @@ defmodule PaperForge.MCP.Server do
     with {:ok, input_path} <- resolve_required_path(args, "input_path", ctx),
          {:ok, output_path} <- resolve_required_path(args, "output_path", ctx),
          opts = build_sanitize_options(args),
-         {:ok, doc} <- PaperForge.sanitize(input_path, opts),
+         {:ok, doc} <- Editor.sanitize(input_path, opts),
          {:ok, bytes} <- write_document(doc, output_path) do
       {:ok, %{operation: "sanitize", path: output_path, bytes: bytes}}
     end
@@ -1366,7 +1371,7 @@ defmodule PaperForge.MCP.Server do
           "css" => %{"type" => "string", "description" => "Optional external CSS stylesheet"},
           "css_px_ratio" => %{
             "type" => "number",
-            "description" => "px-to-pt conversion ratio (default 1.0; 0.75 for 96 DPI)"
+            "description" => "px-to-pt conversion ratio (default 0.75 for 96 DPI; 1.0 for 1:1)"
           },
           "font_base_dir" => %{
             "type" => "string",

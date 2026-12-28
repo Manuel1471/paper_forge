@@ -1,10 +1,11 @@
 defmodule PaperForge.Examples.AtlasVerification do
   @moduledoc false
-  alias PaperForge.{Page, PDF.Graph}
+  alias PaperForge.{Interoperability, Page}
   alias PaperForge.Examples.AtlasReport
+  alias PaperForge.PDF.{Graph, Inspection, Transformation}
 
   def verify!(document, layout) do
-    {:ok, analysis} = PaperForge.analyze(document)
+    {:ok, analysis} = Inspection.analyze(document)
     routes = AtlasReport.routes()
     tables = Enum.filter(layout.placements, &String.starts_with?(&1.id, "route-table-part-"))
 
@@ -16,7 +17,7 @@ defmodule PaperForge.Examples.AtlasVerification do
           do: text
 
     checks = %{
-      "page_count_matches_layout" => PaperForge.page_count(document) == layout.pages,
+      "page_count_matches_layout" => Inspection.page_count(document) == layout.pages,
       "large_document" => layout.pages >= 20,
       "no_broken_references" => analysis.broken_references == [],
       "no_inspection_errors" => analysis.issues == [],
@@ -31,9 +32,9 @@ defmodule PaperForge.Examples.AtlasVerification do
       "page_numbers_are_contiguous" =>
         Enum.uniq(Enum.map(layout.placements, & &1.page_number)) == Enum.to_list(1..layout.pages),
       "embedded_route_dataset" =>
-        Enum.any?(PaperForge.attachments(document), &(&1.name == "atlas-routes.json")),
-      "chapter_bookmarks" => length(PaperForge.outlines(document)) >= 13,
-      "internal_links" => length(PaperForge.annotations(document)) >= 13,
+        Enum.any?(Inspection.attachments(document), &(&1.name == "atlas-routes.json")),
+      "chapter_bookmarks" => length(Inspection.outlines(document)) >= 13,
+      "internal_links" => length(Inspection.annotations(document)) >= 13,
       "monthly_and_quarterly_totals_agree" =>
         Enum.sum(Enum.map(AtlasReport.months(), &elem(&1, 1))) == 225 + 256 + 283 + 326,
       "complete_register_has_end_marker" =>
@@ -71,24 +72,24 @@ defmodule PaperForge.Examples.AtlasVerification do
   end
 
   def transformed_extract!(document, output) do
-    {:ok, excerpt} = PaperForge.extract_pages(document, [1, 3, 4, 5])
+    {:ok, excerpt} = Interoperability.import_pages(document, [1, 3, 4, 5])
 
     excerpt =
       excerpt
-      |> PaperForge.rotate_pages([4], 90)
-      |> PaperForge.add_watermark("DEMO / REVIEW COPY", size: 24)
-      |> PaperForge.update_metadata(title: "Atlas 2026 - reviewed extract")
+      |> Transformation.rotate_pages([4], 90)
+      |> Transformation.add_watermark("DEMO / REVIEW COPY", size: 24)
+      |> Transformation.update_metadata(title: "Atlas 2026 - reviewed extract")
 
     PaperForge.write!(excerpt, output)
     reopened = PaperForge.open!(output)
     {:ok, pages} = Graph.pages(reopened)
-    {:ok, analysis} = PaperForge.analyze(reopened)
+    {:ok, analysis} = Inspection.analyze(reopened)
 
     checks = %{
-      "extract_reopens_with_four_pages" => PaperForge.page_count(reopened) == 4,
+      "extract_reopens_with_four_pages" => Inspection.page_count(reopened) == 4,
       "selected_page_rotated" => List.last(pages).dictionary["Rotate"] == 90,
       "metadata_updated" =>
-        PaperForge.metadata(reopened)["Title"] == "Atlas 2026 - reviewed extract",
+        Inspection.metadata(reopened)["Title"] == "Atlas 2026 - reviewed extract",
       "transformed_graph_has_no_broken_references" => analysis.broken_references == []
     }
 

@@ -1,6 +1,8 @@
 defmodule PaperForge.Release18ComplianceAuditTest do
   use ExUnit.Case, async: true
 
+  alias PaperForge.PDF.Inspection
+
   alias PaperForge.{Compliance, Document, Interoperability, Page, Signature, Stream}
   alias PaperForge.PDF.{Analyzer, Parser}
   alias PaperForge.Security.LTV
@@ -103,7 +105,7 @@ defmodule PaperForge.Release18ComplianceAuditTest do
                  size: xml_size,
                  data: @factur_x_xml
                }
-             ] = PaperForge.extract_attachments(parsed)
+             ] = Inspection.extract_attachments(parsed)
 
       assert xml_size == byte_size(@factur_x_xml)
     end

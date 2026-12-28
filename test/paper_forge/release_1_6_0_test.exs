@@ -1,5 +1,9 @@
 defmodule PaperForge.Release160Test do
   use ExUnit.Case, async: false
+
+  alias PaperForge.PDF.IncrementalWriter
+  alias PaperForge.PDF.Inspection
+  alias PaperForge.PDF.Transformation
   use ExUnitProperties
 
   alias Mix.Tasks.PaperForge.Render
@@ -83,21 +87,23 @@ defmodule PaperForge.Release160Test do
     assert [
              %{page: 1, text: page1_text},
              %{page: 2, text: page2_text}
-           ] = PaperForge.extract_text(parsed)
+           ] = Inspection.extract_text(parsed)
 
     assert page1_text =~ "Invoice #42 — €120.00"
     assert page2_text =~ "Second page summary"
 
-    assert [%{page: 2, text: single_page_text}] = PaperForge.extract_text(parsed, pages: [2])
+    assert [%{page: 2, text: single_page_text}] =
+             Inspection.extract_text(parsed, pages: [2])
+
     assert single_page_text =~ "Second page summary"
 
     assert [%{page: 2, text: reordered_first}, %{page: 1, text: reordered_second}] =
-             PaperForge.extract_text(parsed, pages: [2, 1])
+             Inspection.extract_text(parsed, pages: [2, 1])
 
     assert reordered_first =~ "Second page summary"
     assert reordered_second =~ "Invoice #42 — €120.00"
 
-    joined = PaperForge.extract_text(parsed, format: :text)
+    joined = Inspection.extract_text(parsed, format: :text)
     assert joined =~ "Invoice #42 — €120.00"
     assert joined =~ "Second page summary"
   end
@@ -114,7 +120,7 @@ defmodule PaperForge.Release160Test do
       |> PaperForge.to_binary()
 
     assert {:ok, parsed} = Interoperability.parse_pdf(pdf)
-    assert [%{page: 1, text: extracted}] = PaperForge.extract_text(parsed)
+    assert [%{page: 1, text: extracted}] = Inspection.extract_text(parsed)
     assert extracted =~ sample
   end
 
@@ -140,7 +146,7 @@ defmodule PaperForge.Release160Test do
                size: size,
                data: ^payload
              }
-           ] = PaperForge.extract_attachments(parsed)
+           ] = Inspection.extract_attachments(parsed)
 
     assert size == byte_size(payload)
 
@@ -185,7 +191,7 @@ defmodule PaperForge.Release160Test do
                  size: size,
                  data: ^payload
                }
-             ] = PaperForge.extract_attachments(parsed)
+             ] = Inspection.extract_attachments(parsed)
 
       assert size == byte_size(payload)
     end
@@ -235,16 +241,20 @@ defmodule PaperForge.Release160Test do
       |> PaperForge.to_binary()
 
     assert {:ok, opened} = Interoperability.parse_pdf(base_pdf)
-    updated = PaperForge.update_metadata(opened, title: "Updated incrementally")
 
-    assert {:ok, incremental_from_write} = PaperForge.write_incremental(base_pdf, updated)
-    incremental_pdf = PaperForge.write_incremental!(base_pdf, updated)
+    updated =
+      Transformation.update_metadata(opened, title: "Updated incrementally")
+
+    assert {:ok, incremental_from_write} =
+             IncrementalWriter.write(base_pdf, updated)
+
+    incremental_pdf = IncrementalWriter.write!(base_pdf, updated)
     assert incremental_pdf == incremental_from_write
     assert String.starts_with?(incremental_pdf, base_pdf)
 
     assert {:ok, reopened} = Interoperability.parse_pdf(incremental_pdf)
-    assert PaperForge.metadata(reopened)["Title"] == "Updated incrementally"
-    assert {:ok, analysis} = PaperForge.analyze(reopened)
+    assert Inspection.metadata(reopened)["Title"] == "Updated incrementally"
+    assert {:ok, analysis} = Inspection.analyze(reopened)
     assert analysis.incremental_revisions == 1
 
     assert {:ok, signed_pdf} =
@@ -255,15 +265,18 @@ defmodule PaperForge.Release160Test do
              )
 
     assert {:ok, signed_doc} = Interoperability.parse_pdf(signed_pdf)
-    signed_updated = PaperForge.update_metadata(signed_doc, title: "Post-signature note")
-    signed_inc_pdf = PaperForge.write_incremental!(signed_pdf, signed_updated)
+
+    signed_updated =
+      Transformation.update_metadata(signed_doc, title: "Post-signature note")
+
+    signed_inc_pdf = IncrementalWriter.write!(signed_pdf, signed_updated)
 
     assert String.starts_with?(signed_inc_pdf, signed_pdf)
     assert {:ok, signed_reopened} = Interoperability.parse_pdf(signed_inc_pdf)
-    assert PaperForge.metadata(signed_reopened)["Title"] == "Post-signature note"
+    assert Inspection.metadata(signed_reopened)["Title"] == "Post-signature note"
 
     out_path = Path.join(tmp_dir, "incremental.pdf")
-    assert :ok = PaperForge.write_incremental_file(base_pdf, updated, out_path)
+    assert :ok = IncrementalWriter.write_file(base_pdf, updated, out_path)
     assert File.read!(out_path) == incremental_pdf
   end
 
@@ -303,7 +316,7 @@ defmodule PaperForge.Release160Test do
     assert String.starts_with?(File.read!(out_path), "%PDF-")
 
     opened = PaperForge.open!(out_path)
-    assert PaperForge.page_count(opened) > 0
+    assert Inspection.page_count(opened) > 0
   end
 
   test "v1.6.0 visual polish: AcroForm grayscale/CMYK & combo chevron, Chart borders/donut %, SVG rx, Math integral axis, Visual stretch" do

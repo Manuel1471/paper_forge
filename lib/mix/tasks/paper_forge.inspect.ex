@@ -12,6 +12,8 @@ defmodule Mix.Tasks.PaperForge.Inspect do
   Signature inventory is not cryptographic signature verification.
   """
 
+  alias PaperForge.PDF.Inspection
+
   @impl true
   def run(args) do
     Mix.Task.run("app.start")
@@ -25,7 +27,7 @@ defmodule Mix.Tasks.PaperForge.Inspect do
     password = password_option(options[:password_env])
 
     with {:ok, document} <- PaperForge.open(hd(paths), password),
-         {:ok, report} <- PaperForge.analyze(document) do
+         {:ok, report} <- Inspection.analyze(document) do
       print_report(report, options[:json])
     else
       {:error, reason} -> Mix.raise("Cannot inspect PDF: #{inspect(reason)}")
