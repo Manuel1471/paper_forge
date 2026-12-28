@@ -89,6 +89,9 @@ defmodule PaperForge.Security.PKCS12 do
          {:ok, content_infos} <- parse_sequence(auth_safe_seq),
          {:ok, bags} <- collect_all_bags(content_infos, password) do
       extract_key_and_certs(bags, password)
+    else
+      {:error, _} = err -> err
+      _ -> {:error, :invalid_pkcs12}
     end
   end
 

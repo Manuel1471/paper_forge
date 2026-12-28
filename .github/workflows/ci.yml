@@ -140,11 +140,12 @@ jobs:
           mix run "${GITHUB_WORKSPACE}/test/support/compat_smoke.exs"
 
   external_compliance:
-    name: External Compliance — qpdf, Poppler & pyHanko
+    name: External Compliance — qpdf, Poppler, pyHanko, veraPDF & Mustang
     runs-on: ubuntu-latest
 
     env:
       MIX_ENV: test
+      MUSTANG_VERSION: "2.27.0"
 
     steps:
       - name: Check out repository
@@ -155,6 +156,12 @@ jobs:
         with:
           otp-version: "29.0"
           elixir-version: "1.20.2"
+
+      - name: Set up Java 17 (for veraPDF and Mustang)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
 
       - name: Restore dependencies cache
         uses: actions/cache@v4
@@ -167,6 +174,15 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-otp-29.0-elixir-1.20.2-
 
+      - name: Cache veraPDF and Mustang CLI tools
+        id: compliance-tools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/verapdf
+            /tmp/mustang
+          key: ${{ runner.os }}-verapdf-latest-mustang-${{ env.MUSTANG_VERSION }}
+
       - name: Install Hex and Rebar
         run: |
           mix local.hex --force
@@ -178,10 +194,49 @@ jobs:
       - name: Install qpdf, Poppler, and pyHanko
         run: |
           sudo apt-get update
-          sudo apt-get install -y qpdf poppler-utils python3-venv
+          sudo apt-get install -y qpdf poppler-utils python3-venv unzip
           python3 -m venv /tmp/pyhanko_venv
           /tmp/pyhanko_venv/bin/pip install --upgrade pip
           /tmp/pyhanko_venv/bin/pip install pyhanko
+
+      - name: Install veraPDF CLI and Mustang CLI
+        run: |
+          if [ ! -x /tmp/verapdf/verapdf ]; then
+            mkdir -p /tmp/verapdf_dl
+            curl -fsSL --retry 3 --retry-delay 2 \
+              https://software.verapdf.org/rel/verapdf-installer.zip \
+              -o /tmp/verapdf_dl/verapdf-installer.zip
+            unzip -q -o /tmp/verapdf_dl/verapdf-installer.zip -d /tmp/verapdf_dl
+            INSTALL_DIR="$(find /tmp/verapdf_dl -maxdepth 2 -name 'verapdf-install' -exec dirname {} \; | head -n 1)"
+            cat <<'EOF' > /tmp/verapdf_dl/auto-install.xml
+          <?xml version="1.0" encoding="UTF-8" standalone="no"?>
+          <AutomatedInstallation langpack="eng">
+            <com.izforge.izpack.panels.htmlhello.HTMLHelloPanel id="welcome"/>
+            <com.izforge.izpack.panels.target.TargetPanel id="install_dir">
+              <installpath>/tmp/verapdf</installpath>
+            </com.izforge.izpack.panels.target.TargetPanel>
+            <com.izforge.izpack.panels.packs.PacksPanel id="sdk_pack_select">
+              <pack index="0" name="veraPDF GUI" selected="false"/>
+              <pack index="1" name="veraPDF Mac and *nix Scripts" selected="true"/>
+              <pack index="2" name="veraPDF Corpus and Validation" selected="false"/>
+              <pack index="3" name="veraPDF Documentation" selected="false"/>
+              <pack index="4" name="veraPDF Sample Plugins" selected="false"/>
+            </com.izforge.izpack.panels.packs.PacksPanel>
+            <com.izforge.izpack.panels.install.InstallPanel id="install"/>
+            <com.izforge.izpack.panels.finish.FinishPanel id="finish"/>
+          </AutomatedInstallation>
+          EOF
+            "$INSTALL_DIR/verapdf-install" /tmp/verapdf_dl/auto-install.xml
+          fi
+          /tmp/verapdf/verapdf --version
+
+          if [ ! -f /tmp/mustang/Mustang-CLI.jar ]; then
+            mkdir -p /tmp/mustang
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/ZUGFeRD/mustangproject/releases/download/core-${MUSTANG_VERSION}/Mustang-CLI-${MUSTANG_VERSION}.jar" \
+              -o /tmp/mustang/Mustang-CLI.jar
+          fi
+          ls -lh /tmp/mustang/Mustang-CLI.jar
 
       - name: Export compliance and signature PDFs
         run: mix run test/support/external_compliance_export.exs /tmp/pf_ext
@@ -235,6 +290,159 @@ jobs:
           check_pdf("/tmp/pf_ext/pades_signed.pdf", 1)
           check_pdf("/tmp/pf_ext/pades_multi_signed.pdf", 2)
           print("ALL PYHANKO SIGNATURE CHECKS PASSED")
+          PY
+
+      - name: Validate PDF/A-3b and PDF/UA-1 with veraPDF
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          CHECKS = [
+              ("3b", "/tmp/pf_ext/pdf_a_3b.pdf", 140),
+              ("ua1", "/tmp/pf_ext/pdf_ua_1.pdf", 100),
+          ]
+
+          for flavour, pdf_path, min_passed_rules in CHECKS:
+              print(f"\n=== veraPDF -f {flavour} ({pdf_path}) ===")
+              text_res = subprocess.run(
+                  ["/tmp/verapdf/verapdf", "-f", flavour, "--format", "text", pdf_path],
+                  capture_output=True,
+                  text=True,
+              )
+              print(text_res.stdout.strip())
+              if text_res.stderr.strip():
+                  print(text_res.stderr.strip(), file=sys.stderr)
+
+              mrr_res = subprocess.run(
+                  ["/tmp/verapdf/verapdf", "-f", flavour, "--format", "mrr", pdf_path],
+                  capture_output=True,
+                  text=True,
+              )
+              if not mrr_res.stdout.strip().startswith("<?xml"):
+                  raise RuntimeError(
+                      f"veraPDF MRR failed to produce XML for {pdf_path} "
+                      f"(exit={mrr_res.returncode}): {mrr_res.stderr}"
+                  )
+
+              root = ET.fromstring(mrr_res.stdout)
+              batch = root.find(".//batchSummary")
+              assert batch is not None, f"Missing batchSummary for {pdf_path}"
+              failed_to_parse = int(batch.attrib.get("failedToParse", "1"))
+              vera_exceptions = int(batch.attrib.get("veraExceptions", "1"))
+              val_reports = batch.find("validationReports")
+              failed_jobs = int(val_reports.attrib.get("failedJobs", "1")) if val_reports is not None else 1
+
+              report = root.find(".//validationReport")
+              assert report is not None, f"Missing validationReport for {pdf_path}"
+              job_status = report.attrib.get("jobEndStatus")
+              profile_name = report.attrib.get("profileName")
+              is_compliant = report.attrib.get("isCompliant") == "true"
+
+              details = report.find("details")
+              passed_rules = int(details.attrib.get("passedRules", "0"))
+              failed_rules = int(details.attrib.get("failedRules", "0"))
+              passed_checks = int(details.attrib.get("passedChecks", "0"))
+              failed_checks = int(details.attrib.get("failedChecks", "0"))
+
+              print(
+                  f"Profile: {profile_name} | compliant={is_compliant} | "
+                  f"rules={passed_rules} passed / {failed_rules} failed | "
+                  f"checks={passed_checks} passed / {failed_checks} failed"
+              )
+
+              for rule in details.findall("rule"):
+                  if rule.attrib.get("status") == "failed":
+                      spec = rule.attrib.get("specification", "")
+                      clause = rule.attrib.get("clause", "")
+                      test_num = rule.attrib.get("testNumber", "")
+                      desc = (rule.findtext("description") or "").strip()
+                      msgs = [
+                          (c.findtext("errorMessage") or "").strip()
+                          for c in rule.findall("check")
+                          if c.attrib.get("status") == "failed"
+                      ]
+                      print(f"  [FAILED RULE] {spec} clause {clause} test #{test_num}: {desc}")
+                      for msg in msgs:
+                          print(f"    -> {msg}")
+
+              assert failed_to_parse == 0, f"{pdf_path}: veraPDF failedToParse={failed_to_parse}"
+              assert vera_exceptions == 0, f"{pdf_path}: veraPDF veraExceptions={vera_exceptions}"
+              assert failed_jobs == 0, f"{pdf_path}: veraPDF failedJobs={failed_jobs}"
+              assert job_status == "normal", f"{pdf_path}: unexpected jobEndStatus={job_status}"
+              assert passed_rules >= min_passed_rules, (
+                  f"{pdf_path}: passedRules={passed_rules} dropped below baseline floor {min_passed_rules}"
+              )
+
+          print("\nALL VERAPDF STRUCTURAL & BASELINE CHECKS PASSED")
+          PY
+
+      - name: Validate Factur-X hybrid invoice with Mustang
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          pdf_path = "/tmp/pf_ext/factur_x.pdf"
+          print(f"=== Mustang --action validate ({pdf_path}) ===")
+          res = subprocess.run(
+              [
+                  "java",
+                  "-jar",
+                  "/tmp/mustang/Mustang-CLI.jar",
+                  "--action",
+                  "validate",
+                  "--source",
+                  pdf_path,
+              ],
+              capture_output=True,
+              text=True,
+          )
+          if res.stderr.strip():
+              print(res.stderr.strip())
+          print(res.stdout.strip())
+
+          assert res.returncode == 0, f"Mustang exited with code {res.returncode}"
+
+          xml_start = res.stdout.find("<?xml")
+          assert xml_start != -1, "Mustang output did not contain an XML validation report"
+          root = ET.fromstring(res.stdout[xml_start:])
+
+          overall_status = root.find("summary").attrib.get("status")
+          xml_section = root.find("xml")
+          assert xml_section is not None, "Missing <xml> section in Mustang report"
+          xml_status = xml_section.find("summary").attrib.get("status")
+          profile = xml_section.findtext("info/profile")
+          fired_rules = int(xml_section.findtext("info/rules/fired") or "0")
+          failed_rules = int(xml_section.findtext("info/rules/failed") or "1")
+
+          pdf_batch = root.find(".//pdf/report/batchSummary")
+          assert pdf_batch is not None, "Missing embedded veraPDF batchSummary in Mustang report"
+          failed_to_parse = int(pdf_batch.attrib.get("failedToParse", "1"))
+          vera_exceptions = int(pdf_batch.attrib.get("veraExceptions", "1"))
+          pdf_details = root.find(".//pdf/report//validationReport/details")
+          pdf_passed = int(pdf_details.attrib.get("passedRules", "0"))
+          pdf_failed = int(pdf_details.attrib.get("failedRules", "0"))
+
+          print(
+              f"Mustang Summary: overall={overall_status} | xml={xml_status} "
+              f"(profile={profile}, schematron={fired_rules} fired / {failed_rules} failed) | "
+              f"pdf/a-3b={pdf_passed} passed / {pdf_failed} failed"
+          )
+
+          assert xml_status == "valid", f"Factur-X XML validation failed: status={xml_status}"
+          assert profile == "urn:factur-x.eu:1p0:minimum", f"Unexpected profile: {profile}"
+          assert fired_rules > 0 and failed_rules == 0, (
+              f"Schematron check failed: fired={fired_rules}, failed={failed_rules}"
+          )
+          assert failed_to_parse == 0 and vera_exceptions == 0, (
+              f"Mustang PDF parse error: failedToParse={failed_to_parse}, veraExceptions={vera_exceptions}"
+          )
+          assert pdf_passed >= 140, f"PDF/A-3b passedRules={pdf_passed} dropped below floor 140"
+
+          print("ALL MUSTANG FACTUR-X CHECKS PASSED")
           PY
 
   external_corpus:

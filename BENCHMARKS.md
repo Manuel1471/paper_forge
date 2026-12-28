@@ -4,6 +4,60 @@ PaperForge benchmarks are reproducible workload definitions, not promises for
 every machine. Run them with the same Elixir, OTP, scheduler count, hardware,
 and `MIX_ENV=prod` when comparing revisions.
 
+## Reproducible Benchee Suite (Standalone)
+
+Anyone can reproduce PaperForge's core render, HTML/CSS, parse, and text
+extraction benchmarks in a single command using `Mix.install/2` — with **zero
+changes to `mix.exs` or `mix.lock`**:
+
+```bash
+elixir benchmarks/benchee_suite.exs
+```
+
+### Configuration Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `BENCH_TIME` | `3` | Measurement duration per scenario in seconds |
+| `BENCH_WARMUP` | `1` | Warmup duration per scenario in seconds |
+| `BENCH_SAVE_MD` | *(unset)* | Optional path to write a Markdown summary report (set to `1` for `benchmarks/results/benchee_latest.md`) |
+
+Example quick run with Markdown export:
+
+```bash
+BENCH_TIME=1 BENCH_WARMUP=0.5 BENCH_SAVE_MD=1 elixir benchmarks/benchee_suite.exs
+```
+
+### Fixed Deterministic Scenarios
+
+| Scenario | Pages | PDF Size | Workload Definition |
+| --- | ---: | ---: | --- |
+| `small_1p` | 1 | 1.7 KB | 1-page programmatic invoice (`Flow.heading`, `Flow.paragraph`, `Flow.table`) |
+| `html_css_invoice` | 1 | 1.9 KB | Modern HTML+CSS invoice with `@page`, flexbox header/totals, CSS grid cards, and styled table (`PaperForge.render_html!/2`) |
+| `medium_18p` | 18 | 23.0 KB | 18-page structured multi-page report (500 table rows, `repeat_header: true`) |
+| `large_179p` | 179 | 222.3 KB | 179-page high-volume report (5,000 table rows, `repeat_header: true`) |
+| `parse_264p` | 264 | 133.2 KB | `PaperForge.open/2` parsing a deterministic 264-page compressed PDF binary |
+| `extract_text_264p` | 264 | 133.2 KB | `PaperForge.fetch_text/2` extracting text across all 264 pages |
+
+### Reference Benchee Results
+
+Collected with `BENCH_TIME=1 BENCH_WARMUP=0.5 elixir benchmarks/benchee_suite.exs`:
+
+- **Timestamp (UTC)**: `2026-12-28T09:53:49Z`
+- **OS**: macOS 26.5.2 (`aarch64-apple-darwin25.4.0`)
+- **CPU**: Apple M4 (`10` cores / schedulers)
+- **RAM**: 16.0 GB
+- **Runtime**: Elixir `1.20.2` / Erlang/OTP `29` (JIT enabled, shared `PaperForge.Cache` active)
+
+| Scenario | Pages | PDF Size | IPS | Average | Deviation | Median | 99th % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `small_1p` | 1 | 1.7 KB | 22,964.98 | 0.0435 ms | ±11.41% | 0.0433 ms | 0.0601 ms |
+| `html_css_invoice` | 1 | 1.9 KB | 2,272.76 | 0.44 ms | ±6.14% | 0.44 ms | 0.52 ms |
+| `medium_18p` | 18 | 23.0 KB | 677.25 | 1.48 ms | ±7.92% | 1.43 ms | 1.76 ms |
+| `parse_264p` | 264 | 133.2 KB | 610.35 | 1.64 ms | ±20.44% | 1.57 ms | 3.81 ms |
+| `extract_text_264p` | 264 | 133.2 KB | 270.02 | 3.70 ms | ±13.84% | 3.83 ms | 4.07 ms |
+| `large_179p` | 179 | 222.3 KB | 38.54 | 25.95 ms | ±12.16% | 27.24 ms | 29.91 ms |
+
 ## Official workloads
 
 | ID | Workload | Runner | Purpose |
